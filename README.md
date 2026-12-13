@@ -96,7 +96,11 @@ stateDiagram-v2
 
 <!-- clean-clone -->
 ```bash
-docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/, один раз
+if test ! -L .secrets; then
+    docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/, один раз
+else
+    echo '.secrets is a symbolic link: bootstrap not run' >&2; false
+fi
 docker compose --profile demo up --build -d --wait                    # postgres, rabbitmq, migrate, api, api-proxy, consumer, webhook-mock
 docker compose --profile demo run --rm --no-deps smoke                # POST → повтор → конфликт → итог → webhook
 ```
@@ -125,7 +129,11 @@ smoke: ok   mock          23 ms  event recorded once, calls 1
 smoke: all steps passed in 5.0 s
 ```
 
-Повторный bootstrap существующие секреты не трогает (`0 created, 8 kept`). `up` с профилем
+Повторный bootstrap существующие секреты не трогает (`0 created, 8 kept`). Каталог `.secrets`
+не должен быть символической ссылкой: Docker смонтировал бы её цель, и bootstrap отдал бы
+uid 10001 чужой каталог; внутри контейнера ссылку уже не видно, поэтому проверка идёт на хосте.
+Bootstrap и сам отказывается работать, если источник монтирования называется не `.secrets`.
+`up` с профилем
 `demo` один раз запускает и `smoke` (он в том же профиле), поэтому в `ps` он виден как
 завершившийся с кодом 0. Состояние и логи:
 
@@ -787,13 +795,19 @@ api "$API/api/v1/payments/$PAYMENT_ID"
 `.secrets-test/`: каталог, который создал Docker или пустой каталог хоста, переходит uid 10001
 с режимом 0755 (хост читает отчёты); каталог uid 10001 остаётся как есть; непустой чужой
 каталог отклоняется. Внутри контейнера видна уже цель символической ссылки, поэтому то, что
-`artifacts` и `.secrets-test` — не ссылки, проверяется на хосте, до запуска:
+`artifacts` и `.secrets-test` — не ссылки, проверяется на хосте, до запуска (bootstrap-test
+вдобавок сверяет имя источника каждого монтирования по `/proc/self/mountinfo`). Проверка —
+отдельный `if`, а не начало цепочки `&&`: упавший `test` в середине `&&` не останавливает
+`bash -e` и не вызывает ERR trap, и в режиме keep-going bootstrap-test пропускался бы молча.
 
 <!-- clean-clone: keep-going -->
 ```bash
 export QA_PROJECT="${QA_PROJECT:-payments-qa}"
-test ! -L artifacts && test ! -L .secrets-test && \
+if test ! -L artifacts && test ! -L .secrets-test; then
     docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test
+else
+    echo 'artifacts or .secrets-test is a symbolic link: bootstrap-test not run' >&2; false
+fi
 docker compose -p "$QA_PROJECT" -f compose.test.yaml config --quiet
 docker compose -p "$QA_PROJECT" -f compose.test.yaml build
 docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps qa check
@@ -1024,7 +1038,11 @@ Docker Engine ≥ 25 и Docker Compose ≥ 2.24 (проверено на Engine 
 PostgreSQL и RabbitMQ на хосте не нужны.
 
 ```bash
-docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/
+if test ! -L .secrets; then
+    docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/
+else
+    echo '.secrets is a symbolic link: bootstrap not run' >&2; false
+fi
 docker compose --profile demo up --build -d --wait
 docker compose --profile demo run --rm --no-deps smoke
 docker compose --profile demo down                                    # тома сохраняются
@@ -1060,7 +1078,14 @@ PostgreSQL, RabbitMQ, мок и smoke в интернет не ходят. Оп�
 
 Файлы секретов принадлежат uid 10001 (от него работают все контейнеры) и имеют режим 0600, так
 что пользователь хоста их не читает; удалить каталог — `sudo rm -r .secrets`. Bootstrap
-существующие файлы не перезаписывает, повторный запуск безопасен.
+существующие файлы не перезаписывает, повторный запуск безопасен. Каталог, который создал
+Docker (root, пустой, 0755), bootstrap отдаёт uid 10001; непустой каталог root, каталог root
+с режимом шире 0755 (sticky, доступный на запись группе или всем, setuid/setgid) и каталог
+любого другого владельца он не трогает и завершается с ошибкой. Так же он отказывается, если
+каталог смонтирован не из `.secrets`, `.secrets-test` или `artifacts` (по последнему компоненту
+пути в `/proc/self/mountinfo`; префикс у Docker Desktop и в VM другой): это символическая
+ссылка на хосте. Сами эти имена в `.gitignore` и в git не попадают, `tools/stack_check.sh`
+проверяет `git ls-files`.
 
 Проверка изоляции на живых контейнерах (роли и права PostgreSQL, учётки RabbitMQ, порты,
 сети, hardening): `tools/stack_check.sh`. Работает в отдельных проектах и удаляет их тома.
@@ -1083,10 +1108,13 @@ read-only с корневой ФС у api, consumer и qa (migrate остаёт�
 `unroutable_kind`): такую строку он забирает снова примерно раз в минуту, и она каждый раз
 падает так же, пока её не исправит оператор или код. По умолчанию CLI ходит в БД под ролью `payments_diag`.
 Писать ей не дают права: только `SELECT` на `payments` и `outbox`, ни large objects, ни
-CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Read-only транзакции и
-таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL позволяет роли
-переопределить их и для себя (`ALTER ROLE ... SET`). Поэтому `tools/stack_check.sh` сверяет
-настройки ролей (`pg_db_role_setting`) с `tools/init-db.sh` и сообщает о любом расхождении.
+CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Временных файлов
+(сортировки, не уместившиеся в память) — не больше 256 МБ на сессию: `temp_file_limit` —
+параметр суперпользователя, и роль не может его ни поменять, ни снять с себя. Read-only
+транзакции и таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL
+позволяет роли переопределить их и для себя (`ALTER ROLE ... SET`). Поэтому
+`tools/stack_check.sh` сверяет настройки ролей (`pg_db_role_setting`) с `tools/init-db.sh` и
+сообщает о любом расхождении.
 
 Роль задают свои переменные `DIAG_DB_USER` и `DIAG_DB_PASSWORD_SECRET`, а не `DB_USER` воркера;
 в `compose.yaml` они выставлены у consumer:
@@ -1099,9 +1127,9 @@ docker compose exec consumer python -m payments.tools.diag
 секрет `db_diag_password` из bootstrap. Скрипт работает только на пустом томе, поэтому стенд,
 поднятый раньше, нужно догнать.
 
-Если роль уже есть, но стенд старше лимита соединений и запрета large objects (`stack_check.sh`
-тогда падает на `rolconnlimit` и проверках large objects), хватит команд администратора, данные
-остаются:
+Если роль уже есть, но стенд старше лимита соединений, лимита временных файлов и запрета
+large objects (`stack_check.sh` тогда падает на `rolconnlimit`, настройках ролей и проверках
+large objects), хватит команд администратора, данные остаются:
 
 ```bash
 docker compose exec -T postgres sh -c '
@@ -1114,7 +1142,30 @@ docker compose exec -T postgres sh -c '
         lo_unlink(oid) FROM PUBLIC"
   done
   psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d payments \
-    -c "ALTER ROLE payments_diag CONNECTION LIMIT 3"'
+    -c "ALTER ROLE payments_diag CONNECTION LIMIT 3" \
+    -c "ALTER ROLE payments_diag SET temp_file_limit = '"'"'256MB'"'"'"'
+```
+
+**Роль сменила себе пароль.** Любая роль PostgreSQL может сменить пароль себе
+(`ALTER ROLE payments_diag PASSWORD ...`), и запретить это нельзя. Тогда diag и
+`stack_check.sh` падают на аутентификации (`password authentication failed for user
+"payments_diag"`). Пароль заново задаёт администратор из секрета `/run/secrets/db_diag_password`:
+значение попадает в psql через окружение и `\getenv`, а не через аргументы (их видно в
+`/proc/*/cmdline`), и сессия не пишет запрос в лог даже при ошибке, как в `tools/init-db.sh`:
+
+```bash
+docker compose exec -T postgres sh -c '
+  export PGPASSWORD="$(cat /run/secrets/db_admin_password)"
+  export PW_DIAG="$(cat /run/secrets/db_diag_password)"
+  exec psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d postgres' <<'SQL'
+SET log_statement = 'none';
+SET log_min_error_statement = 'panic';
+SET log_min_duration_statement = -1;
+SET log_min_duration_sample = -1;
+SET log_transaction_sample_rate = 0;
+\getenv pw_diag PW_DIAG
+ALTER ROLE payments_diag PASSWORD :'pw_diag';
+SQL
 ```
 
 Если роли нет совсем, повторный bootstrap создаст недостающий секрет, а сама роль появится

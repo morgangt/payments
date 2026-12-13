@@ -9,7 +9,11 @@ administrator only over loopback inside the container.
 
 ``payments_test`` administers the group ``payments_it`` (it creates the integration suites'
 login roles in it), so it can also make the administrator a member. That must not admit the
-administrator from the network: pg_hba.conf rejects it before the group's line.
+administrator from the network: pg_hba.conf rejects it before the group's line. What else
+the ADMIN OPTION allows (handing the group to any role, a predefined one included; making it a
+login role with a password; giving it CREATEDB or CREATEROLE; lifting its connection limit;
+dropping INHERIT; VALID UNTIL; renaming it) the pins of ``tools/stack_check.sh`` catch, and they
+run here with its very SQL.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import pytest
 
 from tests.integration.services import PG_IMAGE, create_login_role
 from tests.migration_support import ROOT
+from tests.stack_check_values import stack_check_value
 
 # Starts a cluster of its own from the init scripts: Docker on the host, never in qa (§8.3).
 pytestmark = [pytest.mark.integration, pytest.mark.docker_host, pytest.mark.timeout(180)]
@@ -245,16 +250,8 @@ async def test_membership_in_payments_it_does_not_admit_the_administrator(
     assert cluster.admin_sql("SELECT current_user") == ADMIN
 
 
-# Every membership between roles outside pg_*, as role|member|admin|inherit|set.
-MEMBERSHIPS_SQL: Final = """
-SELECT string_agg(
-    format('%s|%s|%s|%s|%s', r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option),
-    E'\\n' ORDER BY r.rolname, m.rolname)
-FROM pg_auth_members a
-JOIN pg_roles r ON r.oid = a.roleid
-JOIN pg_roles m ON m.oid = a.member
-WHERE r.rolname !~ '^pg_' AND m.rolname !~ '^pg_'
-"""
+# Every membership in a role outside pg_*, as role|member|admin|inherit|set, one per line.
+MEMBERSHIPS_SQL: Final = stack_check_value("MEMBERSHIPS_SQL")
 # tools/init-db.sh with DB_TEST_ROLE=true; tools/stack_check.sh pins the same rows.
 MEMBERSHIPS: Final = (
     "migrator|payments_test|f|f|t",
@@ -266,6 +263,133 @@ MEMBERSHIPS: Final = (
 
 async def test_memberships_are_exactly_those_of_the_init_script(cluster: Cluster) -> None:
     assert cluster.admin_sql(MEMBERSHIPS_SQL).splitlines() == list(MEMBERSHIPS)
+
+
+async def test_the_group_handed_to_a_predefined_role_shows_up_in_the_pin(
+    cluster: Cluster,
+) -> None:
+    """Only the granted role is filtered by name, never the member."""
+    tester = await cluster.tester()
+    try:
+        await tester.execute("GRANT payments_it TO pg_monitor")
+        try:
+            rows = cluster.admin_sql(MEMBERSHIPS_SQL).splitlines()
+        finally:
+            await tester.execute("REVOKE payments_it FROM pg_monitor")
+    finally:
+        await tester.close()
+    assert "payments_it|pg_monitor|f|t|t" in rows
+    assert cluster.admin_sql(MEMBERSHIPS_SQL).splitlines() == list(MEMBERSHIPS)
+
+
+@pytest.mark.parametrize(
+    ("change", "undo"),
+    [
+        (
+            "ALTER ROLE payments_it LOGIN PASSWORD 'from-the-tester'",
+            "ALTER ROLE payments_it NOLOGIN PASSWORD NULL",
+        ),
+        ("ALTER ROLE payments_it LOGIN", "ALTER ROLE payments_it NOLOGIN"),
+        (
+            "ALTER ROLE payments_it PASSWORD 'from-the-tester'",
+            "ALTER ROLE payments_it PASSWORD NULL",
+        ),
+        ("ALTER ROLE payments_it CREATEDB", "ALTER ROLE payments_it NOCREATEDB"),
+        ("ALTER ROLE payments_it CREATEROLE", "ALTER ROLE payments_it NOCREATEROLE"),
+        (
+            "ALTER ROLE payments_it CONNECTION LIMIT 1000",
+            "ALTER ROLE payments_it CONNECTION LIMIT -1",
+        ),
+        ("ALTER ROLE payments_it NOINHERIT", "ALTER ROLE payments_it INHERIT"),
+        (
+            "ALTER ROLE payments_it VALID UNTIL '2100-01-01 00:00:00+00'",
+            "ALTER ROLE payments_it VALID UNTIL 'infinity'",
+        ),
+        ("ALTER ROLE payments_it RENAME TO payments_it_renamed", None),
+    ],
+    ids=[
+        "login-password",
+        "login",
+        "password",
+        "createdb",
+        "createrole",
+        "connection-limit",
+        "noinherit",
+        "valid-until",
+        "rename",
+    ],
+)
+async def test_the_tester_may_alter_the_group_and_the_pin_catches_it(
+    cluster: Cluster, change: str, undo: str | None
+) -> None:
+    """ADMIN OPTION on payments_it lets payments_test change the group itself; every such
+    change shows up in the role pin of the test stack."""
+    assert _roles(cluster) == _TEST_ROLES
+    tester = await cluster.tester()
+    try:
+        await tester.execute(change)
+        try:
+            changed = _roles(cluster)
+        finally:
+            await tester.execute(undo or "ALTER ROLE payments_it_renamed RENAME TO payments_it")
+            if "VALID UNTIL" in change:  # 'infinity' is not "none": back to NULL as init-db.sh
+                cluster.admin_sql(
+                    "UPDATE pg_authid SET rolvaliduntil = NULL WHERE rolname = 'payments_it'"
+                )
+    finally:
+        await tester.close()
+    assert changed != _TEST_ROLES
+    assert _roles(cluster) == _TEST_ROLES
+
+
+@pytest.mark.parametrize(
+    ("attribute", "undo"),
+    [("SUPERUSER", "NOSUPERUSER"), ("REPLICATION", "NOREPLICATION"), ("BYPASSRLS", "NOBYPASSRLS")],
+)
+async def test_the_attributes_only_a_superuser_grants_are_pinned_as_well(
+    cluster: Cluster, attribute: str, undo: str
+) -> None:
+    """Out of payments_test's reach, but a change by hand still fails the pin."""
+    for role in ("payments_it", "payments_api"):
+        cluster.admin_sql(f"ALTER ROLE {role} {attribute}")
+        try:
+            changed = _roles(cluster)
+        finally:
+            cluster.admin_sql(f"ALTER ROLE {role} {undo}")
+        assert changed != _TEST_ROLES
+    assert _roles(cluster) == _TEST_ROLES
+
+
+async def test_the_tester_cannot_grant_what_only_a_superuser_grants(cluster: Cluster) -> None:
+    tester = await cluster.tester()
+    try:
+        for attribute in ("SUPERUSER", "REPLICATION", "BYPASSRLS"):
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                await tester.execute(f"ALTER ROLE payments_it {attribute}")
+    finally:
+        await tester.close()
+    assert _roles(cluster) == _TEST_ROLES
+
+
+_TEST_ROLES: Final = stack_check_value("TEST_ROLES")
+
+
+def _roles(cluster: Cluster) -> str:
+    """``ROLES_SQL`` of tools/stack_check.sh: every attribute of every role."""
+    return cluster.admin_sql(stack_check_value("ROLES_SQL"))
+
+
+async def test_role_settings_match_the_pin_of_the_test_stack(cluster: Cluster) -> None:
+    """``ROLE_SETTINGS_SQL`` of tools/stack_check.sh on a cluster with the test role."""
+    pins = {
+        "migrator": "MIGRATOR_SETTINGS",
+        "payments_api": "API_SETTINGS",
+        "payments_test": "TEST_SETTINGS",
+        "payments_worker": "WORKER_SETTINGS",
+    }
+    assert cluster.admin_sql(stack_check_value("ROLE_SETTINGS_SQL")).splitlines() == [
+        f"{role}|*|{stack_check_value(name)}" for role, name in pins.items()
+    ]
 
 
 async def test_a_membership_added_by_the_tester_shows_up_in_the_pin(cluster: Cluster) -> None:

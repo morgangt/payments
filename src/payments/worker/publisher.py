@@ -75,6 +75,7 @@ from payments.db.outbox import (
     Lease,
     OutboxStorageError,
     PublishFailure,
+    StorageErrorCode,
 )
 from payments.observability import Logger, get_logger
 from payments.worker.publisher_ports import OutboxPort, PublishPort, WakeupPort
@@ -395,7 +396,10 @@ class Publisher:
     async def _storage_unavailable(self, exc: OutboxStorageError, action: str) -> Outcome:
         self._storage_failures += 1
         delay = self._storage_backoff(self._storage_failures)
-        self._log.warning(
+        # Backed off like any other, but a fault of the server itself (58000, 58030) is an
+        # ERROR an operator must see while it lasts, as in the API and the worker's storage.
+        server_fault = exc.code is StorageErrorCode.SERVER_FAULT
+        (self._log.error if server_fault else self._log.warning)(
             "publisher.storage_unavailable",
             component="publisher",
             error_code=exc.code.value,

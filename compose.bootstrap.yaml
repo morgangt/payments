@@ -3,6 +3,11 @@
 #   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap        # .secrets/
 #   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test   # .secrets-test/
 #
+# The README runs each behind a host-side check that .secrets, .secrets-test and artifacts are
+# not symlinks: the container sees only the target of one, which it would hand to uid 10001.
+# The entrypoint refuses one as well: the source of each bind mount must be a directory of the
+# expected name (SECRETS_HOST_NAME, `artifacts`), and a root directory is taken over only with a
+# mode within 0755, the one Docker creates.
 # Existing files are kept and validated, missing ones are created (64 hex characters, 0600).
 # No network, read-only root filesystem; the only writable paths are the secrets directory and,
 # for bootstrap-test, ./artifacts (the run directory of the qa container). The entrypoint
@@ -30,6 +35,7 @@ services:
     environment:
       SECRETS_DIR: /secrets
       SECRETS_PROFILE: local
+      SECRETS_HOST_NAME: .secrets  # the entrypoint checks the mount's source
     volumes:
       - type: bind
         source: ./.secrets
@@ -42,6 +48,7 @@ services:
     environment:
       SECRETS_DIR: /secrets
       SECRETS_PROFILE: test
+      SECRETS_HOST_NAME: .secrets-test
       # The run directory of `qa` (compose.test.yaml mounts it at /app/artifacts): created or
       # taken over for uid 10001 here, so the reports need no `chmod 0777` on the host.
       ARTIFACTS_DIR: /artifacts

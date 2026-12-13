@@ -1,6 +1,11 @@
 # secrets — never commit
 .secrets/
 .secrets-test/
+# the names themselves too: a committed symlink .secrets, .secrets-test or artifacts would
+# point bootstrap's bind mount elsewhere (tools/stack_check.sh checks nothing is tracked)
+/.secrets
+/.secrets-test
+/artifacts
 *.pem
 *.key
 

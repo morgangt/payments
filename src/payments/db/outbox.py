@@ -40,7 +40,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from payments.application.ports import StorageUnavailable
-from payments.db.repo import transient_state
+from payments.db.repo import SERVER_FAULTS, transient_state
 from payments.domain.constants import (
     PUBLISH_BACKOFF_JITTER_MS,
     PUBLISH_DELAY_WARNING_SECONDS,
@@ -78,8 +78,9 @@ _NOW: Final = sa.func.now()
 class StorageErrorCode(StrEnum):
     """Safe classification of a database failure; the only thing an error carries.
 
-    A log category only: the Publisher backs off on every one of them alike. Which SQLSTATEs
-    are transient comes from the shared list of :func:`payments.db.repo.transient_state`.
+    A log category only: the Publisher backs off on every one of them alike, and logs
+    :attr:`SERVER_FAULT` at ERROR, the others at WARNING. Which SQLSTATEs are transient comes
+    from the shared list of :func:`payments.db.repo.transient_state`.
     """
 
     CONNECTION = "db_connection"
@@ -88,6 +89,8 @@ class StorageErrorCode(StrEnum):
     STATEMENT_TIMEOUT = "db_statement_timeout"
     RESOURCES = "db_resources"
     AUTH = "db_auth"
+    # 58000, 58030: a fault of the server itself (payments.db.repo.SERVER_FAULTS).
+    SERVER_FAULT = "db_server_fault"
     TRANSIENT = "db_transient"  # any other transient SQLSTATE: rollback, deadlock, failover...
     INTEGRITY = "db_integrity"
     ERROR = "db_error"
@@ -220,9 +223,11 @@ def verify_task(
 _INTEGRITY_CLASS: Final = "23"
 # Names of the shared transient list (payments.db.repo.transient_state) that have a category
 # of their own: an operator looks at different things for each. Any other transient name is
-# TRANSIENT. 57P0x shutdown and 25P03 idle timeout end the session like a lost link.
+# TRANSIENT. 57P0x shutdown and 25P03 idle timeout end the session like a lost link; the
+# server faults an operator must see while they last (ERROR, as in the API) have their own.
 _CATEGORIES: Final[Mapping[str, StorageErrorCode]] = MappingProxyType(
     {
+        **dict.fromkeys(SERVER_FAULTS, StorageErrorCode.SERVER_FAULT),
         "lock_timeout": StorageErrorCode.LOCK_TIMEOUT,
         "statement_timeout": StorageErrorCode.STATEMENT_TIMEOUT,
         "connection_failed": StorageErrorCode.CONNECTION,

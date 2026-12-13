@@ -1347,6 +1347,38 @@ async def test_storage_lost_while_marking_is_logged_exactly(
     ]
 
 
+@pytest.mark.parametrize(
+    ("code", "level"),
+    [
+        (StorageErrorCode.SERVER_FAULT, "ERROR"),  # 58000, 58030
+        (StorageErrorCode.TRANSIENT, "WARNING"),
+        (StorageErrorCode.CONNECTION, "WARNING"),
+        (StorageErrorCode.ERROR, "WARNING"),
+    ],
+)
+async def test_a_fault_of_the_server_itself_is_an_error_any_other_outage_a_warning(
+    code: StorageErrorCode, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Backed off alike; only the level differs, as in the API and the worker's storage."""
+    r = rig(claims=[OutboxStorageError(code)], backoff=0.01)
+    assert await r.publisher.step() is Outcome.STORAGE_DOWN
+    assert r.backoffs == [1]
+    assert logged(caplog, "publisher.storage_unavailable") == [
+        (
+            "publisher.storage_unavailable",
+            level,
+            {
+                "component": "publisher",
+                "error_code": code.value,
+                "reason": "claim",
+                "count": 1,
+                "delay_seconds": 0.01,
+            },
+            False,
+        )
+    ]
+
+
 async def test_released_row_is_logged_exactly(caplog: pytest.LogCaptureFixture) -> None:
     task = make_task(publish_attempts=3)
     r = rig(claims=[task], results=[hang])

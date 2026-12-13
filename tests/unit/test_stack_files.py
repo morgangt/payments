@@ -21,6 +21,8 @@ import pytest
 import yaml
 
 from payments.settings import DiagSettings
+from tests.integration.services import large_object_writers
+from tests.stack_check_values import stack_check_value
 
 pytestmark = pytest.mark.unit
 
@@ -191,7 +193,13 @@ def test_role_session_settings_follow_spec_2_3() -> None:
         "lock_timeout": "5s",
         "statement_timeout": "5s",
         "idle_in_transaction_session_timeout": "30s",
+        # A superuser's parameter: the one setting the role cannot change or drop itself.
+        "temp_file_limit": "256MB",
     }
+    # Nobody else gets a limit on temporary files: they may write tables anyway.
+    assert [role for role, values in settings.items() if "temp_file_limit" in values] == [
+        "payments_diag"
+    ]
 
 
 def test_only_the_diagnostics_role_has_a_connection_limit() -> None:
@@ -238,6 +246,32 @@ def test_init_script_passes_passwords_through_the_environment() -> None:
     assert "SET log_min_error_statement = 'panic';" in script
 
 
+# What a session that sets a password turns off first: no log line of any kind may carry the
+# statement (an error, a slow statement, a sampled one, a sampled transaction).
+QUIET_LOG = (
+    "SET log_statement = 'none';",
+    "SET log_min_error_statement = 'panic';",
+    "SET log_min_duration_statement = -1;",
+    "SET log_min_duration_sample = -1;",
+    "SET log_transaction_sample_rate = 0;",
+)
+
+
+def test_sessions_that_set_passwords_log_no_statement_whatever_the_settings() -> None:
+    """tools/init-db.sh and the README's command that sets payments_diag's password again."""
+    init = _text("tools/init-db.sh")
+    readme = _text("README.md")
+    (fix,) = [
+        block
+        for block in re.findall(r"^```bash\n(.*?)\n```$", readme, re.DOTALL | re.MULTILINE)
+        if "ALTER ROLE payments_diag PASSWORD" in block
+    ]
+    for where, text in (("tools/init-db.sh", init), ("README.md", fix)):
+        assert "\n".join(QUIET_LOG) + "\n" in text, where
+        # ... before the first \getenv, i.e. before any password reaches the session
+        assert text.index(QUIET_LOG[-1]) < text.index("\\getenv pw_"), where
+
+
 def test_init_script_runs_each_step_in_one_transaction() -> None:
     calls = [
         line.strip()
@@ -268,6 +302,144 @@ def test_large_object_writers_are_revoked_in_template1_and_the_main_database() -
         "lo_truncate64",
         "lo_unlink",
     }
+
+
+def test_the_large_object_writers_are_listed_once() -> None:
+    """init-db.sh holds the list; the suites' containers read it from there, and the README's
+    commands for an older stack repeat it word for word."""
+    listed = re.search(r"readonly LO_WRITERS='([^']*)'", _text("tools/init-db.sh"))
+    assert listed is not None
+    assert large_object_writers() == " ".join(listed[1].split())
+    readme = " ".join(_text("README.md").split())
+    assert f"REVOKE EXECUTE ON FUNCTION {large_object_writers()} FROM PUBLIC" in readme
+
+
+def test_stack_check_looks_for_any_large_object_function_but_the_read_only_ones() -> None:
+    sql = stack_check_value("LO_WRITERS_SQL")
+    assert "p.proname ~ '^lo(_|read$|write$)'" in sql
+    # The readers are exempt by name only in pg_catalog: lo_get of another schema is a writer
+    # for all this check knows.
+    readers = re.search(
+        r"AND NOT \(p\.pronamespace = 'pg_catalog'::regnamespace AND p\.proname IN \(([^)]*)\)\)",
+        sql,
+    )
+    assert readers is not None
+    assert {name.strip(" '") for name in readers[1].split(",")} == {
+        "lo_close",
+        "lo_get",
+        "loread",
+        "lo_lseek",
+        "lo_lseek64",
+        "lo_tell",
+        "lo_tell64",
+    }
+    assert "lo_creat" not in sql  # no list of writers to fall behind PostgreSQL
+
+
+def test_stack_check_pins_the_role_settings_of_the_init_script_in_any_order() -> None:
+    """Its pins are init-db.sh's settings sorted, as its SQL prints a row's settings."""
+    canonical = {"timezone": "TimeZone"}  # the name pg_db_role_setting stores
+    settings: dict[str, list[str]] = {}
+    for statement in _sql_statements(_init_sh_sql()):
+        match = re.fullmatch(r"ALTER ROLE (\w+) SET (\w+) = '?([^']+)'?", statement)
+        if match:
+            name = canonical.get(match[2], match[2])
+            settings.setdefault(match[1], []).append(f"{name}={match[3]}")
+    pins = {
+        "migrator": "MIGRATOR_SETTINGS",
+        "payments_api": "API_SETTINGS",
+        "payments_worker": "WORKER_SETTINGS",
+        "payments_diag": "DIAG_SETTINGS",
+        "payments_test": "TEST_SETTINGS",
+    }
+    assert {role: stack_check_value(name) for role, name in pins.items()} == {
+        role: ",".join(sorted(values)) for role, values in settings.items()
+    }
+    # Byte order, as Python sorts: "TimeZone" before the lower-case names in any locale.
+    assert 'ORDER BY c COLLATE "C"' in stack_check_value("ROLE_SETTINGS_SQL")
+
+
+def test_stack_check_pins_every_membership_in_the_stacks_roles() -> None:
+    """Only the granted role is filtered by name: a member such as pg_monitor still shows."""
+    sql = stack_check_value("MEMBERSHIPS_SQL")
+    assert "WHERE r.rolname !~ '^pg_' ORDER BY" in sql
+    assert "m.rolname !~" not in sql
+
+
+# --- stack_check.sh: the probe that makes the administrator a member of payments_it ---------
+
+
+def _admin_in_group_probe(
+    tmp_path: Path, *, admitted: bool = False, interrupt: str = "", fail: str = ""
+) -> tuple[int, list[str]]:
+    """ADMIN_IN_GROUP_PROBE under sh with psql and cat stubbed: its exit code and what it ran
+    (the -c of payments_test, "admin" for the administrator's login). ``interrupt`` names the
+    signal sent to the script during that login; ``fail`` names the statement whose psql
+    fails."""
+    log = tmp_path / "psql.log"
+    refusal = "password authentication failed" if admitted else "pg_hba.conf rejects connection"
+    stubs = f"""
+cat() {{ :; }}
+psql() {{
+    case "$*" in
+        *"-U payments_admin"*)
+            echo admin >>"{log}"
+            {f"kill -{interrupt} $$" if interrupt else ":"}
+            echo "FATAL: {refusal}"
+            return 2 ;;
+    esac
+    shift $(($# - 1))
+    echo "$1" >>"{log}"
+    case "$1" in "{fail or "-"}") return 3 ;; esac
+}}
+"""
+    result = subprocess.run(
+        ["sh", "-c", stubs + stack_check_value("ADMIN_IN_GROUP_PROBE")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return result.returncode, log.read_text(encoding="utf-8").splitlines()
+
+
+GRANT = "GRANT payments_it TO payments_admin"
+REVOKE = "REVOKE payments_it FROM payments_admin"
+
+
+def test_the_probe_passes_when_pg_hba_refuses_the_member_and_takes_the_grant_back(
+    tmp_path: Path,
+) -> None:
+    assert _admin_in_group_probe(tmp_path) == (0, [GRANT, "admin", REVOKE])
+
+
+def test_the_probe_fails_when_the_member_gets_through_and_still_takes_the_grant_back(
+    tmp_path: Path,
+) -> None:
+    assert _admin_in_group_probe(tmp_path, admitted=True) == (1, [GRANT, "admin", REVOKE])
+
+
+@pytest.mark.parametrize(("signal", "code"), [("INT", 130), ("TERM", 143), ("HUP", 129)])
+def test_an_interrupted_probe_takes_the_grant_back(tmp_path: Path, signal: str, code: int) -> None:
+    """A signal while the administrator logs in: the membership does not stay, and the exit
+    code is the shell's own for that signal (128 + its number)."""
+    assert _admin_in_group_probe(tmp_path, interrupt=signal) == (code, [GRANT, "admin", REVOKE])
+
+
+def test_every_probe_of_stack_check_exits_with_the_code_of_its_signal() -> None:
+    """The probe that creates stack_check_it is inline; both trap the three signals alike."""
+    script = _text("tools/stack_check.sh")
+    traps = re.findall(r"^ *trap (\"exit \d+\" \w+(?: \w+)*)$", script, re.MULTILINE)
+    assert traps == ['"exit 130" INT', '"exit 143" TERM', '"exit 129" HUP'] * 2
+
+
+def test_a_failed_revoke_fails_the_probe(tmp_path: Path) -> None:
+    assert _admin_in_group_probe(tmp_path, fail=REVOKE) == (1, [GRANT, "admin", REVOKE])
+
+
+def test_a_failed_grant_fails_the_probe_without_a_login(tmp_path: Path) -> None:
+    # The REVOKE of a membership that was never granted is a warning in PostgreSQL, not an error.
+    assert _admin_in_group_probe(tmp_path, fail=GRANT) == (1, [GRANT, REVOKE])
 
 
 @pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
@@ -662,3 +834,206 @@ def test_secrets_never_enter_the_build_context() -> None:
     assert {".env*", "!.env.example", ".claude"} <= ignored
     gitignored = set(_text(".gitignore").split())
     assert {".secrets/", ".secrets-test/", ".env"} <= gitignored
+
+
+# --- stack_check.sh: helpers ------------------------------------------------------------------
+
+
+def _stack_check_function(name: str) -> str:
+    """The definition of shell function ``name`` in tools/stack_check.sh, as written there."""
+    script = _text("tools/stack_check.sh")
+    one_line = re.search(rf"^{name}\(\) \{{.*\}}$", script, re.MULTILINE)
+    if one_line:
+        return one_line[0]
+    block = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", script, re.MULTILINE | re.DOTALL)
+    assert block is not None, name
+    return block[0]
+
+
+def test_a_note_prints_every_argument() -> None:
+    """A note may be split over several arguments, as the one about diag's password is."""
+    result = subprocess.run(
+        ["bash", "-c", _stack_check_function("note") + '\nnote "first part" "second" "third"'],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert result.stdout == "NOTE  first part second third\n"
+
+
+def test_every_note_of_stack_check_is_printed_whole() -> None:
+    script = _text("tools/stack_check.sh")
+    assert re.search(r"^ *note \S.*\\$", script, re.MULTILINE)  # a note over several lines
+    assert "printf 'NOTE  %s\\n' \"$*\"" in _stack_check_function("note")
+
+
+# --- bootstrap from the host: never past a symbolic link -----------------------------------
+
+
+BOOT_DIRS = (".secrets", ".secrets-test", "artifacts")
+
+
+def _bootstrap_run(tmp_path: Path, link: str | None) -> subprocess.CompletedProcess[str]:
+    """stack_check.sh's bootstrap_run in ``tmp_path`` with docker stubbed; ``link`` is made a
+    symbolic link to an empty directory elsewhere."""
+    for name in BOOT_DIRS:
+        if name == link:
+            elsewhere = tmp_path / "elsewhere"
+            elsewhere.mkdir()
+            (tmp_path / name).symlink_to(elsewhere)
+        else:
+            (tmp_path / name).mkdir()
+    log = tmp_path / "docker.log"
+    script = "\n".join(
+        [
+            f'docker() {{ echo "docker $*" >> "{log}"; }}',
+            "BOOT=(docker compose -p stack-check-bootstrap -f compose.bootstrap.yaml)",
+            _stack_check_function("bootstrap_run"),
+            "bootstrap_run bootstrap-test",
+        ]
+    )
+    return subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize("link", BOOT_DIRS)
+def test_stack_check_runs_no_bootstrap_past_a_symbolic_link(tmp_path: Path, link: str) -> None:
+    result = _bootstrap_run(tmp_path, link)
+    assert result.returncode == 1
+    assert result.stderr == f"{link} is a symbolic link: bootstrap-test not run\n"
+    assert not (tmp_path / "docker.log").exists()
+
+
+def test_stack_check_runs_bootstrap_when_no_directory_is_a_link(tmp_path: Path) -> None:
+    result = _bootstrap_run(tmp_path, None)
+    assert result.returncode == 0, result.stderr
+    boot = "docker compose -p stack-check-bootstrap -f compose.bootstrap.yaml"
+    log = (tmp_path / "docker.log").read_text(encoding="utf-8")
+    assert log == f"{boot} run --rm bootstrap-test\n"
+
+
+def test_every_bootstrap_on_the_host_goes_through_the_symlink_guard() -> None:
+    """Each shell script of tools/ that runs a service of compose.bootstrap.yaml does it only
+    in stack_check.sh's bootstrap_run (the README's blocks: tests/unit/test_readme.py)."""
+    runs: dict[str, list[str]] = {}
+    for script in sorted(TOOLS.glob("*.sh")):
+        if script.name == "bootstrap-entrypoint.sh":  # runs in the container, not on the host
+            continue
+        lines = [
+            line.strip()
+            for line in script.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("#")
+            and (
+                "bootstrap_run" in line
+                or (re.search(r"\brun\b", line) and re.search(r"bootstrap|BOOT\b", line))
+            )
+        ]
+        if lines:
+            runs[script.name] = lines
+    assert runs == {
+        "stack_check.sh": [
+            "bootstrap_run() {",
+            '"${BOOT[@]}" run --rm "$1"',
+            'check "bootstrap-test creates or keeps .secrets-test/" bootstrap_run bootstrap-test',
+            "bootstrap_summary() { bootstrap_run bootstrap-test 2>/dev/null | tail -n 1; }",
+            'check "bootstrap creates or keeps .secrets/ (for the local stack)" '
+            "bootstrap_run bootstrap",
+        ]
+    }
+    guard = _stack_check_function("bootstrap_run")
+    assert "for dir in .secrets .secrets-test artifacts; do" in guard
+    assert guard.index('if test -L "$dir"; then') < guard.index('"${BOOT[@]}" run --rm "$1"')
+    # Otherwise BOOT only builds and cleans up (down), which mount nothing.
+    script = _text("tools/stack_check.sh")
+    uses = re.findall(r'"\$\{BOOT\[@\]\}" (\w+)', script)
+    assert sorted(uses) == ["build", "down", "run"]
+
+
+def test_nothing_of_the_bootstrap_names_may_be_committed() -> None:
+    """A tracked symlink .secrets, .secrets-test or artifacts would reach every clone: the
+    names are ignored as files too, not only as directories, and stack_check.sh asks git."""
+    ignored = _text(".gitignore").splitlines()
+    for name in BOOT_DIRS:
+        assert f"/{name}" in ignored
+    assert "git ls-files -- .secrets .secrets-test artifacts" in _text("tools/stack_check.sh")
+
+
+# --- stack_check.sh: the role pin ----------------------------------------------------------
+
+
+ROLE_ATTRIBUTES = (
+    "rolcanlogin",
+    "rolpassword IS NULL",
+    "rolsuper",
+    "rolinherit",
+    "rolcreaterole",
+    "rolcreatedb",
+    "rolreplication",
+    "rolbypassrls",
+    "rolconnlimit",
+    "coalesce(rolvaliduntil::text, 'none')",
+)
+
+
+def test_stack_check_pins_every_attribute_of_every_role() -> None:
+    sql = stack_check_value("ROLES_SQL")
+    columns, _, rest = sql.removeprefix("SELECT rolname, ").partition(" FROM pg_authid")
+    assert columns == ", ".join(ROLE_ATTRIBUTES)
+    assert rest == " WHERE rolname !~ '^pg_' ORDER BY 1"
+    script = _text("tools/stack_check.sh")
+    assert '"$TEST_ROLES" admin "$ROLES_SQL"' in script
+    assert '"$LOCAL_ROLES" local_admin "$ROLES_SQL"' in script
+    assert "SELECT rolname, rolsuper" not in script  # no partial pin of the roles left
+
+
+def _pinned_roles(name: str) -> dict[str, dict[str, str]]:
+    return {
+        row.split("|")[0]: dict(zip(ROLE_ATTRIBUTES, row.split("|")[1:], strict=True))
+        for row in stack_check_value(name).splitlines()
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "extra"), [("TEST_ROLES", "payments_test"), ("LOCAL_ROLES", "payments_diag")]
+)
+def test_the_role_pins_are_those_init_db_creates(name: str, extra: str) -> None:
+    """Every CREATE ROLE of init-db.sh: what it says explicitly, the defaults otherwise."""
+    roles = _pinned_roles(name)
+    app = {"migrator", "payments_api", "payments_worker", extra}
+    assert set(roles) == app | {"payments_admin"} | (
+        {"payments_it"} if extra == "payments_test" else set()
+    )
+    created = {
+        match[1]: match[2].split()
+        for match in re.finditer(r"CREATE ROLE (\w+) ([^;]*?)(?: PASSWORD|;)", _init_sh_sql())
+    }
+    words = {
+        "rolcanlogin": ("LOGIN", "NOLOGIN"),
+        "rolsuper": ("SUPERUSER", "NOSUPERUSER"),
+        "rolinherit": ("INHERIT", "NOINHERIT"),
+        "rolcreaterole": ("CREATEROLE", "NOCREATEROLE"),
+        "rolcreatedb": ("CREATEDB", "NOCREATEDB"),
+        "rolreplication": ("REPLICATION", "NOREPLICATION"),
+        "rolbypassrls": ("BYPASSRLS", "NOBYPASSRLS"),
+    }
+    defaults = {"rolinherit": "t"}  # CREATE ROLE's default; the others default to false
+    for role, attributes in roles.items():
+        if role == "payments_admin":  # the bootstrap superuser of initdb, not init-db.sh's
+            assert set(attributes.values()) - {"-1", "none"} == {"t", "f"}
+            assert attributes["rolsuper"] == "t" and attributes["rolpassword IS NULL"] == "f"
+            continue
+        said = created[role]
+        for column, (yes, no) in words.items():
+            value = "t" if yes in said else "f" if no in said else defaults.get(column, "f")
+            assert attributes[column] == value, (role, column)
+        limit = re.search(r"CONNECTION LIMIT (\d+)", " ".join(said))
+        assert attributes["rolconnlimit"] == (limit[1] if limit else "-1"), role
+        assert attributes["coalesce(rolvaliduntil::text, 'none')"] == "none"
+        assert attributes["rolpassword IS NULL"] == ("t" if role == "payments_it" else "f")

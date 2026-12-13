@@ -331,6 +331,134 @@ def test_tier_line_is_marked_for_the_final_update() -> None:
     assert re.search(r"<!-- tier: .+ -->\n\*\*Достигнутый тир: ", text)
 
 
+# --- the symlink guards before bootstrap -----------------------------------------------------
+
+# Inside the container the mount is already the symlink's target, which bootstrap would hand to
+# uid 10001; so the host refuses a link first. An `if`, not `test ! -L ... && docker ...`: a
+# failed command before the last `&&` neither stops `bash -e` nor fires the ERR trap of a
+# keep-going block, so bootstrap would be skipped without a word.
+QA_GUARD = (
+    "if test ! -L artifacts && test ! -L .secrets-test; then",
+    "else",
+    "    echo 'artifacts or .secrets-test is a symbolic link: bootstrap-test not run' >&2; false",
+    "fi",
+)
+SECRETS_GUARD = (
+    "if test ! -L .secrets; then",
+    "else",
+    "    echo '.secrets is a symbolic link: bootstrap not run' >&2; false",
+    "fi",
+)
+
+
+def _spec_qa_block() -> list[str]:
+    """The commands of spec §8.3 for the run in a separate project, as the spec lists them."""
+    text = (ROOT / "docs" / "payments-spec-v1.2.md").read_text(encoding="utf-8")
+    section = text.split("\n### 8.3.", 1)[1].split("\n### ", 1)[0]
+    (block,) = [b for b in bash_blocks(section) if any("QA_PROJECT" in s for s in b.lines)]
+    return list(block.lines)
+
+
+def _guarded(command: str, guard: tuple[str, ...]) -> list[str]:
+    return [guard[0], f"    {command}", *guard[1:]]
+
+
+def test_the_qa_block_is_spec_8_3_word_for_word_behind_the_symlink_guard() -> None:
+    spec = _spec_qa_block()
+    (at,) = [i for i, line in enumerate(spec) if "--rm bootstrap-test" in line]
+    assert list(marked()[-1].lines) == [*spec[:at], *_guarded(spec[at], QA_GUARD), *spec[at + 1 :]]
+
+
+def test_every_bootstrap_in_the_readme_runs_behind_the_symlink_guard() -> None:
+    guards = {"bootstrap": SECRETS_GUARD, "bootstrap-test": QA_GUARD}
+    found = 0
+    for block in bash_blocks(README.read_text(encoding="utf-8")):
+        lines = list(block.lines)
+        for index, line in enumerate(lines):
+            run = re.search(
+                r"compose\.bootstrap\.yaml run --build --rm (bootstrap(?:-test)?)\b", line
+            )
+            if run is None:
+                continue
+            found += 1
+            command = line.strip()
+            assert lines[index - 1 : index + 4] == _guarded(command, guards[run.group(1)]), (
+                f"README.md block at line {block.line}"
+            )
+    assert found == 3  # the reviewer's start, the host requirements, the QA run
+
+
+def _run_guard(tmp_path: Path, block: Block, links: tuple[str, ...]) -> tuple[int, str, str]:
+    """The block up to its guard's ``fi`` in the clean-clone runner's shell, ``docker`` stubbed,
+    in a directory where ``links`` are symlinks: exit code, docker calls, recorded failures."""
+    for name in links:
+        (tmp_path / f"{name}-target").mkdir()
+        (tmp_path / name).symlink_to(tmp_path / f"{name}-target")
+    prelude = re.search(
+        r"cat <<'PRELUDE'\n(.*?)\nPRELUDE\n", SCRIPT.read_text(encoding="utf-8"), re.DOTALL
+    )
+    assert prelude is not None
+    lines = list(block.lines)
+    body = lines[: lines.index("fi") + 1]
+    calls, failures = tmp_path / "calls", tmp_path / "failures"
+    calls.touch()
+    failures.touch()
+    runner = "\n".join(
+        [
+            prelude.group(1),
+            'docker() { printf "%s\\n" "$*" >>"$CALLS"; }',
+            f"cc_block 1 {block.mode} {block.line}",
+            *body,
+            "cc_block_end",
+        ]
+    )
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", runner],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "CALLS": str(calls), "CC_FAILURES": str(failures)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return (
+        result.returncode,
+        calls.read_text(encoding="utf-8"),
+        failures.read_text(encoding="utf-8"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("which", "links"),
+    [
+        (0, (".secrets",)),
+        (-1, ("artifacts",)),
+        (-1, (".secrets-test",)),
+        (-1, ("artifacts", ".secrets-test")),
+    ],
+)
+def test_a_symlink_stops_bootstrap_and_fails_the_block_visibly(
+    tmp_path: Path, which: int, links: tuple[str, ...]
+) -> None:
+    block = marked()[which]
+    code, calls, failures = _run_guard(tmp_path, block, links)
+    assert calls == ""  # bootstrap never ran on the link's target
+    if block.mode == "strict":
+        assert code != 0  # bash -e stops the run
+    else:
+        assert code == 0  # the block goes on, with the failure recorded
+        assert failures.startswith("block 1 (keep-going, "), failures
+
+
+@pytest.mark.parametrize(("which", "service"), [(0, "bootstrap"), (-1, "bootstrap-test")])
+def test_without_a_symlink_bootstrap_runs_and_nothing_fails(
+    tmp_path: Path, which: int, service: str
+) -> None:
+    code, calls, failures = _run_guard(tmp_path, marked()[which], ())
+    assert (code, failures) == (0, "")
+    assert calls == f"compose -f compose.bootstrap.yaml run --build --rm {service}\n"
+
+
 # --- the parsers themselves ----------------------------------------------------------------
 
 
