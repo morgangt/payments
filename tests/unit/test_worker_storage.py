@@ -22,8 +22,6 @@ from typing import Any, cast
 import asyncpg
 import pytest
 from asyncpg.exceptions._base import DataError as ClientDataError
-from hypothesis import given
-from hypothesis import strategies as st
 from pydantic import SecretStr
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -48,31 +46,9 @@ from payments.domain.constants import TaskKind
 from payments.domain.transitions import NewTask
 from payments.observability import JsonFormatter
 from payments.settings import WorkerSettings
+from tests.storage_support import wrapped
 
 pytestmark = pytest.mark.unit
-
-SECRET_SQL = "UPDATE payments SET status = 'x' WHERE id = 'secret-id'"
-SECRET_PARAMS = {"password": "hunter2-dsn-secret"}
-
-
-class _Orig(Exception):
-    """The adapter-level error SQLAlchemy keeps in ``orig``; it copies ``sqlstate``."""
-
-    def __init__(self, message: str, sqlstate: str | None) -> None:
-        super().__init__(message)
-        self.sqlstate = sqlstate
-
-
-def wrapped(
-    kind: type[sa_exc.DBAPIError],
-    sqlstate: str | None,
-    *,
-    invalidated: bool = False,
-    cause: BaseException | None = None,
-) -> sa_exc.DBAPIError:
-    orig = _Orig(f"server text {SECRET_SQL}", sqlstate)
-    orig.__cause__ = cause
-    return kind(SECRET_SQL, SECRET_PARAMS, orig, connection_invalidated=invalidated)
 
 
 def code_of(error: Exception) -> tuple[type[Exception], str]:
@@ -189,32 +165,6 @@ def test_other_errors_are_neither_retried_nor_conflicts(
     error: BaseException, expected: str
 ) -> None:
     assert code_of(translate_error(error)) == (StorageError, expected)
-
-
-@given(
-    st.text(alphabet="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=5, max_size=5),
-    st.sampled_from([sa_exc.OperationalError, sa_exc.DatabaseError, sa_exc.IntegrityError]),
-)
-@pytest.mark.property
-def test_every_sqlstate_maps_by_class_only(state: str, kind: type[sa_exc.DBAPIError]) -> None:
-    error = translate_error(wrapped(kind, state))
-    assert re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", str(error))
-    retry = state[:2] in {"08", "28", "40", "53", "57"} or state in {
-        "55P03",
-        "55006",
-        "25006",
-        "25P03",
-        "25P04",
-        "3D000",
-        "58000",
-        "58030",
-    }
-    if retry:
-        assert isinstance(error, StorageUnavailable)
-    elif state[:2] in {"22", "23"}:
-        assert isinstance(error, StorageConflict)
-    else:
-        assert type(error) is StorageError
 
 
 def test_translated_errors_carry_only_the_code() -> None:

@@ -241,3 +241,12 @@ def configure_logging(service: str, level: str = "INFO") -> None:
     # A formatting error must not dump the record's raw arguments to stderr.
     logging.raiseExceptions = False
     adopt_library_loggers()
+
+
+def flush_logging() -> None:
+    """Flush and close every log handler.
+
+    For a process that ends with ``os._exit`` (no ``atexit``, no interpreter shutdown): the
+    last lines, such as the reason of the exit, would otherwise stay in a buffer.
+    """
+    logging.shutdown()

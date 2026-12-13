@@ -60,7 +60,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import logging
 import os
 import signal
 import sys
@@ -69,7 +68,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, Final, NoReturn
 
-from payments.observability import Logger, get_logger
+from payments.observability import Logger, flush_logging, get_logger
 
 MAX_SHUTDOWN_SECONDS: Final = 25.0  # the settings bound of SHUTDOWN_SECONDS
 CANCEL_SECONDS: Final = 1.0
@@ -444,7 +443,7 @@ def run_supervised(
 
 
 def _flush_and_exit(code: int) -> NoReturn:
-    logging.shutdown()
+    flush_logging()
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(OSError, ValueError):
             stream.flush()
