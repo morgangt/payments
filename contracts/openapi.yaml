@@ -206,7 +206,10 @@ components:
     Location:
       description: Путь к созданному платежу
       required: true
-      schema: {type: string}
+      schema:
+        type: string
+        pattern: '^/api/v1/payments/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
     IdempotencyReplayed:
       description: true для повтора с тем же ключом
       required: true
@@ -416,8 +419,8 @@ components:
       additionalProperties: false
       required: [payment_id, amount, currency, status, failure_code, processed_at]
       properties:
-        payment_id: {type: string}
-        amount: {type: string}
+        payment_id: {$ref: '#/components/schemas/Uuid'}
+        amount: {$ref: '#/components/schemas/Amount'}
         currency: {type: string, enum: [RUB, USD, EUR]}
         status: {type: string, enum: [succeeded, failed]}
         failure_code:
@@ -425,7 +428,7 @@ components:
             - type: string
               enum: [declined, processing_exhausted]
             - type: 'null'
-        processed_at: {type: string}
+        processed_at: {$ref: '#/components/schemas/Timestamp'}
 
     PaymentEvent:
       type: object
@@ -433,8 +436,8 @@ components:
       description: Каноническая сериализация RFC 8785, одинакова для всех повторов
       required: [event_id, event_type, api_version, created_at, data]
       properties:
-        event_id: {type: string}
+        event_id: {$ref: '#/components/schemas/Uuid'}
         event_type: {type: string, enum: [payment.succeeded, payment.failed]}
         api_version: {type: string, const: v1}
-        created_at: {type: string}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
         data: {$ref: '#/components/schemas/PaymentEventData'}
