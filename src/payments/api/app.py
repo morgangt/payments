@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from payments.api import openapi_docs as docs
 from payments.api.auth import SecurityMiddleware
+from payments.api.body import ClientGone
 from payments.api.errors import FieldError, ProblemError, problem_body, problem_headers
 from payments.api.routes import ApiDeps, router
 from payments.api.schemas import Problem
@@ -64,6 +65,12 @@ async def _on_storage(_: Request, exc: Exception) -> Response:
     return _problem_response(ProblemError(503, "service_unavailable", headers={"Retry-After": "2"}))
 
 
+async def _on_client_gone(_: Request, exc: Exception) -> Response:
+    # Nobody is listening any more; this is not a server error.
+    log.info("http.client_disconnected")
+    return Response(status_code=400)
+
+
 async def _on_unexpected(_: Request, exc: Exception) -> Response:
     # The outer middleware logs the error; the client never sees a traceback.
     return _problem_response(ProblemError(500, "internal_error"))
@@ -108,6 +115,8 @@ def create_app(
         openapi_url=None,
         docs_url=None,
         redoc_url=None,
+        # No 307 to a slash-less path built from the client's Host: unknown paths are 404.
+        redirect_slashes=False,
         lifespan=lifespan or _noop,
     )
     app.state.deps = deps
@@ -117,6 +126,7 @@ def create_app(
         StarletteHTTPException: _on_http,
         RequestValidationError: _on_validation,
         StorageUnavailable: _on_storage,
+        ClientGone: _on_client_gone,
         Exception: _on_unexpected,
     }
     for exc_type, handler in handlers.items():
