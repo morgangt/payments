@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 import yaml
 from tools import compose_policy
-from tools.compose_policy import check_bootstrap, check_stack, published_ports
+from tools.compose_policy import TMP, Mount, check_bootstrap, check_stack, mounts, published_ports
 
 pytestmark = [pytest.mark.unit, pytest.mark.case("OPS-03")]
 
@@ -55,23 +55,38 @@ def test_bootstrap_follows_the_policy(bootstrap_model: dict[str, Any]) -> None:
     assert check_bootstrap(bootstrap_model) == []
 
 
-def test_both_stacks_define_the_same_services(
+def test_both_stacks_define_the_same_services_but_the_forwarder(
     local: dict[str, Any], test_stack: dict[str, Any]
 ) -> None:
-    assert set(local["services"]) == set(test_stack["services"])
+    assert set(local["services"]) == set(test_stack["services"]) | {"api-proxy"}
 
 
-def test_only_the_api_publishes_and_only_on_loopback(local: dict[str, Any]) -> None:
+def test_only_the_forwarder_publishes_and_only_on_loopback(local: dict[str, Any]) -> None:
     published = {
         name: published_ports(service)
         for name, service in local["services"].items()
         if published_ports(service)
     }
-    assert published == {"api": [("127.0.0.1", 8000)]}
+    assert published == {"api-proxy": [("127.0.0.1", 8000)]}
+
+
+def test_api_reaches_the_host_only_through_the_forwarder(local: dict[str, Any]) -> None:
+    networks = local["networks"]
+    assert networks["ingress"]["internal"] is True
+    assert "internal" not in (networks["edge"] or {})
+    on_edge = {n for n, s in local["services"].items() if "edge" in s.get("networks", [])}
+    assert on_edge == {"api-proxy"}
+    proxy = local["services"]["api-proxy"]
+    assert "secrets" not in proxy
+    assert proxy["entrypoint"][:3] == ["nginx", "-e", "stderr"]
+    conf = (ROOT / "tools/nginx-api-proxy.conf").read_text(encoding="utf-8")
+    assert "proxy_pass $api;" in conf
+    assert "set $api api:8000;" in conf
 
 
 def test_test_stack_has_no_egress_and_no_published_port(test_stack: dict[str, Any]) -> None:
     assert "egress" not in test_stack["networks"]
+    assert "edge" not in test_stack["networks"]
     assert all(not published_ports(s) for s in test_stack["services"].values())
 
 
@@ -119,6 +134,31 @@ def test_no_secret_value_in_any_environment(
         for service in model["services"].values():
             for key in service.get("environment", {}):
                 assert not key.endswith(("PASSWORD", "_KEY", "_PASS", "TOKEN")), key
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("pgdata:/var/lib/postgresql/data", Mount("volume", "pgdata", False)),
+        ("./tools/a.conf:/etc/a.conf:ro", Mount("bind", "./tools/a.conf", True)),
+        ("./artifacts:/app/artifacts:rw,z", Mount("bind", "./artifacts", False)),
+        ("~/.ssh:/root/.ssh:ro", Mount("bind", "~/.ssh", True)),
+        ("${HOME}:/h", Mount("bind", "${HOME}", False)),
+        ("/:/host", Mount("bind", "/", False)),
+        ("/data", Mount("anonymous", "", False)),
+        ({"type": "volume", "target": "/x"}, Mount("anonymous", "", False)),
+        ({"type": "volume", "source": "v", "target": "/x"}, Mount("volume", "v", False)),
+        (
+            {"type": "bind", "source": "/srv/p/tools/x", "target": "/x", "read_only": True},
+            Mount("bind", "/srv/p/tools/x", True),
+        ),
+        ({"type": "tmpfs", "target": "/x"}, Mount("tmpfs", "", False)),
+        ({"type": "npipe", "source": "x", "target": "/x"}, Mount("other", "x", False)),
+        ({"type": "image", "source": "busybox", "target": "/x"}, Mount("other", "busybox", False)),
+    ],
+)
+def test_mounts_reads_short_and_long_syntax(entry: str | dict[str, Any], expected: Mount) -> None:
+    assert mounts({"volumes": [entry]}) == [expected]
 
 
 @pytest.mark.parametrize(
@@ -174,9 +214,23 @@ def _add_secret(name: str, secret: str) -> Mutation:
     return mutate
 
 
-def _network(name: str, **changes: Any) -> Mutation:
+def _network(network: str, /, **changes: Any) -> Mutation:
     def mutate(model: dict[str, Any]) -> None:
-        model["networks"].setdefault(name, {}).update(changes)
+        model["networks"].setdefault(network, {}).update(changes)
+
+    return mutate
+
+
+def _add_volume(name: str, volume: Any) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        _svc(model, name).setdefault("volumes", []).append(volume)
+
+    return mutate
+
+
+def _healthcheck(name: str, **changes: Any) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        _svc(model, name)["healthcheck"] = {**_svc(model, name)["healthcheck"], **changes}
 
     return mutate
 
@@ -185,24 +239,207 @@ def _new_service(model: dict[str, Any]) -> None:
     model["services"]["debug"] = copy.deepcopy(_svc(model, "migrate"))
 
 
+def _drop_service(name: str) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        del model["services"][name]
+
+    return mutate
+
+
+def _drop_network(name: str) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        del model["networks"][name]
+
+    return mutate
+
+
+def _top(kind: str, key: str, spec: Any) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        model.setdefault(kind, {})[key] = spec
+
+    return mutate
+
+
+def _sub(name: str, key: str, **changes: Any) -> Mutation:
+    """Merge ``changes`` into the mapping ``services.<name>.<key>``."""
+
+    def mutate(model: dict[str, Any]) -> None:
+        _svc(model, name)[key] = {**(_svc(model, name).get(key) or {}), **changes}
+
+    return mutate
+
+
+def _secret_ref(name: str, ref: dict[str, Any]) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        refs = _svc(model, name)["secrets"]
+        _svc(model, name)["secrets"] = [ref if r == ref["source"] else r for r in refs]
+
+    return mutate
+
+
+def _writable_tools_bind(model: dict[str, Any]) -> None:
+    volumes = _svc(model, "postgres")["volumes"]
+    _svc(model, "postgres")["volumes"] = [str(v).removesuffix(":ro") for v in volumes]
+
+
+# One mutation per rule of the policy (OPS-03): each must be reported.
+
+
 LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "postgres port": (_set("postgres", "ports", ["127.0.0.1:5432:5432"]), "postgres: must not"),
-    "api on all interfaces": (_set("api", "ports", ["8000:8000"]), "api: must publish only"),
-    "api on 0.0.0.0": (_set("api", "ports", ["0.0.0.0:8000:8000"]), "api: must publish only"),
-    "second api port": (
-        _set("api", "ports", ["127.0.0.1:8000:8000", "127.0.0.1:9000:9000"]),
-        "api: must publish only",
+    "proxy on all interfaces": (
+        _set("api-proxy", "ports", ["8000:8000"]),
+        "api-proxy: must publish only",
     ),
+    "proxy on 0.0.0.0": (
+        _set("api-proxy", "ports", ["0.0.0.0:8000:8000"]),
+        "api-proxy: must publish only",
+    ),
+    "second proxy port": (
+        _set("api-proxy", "ports", ["127.0.0.1:8000:8000", "127.0.0.1:9000:9000"]),
+        "api-proxy: must publish only",
+    ),
+    "api publishes itself": (
+        _set("api", "ports", ["127.0.0.1:8000:8000"]),
+        "api: must not publish ports",
+    ),
+    "no forwarder": (_drop_service("api-proxy"), "api-proxy: missing"),
+    "proxy gets api key": (_add_secret("api-proxy", "api_key"), "api-proxy: secrets"),
+    "proxy on data": (_set("api-proxy", "networks", ["ingress", "edge", "data"]), "api-proxy: n"),
+    "proxy floating image": (_set("api-proxy", "image", "nginx:alpine"), "api-proxy: image"),
+    "proxy as nginx user": (_set("api-proxy", "user", "101:101"), "api-proxy: must run as"),
+    "proxy before api": (
+        _set("api-proxy", "depends_on", {"api": {"condition": "service_started"}}),
+        "api-proxy: depends_on",
+    ),
+    "api on edge": (_set("api", "networks", ["data", "ingress", "edge"]), "api: networks"),
+    "smoke on edge": (_set("smoke", "networks", ["ingress", "delivery", "edge"]), "smoke: net"),
+    "edge internal": (_network("edge", internal=True), "network edge: must exist"),
+    "edge missing": (_drop_network("edge"), "network edge: must exist"),
+    "ingress open": (_network("ingress", internal=False), "network ingress: must be internal"),
     "mock port": (_set("webhook-mock", "ports", ["127.0.0.1:8080:8080"]), "webhook-mock"),
+    "ingress is an outside network": (
+        _network("ingress", external=True, name="bridge"),
+        "network ingress: must not set external",
+    ),
+    "ingress renamed": (
+        _network("ingress", name="open-net"),
+        "network ingress: name must be unset",
+    ),
+    "network driver_opts": (
+        _network("data", driver_opts={"com.docker.network.bridge.enable_icc": "true"}),
+        "network data: must not set driver_opts",
+    ),
+    "network driver": (_network("edge", driver="macvlan"), "network edge: must not set driver"),
+    "top-level configs": (
+        _top("configs", "sock", {"file": "/var/run/docker.sock"}),
+        "top level: must not set configs",
+    ),
+    "service configs": (_set("api", "configs", ["sock"]), "api: must not set configs"),
+    "secret from home": (
+        _top("secrets", "api_key", {"file": "~/.ssh/id_ed25519"}),
+        "secret api_key: file must be ./.secrets/api_key",
+    ),
+    "secret from the test directory": (
+        _top("secrets", "api_key", {"file": "./.secrets-test/api_key"}),
+        "secret api_key: file must be ./.secrets/api_key",
+    ),
+    "secret from another file": (
+        _top("secrets", "api_key", {"file": "./.secrets/webhook_key"}),
+        "secret api_key: file must be",
+    ),
+    "secret from the environment": (
+        _top("secrets", "api_key", {"environment": "API_KEY"}),
+        "secret api_key: only a file",
+    ),
+    "external secret": (_top("secrets", "api_key", {"external": True}), "secret api_key: only"),
+    "secret renamed": (
+        _top("secrets", "api_key", {"file": "./.secrets/api_key", "name": "shared_api_key"}),
+        "secret api_key: name must be unset",
+    ),
+    "volume renamed": (_top("volumes", "pgdata", {"name": "other_pgdata"}), "volume pgdata: name"),
+    "env_file": (_set("api", "env_file", ["~/.aws/credentials"]), "api: must not set env_file"),
+    "sysctls": (_set("api", "sysctls", {"net.ipv4.ip_forward": 1}), "api: must not set sysctls"),
+    "external_links": (_set("api", "external_links", ["db"]), "api: must not set external_links"),
+    "build ssh": (
+        _set("migrate", "build", {"context": ".", "target": "runtime", "ssh": ["default"]}),
+        "migrate: build: must not set ssh",
+    ),
+    "build network": (
+        _set("qa", "build", {"context": ".", "target": "qa", "network": "host"}),
+        "qa: build: must not set network",
+    ),
     "root user": (_set("api", "user", "0:0"), "api: must run as"),
     "no user": (_drop("consumer", "user"), "consumer: must run as"),
     "writable root": (_set("migrate", "read_only", False), "migrate: root filesystem"),
     "capabilities kept": (_drop("api", "cap_drop"), "api: must drop all"),
-    "capability added": (_set("api", "cap_add", ["NET_ADMIN"]), "api: must not add"),
+    "capability added": (_set("api", "cap_add", ["NET_ADMIN"]), "api: must not set cap_add"),
     "new privileges": (_set("api", "security_opt", []), "api: needs no-new-privileges"),
-    "privileged": (_set("consumer", "privileged", True), "consumer: must not be privileged"),
-    "host network": (_set("api", "network_mode", "host"), "api: must not use the host network"),
-    "host pid": (_set("api", "pid", "host"), "api: must not use the host pid"),
+    "privileged": (_set("consumer", "privileged", True), "consumer: must not set privileged"),
+    "host network": (_set("api", "network_mode", "host"), "api: must not set network_mode"),
+    "container network": (
+        _set("api", "network_mode", "service:postgres"),
+        "api: must not set network_mode",
+    ),
+    "host pid": (_set("api", "pid", "host"), "api: must not set pid"),
+    "shared pid": (_set("api", "pid", "container:payments-postgres-1"), "api: must not set pid"),
+    "host ipc": (_set("consumer", "ipc", "host"), "consumer: must not set ipc"),
+    "host uts": (_set("api", "uts", "host"), "api: must not set uts"),
+    "host cgroup": (_set("api", "cgroup", "host"), "api: must not set cgroup"),
+    "host userns": (_set("api", "userns_mode", "host"), "api: must not set userns_mode"),
+    "devices": (_set("api", "devices", ["/dev/kmsg:/dev/kmsg"]), "api: must not set devices"),
+    "device rules": (_set("api", "device_cgroup_rules", ["c 1:3 mr"]), "device_cgroup_rules"),
+    "root group": (_set("consumer", "group_add", ["0"]), "consumer: must not set group_add"),
+    "volumes_from": (_set("api", "volumes_from", ["postgres"]), "api: must not set volumes_from"),
+    "other runtime": (_set("api", "runtime", "runc-debug"), "api: must not set runtime"),
+    "seccomp off": (
+        _set("api", "security_opt", ["no-new-privileges:true", "seccomp:unconfined"]),
+        "api: security_opt beyond",
+    ),
+    "apparmor off": (
+        _set("postgres", "security_opt", ["no-new-privileges:true", "apparmor=unconfined"]),
+        "postgres: security_opt beyond",
+    ),
+    "selinux off": (
+        _set("qa", "security_opt", ["no-new-privileges:true", "label:disable"]),
+        "qa: security_opt beyond",
+    ),
+    "ssh keys": (_add_volume("qa", "~/.ssh:/home/app/.ssh:ro"), "qa: bind mount of '~/.ssh'"),
+    "home directory": (_add_volume("api", "${HOME}:/h:ro"), "api: bind mount of '${HOME}'"),
+    "host root": (_add_volume("consumer", "/:/host:ro"), "consumer: bind mount of '/'"),
+    "host root long": (
+        _add_volume("consumer", {"type": "bind", "source": "/", "target": "/h", "read_only": True}),
+        "consumer: bind mount of '/'",
+    ),
+    "var run": (_add_volume("api", "/var/run:/var/run"), "api: bind mount of '/var/run'"),
+    "parent directory": (_add_volume("qa", "./..:/up:ro"), "qa: bind mount of './..'"),
+    "secrets directory": (_add_volume("api", "./.secrets:/s:ro"), "bind mount of './.secrets'"),
+    "source tree": (_add_volume("api", "./src:/app/src:ro"), "api: bind mount of './src'"),
+    "tools of another service": (
+        _add_volume("api", "./tools/pg_hba.conf:/x:ro"),
+        "api: bind mount of './tools/pg_hba.conf'",
+    ),
+    "writable tools bind": (_writable_tools_bind, "postgres: bind mount of tools/init-db.sh must"),
+    "foreign volume": (_add_volume("api", "pgdata:/pg"), "api: volume 'pgdata' is not allowed"),
+    "volume over a host path": (
+        lambda model: model["volumes"].update(
+            pgdata={"driver_opts": {"type": "none", "o": "bind", "device": "/"}}
+        ),
+        "volume pgdata: must not set",
+    ),
+    "external volume": (
+        lambda model: model["volumes"].update(pgdata={"external": True}),
+        "volume pgdata: must not set",
+    ),
+    "undeclared volume": (
+        _set("webhook-mock", "volumes", ["other-data:/data"]),
+        "webhook-mock: volume 'other-data'",
+    ),
+    "anonymous volume": (_add_volume("api", "/cache"), "api: anonymous mounts are not allowed"),
+    "image mount": (
+        _add_volume("api", {"type": "image", "source": "busybox", "target": "/bb"}),
+        "api: other mounts are not allowed",
+    ),
     "docker socket": (
         _set("qa", "volumes", ["/var/run/docker.sock:/var/run/docker.sock"]),
         "qa: must not mount the Docker socket",
@@ -220,8 +457,7 @@ LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "postgres on ingress": (_set("postgres", "networks", ["data", "ingress"]), "postgres: net"),
     "data not internal": (_network("data", internal=False), "network data: must be internal"),
     "delivery open": (_network("delivery", internal="${X:-false}"), "network delivery"),
-    "egress open": (_network("egress", internal=False), "network egress: must be internal"),
-    "ingress internal": (_network("ingress", internal=True), "network ingress"),
+    "egress open": (_network("egress", internal=False), "network egress: internal must be true or"),
     "api gets broker password": (_add_secret("api", "amqp_password"), "api: secrets"),
     "api gets signing key": (_add_secret("api", "webhook_key"), "api: secrets"),
     "worker gets api key": (_add_secret("consumer", "api_key"), "consumer: secrets"),
@@ -232,7 +468,11 @@ LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "migrate restarts": (_set("migrate", "restart", "unless-stopped"), "migrate: one-shot"),
     "api restart": (_set("api", "restart", "always"), "api: restart must be unless-stopped"),
     "no grace": (_drop("consumer", "stop_grace_period"), "consumer: stop_grace_period"),
-    "no healthcheck": (_drop("rabbitmq", "healthcheck"), "rabbitmq: needs a healthcheck"),
+    "no healthcheck": (_drop("rabbitmq", "healthcheck"), "rabbitmq: needs an enabled health"),
+    "healthcheck disabled": (_healthcheck("api", disable=True), "api: needs an enabled health"),
+    "healthcheck NONE": (_healthcheck("consumer", test=["NONE"]), "consumer: needs an enabled"),
+    "healthcheck none string": (_healthcheck("postgres", test="none"), "postgres: needs an en"),
+    "healthcheck empty": (_healthcheck("api-proxy", test=[]), "api-proxy: needs an enabled"),
     "floating image": (_set("postgres", "image", "postgres:17"), "postgres: image must be"),
     "api needs broker": (
         _set(
@@ -250,6 +490,155 @@ LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         "api: depends_on",
     ),
     "short depends_on": (_set("consumer", "depends_on", ["migrate", "rabbitmq"]), "consumer: dep"),
+    # Allowlists: any key the committed files do not use is reported, whatever it does.
+    "use_api_socket": (_set("api", "use_api_socket", True), "api: must not set use_api_socket"),
+    "post_start hook": (
+        _set("api", "post_start", [{"command": "sh -c id", "user": "root", "privileged": True}]),
+        "api: must not set post_start",
+    ),
+    "pre_stop hook": (_set("consumer", "pre_stop", [{"command": "id"}]), "must not set pre_stop"),
+    "gpus": (_set("qa", "gpus", "all"), "qa: must not set gpus"),
+    "provider": (_set("api", "provider", {"type": "model"}), "api: must not set provider"),
+    "deploy devices": (
+        _set(
+            "api",
+            "deploy",
+            {"resources": {"reservations": {"devices": [{"capabilities": ["gpu"]}]}}},
+        ),
+        "api: must not set deploy",
+    ),
+    "extends": (_set("api", "extends", {"file": "other.yaml", "service": "x"}), "must not set ext"),
+    "links": (_set("api", "links", ["postgres"]), "api: must not set links"),
+    "extra_hosts": (_set("api", "extra_hosts", ["host.docker.internal:host-gateway"]), "extra_h"),
+    "dns": (_set("api", "dns", ["1.1.1.1"]), "api: must not set dns"),
+    "dns_search": (_set("api", "dns_search", ["corp"]), "api: must not set dns_search"),
+    "mac_address": (_set("api", "mac_address", "02:42:ac:11:00:02"), "must not set mac_address"),
+    "hostname on api": (_set("api", "hostname", "db"), "api: must not set hostname"),
+    "domainname": (_set("rabbitmq", "domainname", "corp"), "rabbitmq: must not set domainname"),
+    "ulimits on api": (_set("api", "ulimits", {"nofile": 1}), "api: must not set ulimits"),
+    "other ulimit": (_sub("rabbitmq", "ulimits", memlock=-1), "rabbitmq: ulimits: must not set"),
+    "shm_size on api": (_set("api", "shm_size", "1g"), "api: must not set shm_size"),
+    "oom_score_adj": (_set("api", "oom_score_adj", -1000), "api: must not set oom_score_adj"),
+    "oom_kill_disable": (_set("api", "oom_kill_disable", True), "must not set oom_kill_disable"),
+    "healthcheck option": (_sub("api", "healthcheck", foo=1), "api: healthcheck: must not set"),
+    "depends_on option": (
+        _set(
+            "api",
+            "depends_on",
+            {"migrate": {"condition": "service_completed_successfully", "restart": True}},
+        ),
+        "api: depends_on migrate: must not set restart",
+    ),
+    "build additional_contexts": (
+        _sub("migrate", "build", additional_contexts={"home": "/home"}),
+        "migrate: build: must not set additional_contexts",
+    ),
+    "build context /": (_sub("migrate", "build", context="/"), "migrate: build context must be"),
+    "build context parent": (_sub("qa", "build", context=".."), "qa: build context must be"),
+    "build dockerfile_inline": (
+        _sub("qa", "build", dockerfile_inline="FROM scratch"),
+        "qa: build: must not set dockerfile_inline",
+    ),
+    "build privileged": (_sub("qa", "build", privileged=True), "qa: build: must not set priv"),
+    "build extra_hosts": (_sub("qa", "build", extra_hosts=["x:1.2.3.4"]), "qa: build: must not"),
+    "build args": (_sub("migrate", "build", args={"PYTHON_IMAGE": "evil"}), "build: must not"),
+    "build entitlements": (_sub("qa", "build", entitlements=["network.host"]), "build: must not"),
+    "other dockerfile": (_sub("qa", "build", dockerfile="Dockerfile.dev"), "qa: build must use"),
+    "other target": (_sub("smoke", "build", target="runtime"), "smoke: build target must be qa"),
+    "proxy builds": (
+        _set("api-proxy", "build", {"context": ".", "target": "runtime"}),
+        "api-proxy: must not build",
+    ),
+    "network alias": (
+        _set("api", "networks", {"data": {"aliases": ["postgres"]}, "ingress": None}),
+        "api: network data must be attached without options",
+    ),
+    "fixed address": (
+        _set("api-proxy", "networks", {"ingress": {}, "edge": {"ipv4_address": "172.30.0.2"}}),
+        "api-proxy: network edge must be attached without options",
+    ),
+    "network ipam": (_network("data", ipam={"config": [{"subnet": "10.0.0.0/8"}]}), "ipam"),
+    "network ipv6": (_network("data", enable_ipv6=True), "network data: must not set enable_ipv6"),
+    "attachable": (_network("ingress", attachable=True), "network ingress: must not set attach"),
+    "network labels": (_network("edge", labels={"a": "b"}), "network edge: must not set labels"),
+    "internal by default only": (
+        _network("data", internal="${DATA_INTERNAL:-true}"),
+        "network data: must be internal (literal true)",
+    ),
+    "egress other variable": (
+        _network("egress", internal="${OPEN:-true}"),
+        "network egress: internal must be true or",
+    ),
+    "edge maybe internal": (_network("edge", internal="${X:-false}"), "network edge: must exist"),
+    "extra network": (_network("debug"), "network debug: not part of the local stack"),
+    "include": (
+        lambda model: model.update(include=["other.yaml"]),
+        "top level: must not set include",
+    ),
+    "models": (lambda model: model.update(models={"m": {}}), "top level: must not set models"),
+    "unknown profile": (_set("qa", "profiles", ["debug"]), "qa: profiles must be within"),
+    "api without init": (_drop("api", "init"), "api: needs init: true"),
+    "consumer init off": (_set("consumer", "init", False), "consumer: needs init: true"),
+    "migrate without init": (_drop("migrate", "init"), "migrate: needs init: true"),
+    "extra tmpfs": (
+        lambda model: _svc(model, "api")["tmpfs"].append("/app:rw,noexec,nosuid"),
+        "api: tmpfs on /app is not allowed",
+    ),
+    "executable tmpfs": (
+        _set("api", "tmpfs", [f"{TMP}:rw,exec,nosuid,size=64m"]),
+        "api: tmpfs /tmp needs noexec,nosuid",
+    ),
+    "tmpfs without nosuid": (
+        _set("consumer", "tmpfs", [f"{TMP}:rw,noexec,size=64m"]),
+        "consumer: tmpfs /tmp needs noexec,nosuid",
+    ),
+    "tmpfs as a volume": (
+        _add_volume("api", {"type": "tmpfs", "target": "/srv"}),
+        "api: tmpfs mounts are not allowed",
+    ),
+    "secret mode": (
+        _secret_ref("api", {"source": "api_key", "mode": 0o444}),
+        "api: secret api_key: must not set mode",
+    ),
+    "secret owner": (
+        _secret_ref("consumer", {"source": "webhook_key", "uid": "0", "gid": "0"}),
+        "consumer: secret webhook_key: must not set gid",
+    ),
+    "secret moved": (
+        _secret_ref("api", {"source": "api_key", "target": "/app/src/payments/key"}),
+        "api: secret api_key must stay at /run/secrets/api_key",
+    ),
+    "bind propagation": (
+        _add_volume(
+            "qa",
+            {
+                "type": "bind",
+                "source": "./artifacts",
+                "target": "/x",
+                "bind": {"propagation": "rshared"},
+            },
+        ),
+        "qa: bind options: must not set propagation",
+    ),
+    "volume nocopy": (
+        _set(
+            "webhook-mock",
+            "volumes",
+            [
+                {
+                    "type": "volume",
+                    "source": "mock-data",
+                    "target": "/data",
+                    "volume": {"subpath": "x"},
+                }
+            ],
+        ),
+        "webhook-mock: volume options: must not set subpath",
+    ),
+    "relabel option": (
+        _set("qa", "volumes", ["./artifacts:/app/artifacts:rw,z"]),
+        "qa: volume options beyond ro/rw",
+    ),
 }
 
 
@@ -263,7 +652,28 @@ def test_local_policy_catches(case: str, local: dict[str, Any]) -> None:
 
 
 TEST_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
-    "egress present": (_network("egress", internal=True), "egress: must not exist"),
+    "egress present": (
+        _network("egress", internal=True),
+        "network egress: not part of the test stack",
+    ),
+    "edge present": (_network("edge"), "network edge: not part of the test stack"),
+    "local secrets": (
+        _top("secrets", "db_test_password", {"file": "./.secrets/db_test_password"}),
+        "secret db_test_password: file must be ./.secrets-test/db_test_password",
+    ),
+    "forwarder": (
+        lambda model: model["services"].update(api_proxy=copy.deepcopy(_svc(model, "api"))),
+        "api_proxy: unexpected service",
+    ),
+    "test definitions swapped": (
+        lambda model: _svc(model, "rabbitmq").update(
+            volumes=[
+                str(v).replace("definitions-test.json", "definitions.json")
+                for v in _svc(model, "rabbitmq")["volumes"]
+            ]
+        ),
+        "rabbitmq: bind mount of './tools/rabbitmq-definitions.json'",
+    ),
     "ingress open": (_network("ingress", internal=False), "network ingress: must be internal"),
     "api port": (_set("api", "ports", ["127.0.0.1:8000:8000"]), "api: must not publish"),
     "consumer on egress": (
@@ -299,8 +709,9 @@ def test_local_stack_needs_an_egress_network(local: dict[str, Any]) -> None:
 
 def test_empty_model_reports_missing_networks() -> None:
     problems = check_stack({}, "test")
-    assert "network data: must be internal" in problems
-    assert "network ingress: must be internal" in problems
+    assert "network data: must be internal (literal true)" in problems
+    assert "network ingress: must be internal (literal true)" in problems
+    assert "api-proxy: missing, nothing publishes the API" in check_stack({}, "local")
 
 
 def _extra_bootstrap_service(model: dict[str, Any]) -> None:
@@ -313,9 +724,65 @@ BOOTSTRAP_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "caps kept": (_drop("bootstrap", "cap_drop"), "bootstrap: must drop all"),
     "extra cap": (_set("bootstrap", "cap_add", ["CHOWN", "DAC_OVERRIDE"]), "may add only"),
     "new privileges": (_set("bootstrap", "security_opt", []), "needs no-new-privileges"),
-    "secret": (_set("bootstrap", "secrets", ["api_key"]), "must have no secrets"),
-    "port": (_set("bootstrap-test", "ports", ["8000"]), "must have no secrets and no ports"),
+    "secret": (_set("bootstrap", "secrets", ["api_key"]), "bootstrap: must not set secrets"),
+    "port": (_set("bootstrap-test", "ports", ["8000"]), "bootstrap-test: must not set ports"),
     "extra service": (_extra_bootstrap_service, "unexpected services"),
+    "privileged": (_set("bootstrap", "privileged", True), "bootstrap: must not set privileged"),
+    "host pid": (_set("bootstrap", "pid", "host"), "bootstrap: must not set pid"),
+    "devices": (_set("bootstrap-test", "devices", ["/dev/mem"]), "must not set devices"),
+    "root group": (_set("bootstrap", "group_add", ["0"]), "bootstrap: must not set group_add"),
+    "seccomp off": (
+        _set("bootstrap", "security_opt", ["no-new-privileges:true", "seccomp=unconfined"]),
+        "bootstrap: security_opt beyond",
+    ),
+    "user override": (_set("bootstrap", "user", "0:0"), "bootstrap: must not set user"),
+    "no memory limit": (_drop("bootstrap", "mem_limit"), "bootstrap: needs mem_limit"),
+    "no pids limit": (_drop("bootstrap-test", "pids_limit"), "bootstrap-test: needs pids_limit"),
+    "docker socket": (
+        _add_volume("bootstrap", "/var/run/docker.sock:/var/run/docker.sock"),
+        "bootstrap: must not mount the Docker socket",
+    ),
+    "extra volume": (
+        _add_volume("bootstrap", "./tools:/tools:ro"),
+        "bootstrap: the only mount must be the bind of ./.secrets",
+    ),
+    "home instead of secrets": (
+        _set("bootstrap", "volumes", ["~/:/secrets"]),
+        "bootstrap: the only mount must be the bind of ./.secrets",
+    ),
+    "named volume": (
+        _set("bootstrap-test", "volumes", ["secrets:/secrets"]),
+        "bootstrap-test: the only mount must be the bind of ./.secrets-test",
+    ),
+    "directories swapped": (
+        _set("bootstrap-test", "volumes", ["./.secrets:/secrets"]),
+        "bootstrap-test: the only mount must be the bind of ./.secrets-test",
+    ),
+    "no mount": (_drop("bootstrap", "volumes"), "bootstrap: the only mount must be"),
+    "joins a network": (
+        _set("bootstrap", "networks", ["default"]),
+        "bootstrap: must not set networks",
+    ),
+    "service configs": (_set("bootstrap-test", "configs", ["k"]), "must not set configs"),
+    "top-level configs": (
+        _top("configs", "k", {"file": "/etc/shadow"}),
+        "top level: must not set configs",
+    ),
+    "top-level network": (_top("networks", "open", {}), "top level: must not set networks"),
+    "top-level secrets": (
+        _top("secrets", "k", {"file": "./.secrets/api_key"}),
+        "top level: must not set secrets",
+    ),
+    "env_file": (_set("bootstrap", "env_file", [".env"]), "bootstrap: must not set env_file"),
+    "use_api_socket": (_set("bootstrap", "use_api_socket", True), "must not set use_api_socket"),
+    "post_start": (_set("bootstrap", "post_start", [{"command": "id"}]), "must not set post_start"),
+    "build context /": (_sub("bootstrap", "build", context="/"), "bootstrap: build context"),
+    "build additional_contexts": (
+        _sub("bootstrap-test", "build", additional_contexts={"h": "/home"}),
+        "bootstrap-test: build: must not set additional_contexts",
+    ),
+    "other target": (_sub("bootstrap", "build", target="qa"), "build target must be bootstrap"),
+    "include": (lambda model: model.update(include=["x.yaml"]), "top level: must not set include"),
 }
 
 
@@ -351,7 +818,68 @@ def test_main_checks_the_bootstrap_file(monkeypatch: pytest.MonkeyPatch) -> None
     assert compose_policy.main(["bootstrap"]) == 0
 
 
-@pytest.mark.parametrize("argv", [[], ["prod"], ["local", "test"]])
+def _resolve(model: dict[str, Any], root: str, project: str) -> dict[str, Any]:
+    """What `docker compose config` makes of the raw file: absolute bind and secret sources,
+    project-scoped names of networks, volumes and secrets."""
+    resolved = copy.deepcopy(model)
+    resolved["name"] = project
+    for service in resolved["services"].values():
+        service["volumes"] = [
+            f"{root}/{v[2:]}" if isinstance(v, str) and v.startswith("./") else v
+            for v in service.get("volumes", [])
+        ]
+    for kind in ("networks", "volumes", "secrets"):
+        for key in resolved.get(kind) or {}:
+            spec = resolved[kind][key] or {}
+            spec["name"] = f"{project}_{key}"
+            if "file" in spec:
+                spec["file"] = f"{root}/{spec['file'][2:]}"
+            resolved[kind][key] = spec
+    return resolved
+
+
+def test_resolved_model_is_checked_against_the_project(local: dict[str, Any]) -> None:
+    root = "/srv/payments"
+    model = _resolve(local, root, "stackcheck")
+    assert check_stack(model, "local", root) == []
+    assert any("bind mount of '/srv/payments/tools" in p for p in check_stack(model, "local"))
+    assert any("not allowed" in p for p in check_stack(model, "local", "/srv/other"))
+    sneaky = copy.deepcopy(model)
+    _svc(sneaky, "api")["volumes"] = [f"{root}/tools/../.secrets:/s:ro"]
+    assert any("api: bind mount" in p for p in check_stack(sneaky, "local", root))
+
+
+@pytest.mark.parametrize(
+    ("kind", "key", "change", "expected"),
+    [
+        ("networks", "ingress", {"name": "bridge"}, "network ingress: name must be stackcheck_"),
+        ("networks", "edge", {"name": "payments_edge"}, "network edge: name must be stackcheck_"),
+        ("volumes", "pgdata", {"name": "payments_pgdata"}, "volume pgdata: name must be"),
+        ("secrets", "api_key", {"file": "/home/u/.ssh/id_rsa"}, "secret api_key: file must be"),
+        ("secrets", "api_key", {"file": "/srv/payments/.secrets/../x"}, "secret api_key: file"),
+    ],
+)
+def test_resolved_model_keeps_resources_inside_the_project(
+    kind: str, key: str, change: dict[str, Any], expected: str, local: dict[str, Any]
+) -> None:
+    model = _resolve(local, "/srv/payments", "stackcheck")
+    model[kind][key].update(change)
+    problems = check_stack(model, "local", "/srv/payments")
+    assert any(expected in problem for problem in problems), problems
+
+
+def test_main_takes_the_project_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _load("compose.bootstrap.yaml")
+    for service in model["services"].values():
+        for volume in service["volumes"]:
+            volume["source"] = "/srv/payments/" + volume["source"].removeprefix("./")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(model)))
+    assert compose_policy.main(["bootstrap", "/srv/payments"]) == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(model)))
+    assert compose_policy.main(["bootstrap"]) == 1
+
+
+@pytest.mark.parametrize("argv", [[], ["prod"], ["local", "/srv", "extra"]])
 def test_main_rejects_bad_usage(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     assert compose_policy.main(argv) == 2
     assert "usage" in capsys.readouterr().err

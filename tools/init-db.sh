@@ -60,7 +60,10 @@ case "${DB_TEST_ROLE:-false}" in
     *) fail "DB_TEST_ROLE must be true or false" ;;
 esac
 
-psql_admin --dbname=postgres --set=with_test_role="$with_test_role" <<'SQL'
+# Each step is one transaction: a failure leaves nothing half-done behind. The entrypoint does
+# not rerun these scripts once the data directory exists, so a partial run would otherwise stay.
+psql_admin --single-transaction --file=- --dbname=postgres \
+    --set=with_test_role="$with_test_role" <<'SQL'
 SET log_statement = 'none';
 SET log_min_error_statement = 'panic';
 SET log_min_duration_statement = -1;
@@ -109,9 +112,12 @@ SQL
 
 unset PW_MIGRATOR PW_API PW_WORKER PW_TEST
 
-psql_admin --dbname="$POSTGRES_DB" --file="$SQL_FILE"
+test_grant=()
 if [[ "$with_test_role" == true ]]; then
-    psql_admin --dbname="$POSTGRES_DB" --command="GRANT CONNECT ON DATABASE \"$POSTGRES_DB\" TO payments_test"
+    test_grant=(--command="GRANT CONNECT ON DATABASE \"$POSTGRES_DB\" TO payments_test")
 fi
+# The default privileges of migrator, created in this transaction, are what the healthcheck of
+# the postgres service waits for.
+psql_admin --single-transaction --dbname="$POSTGRES_DB" --file="$SQL_FILE" "${test_grant[@]}"
 
 printf 'init-db: roles and privileges of database %s are ready\n' "$POSTGRES_DB"

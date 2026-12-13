@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 pytestmark = pytest.mark.unit
 
@@ -160,6 +161,35 @@ def test_init_script_passes_passwords_through_the_environment() -> None:
         assert f"\\getenv pw_{variable[3:].lower()} {variable}" in script
     assert "--set=pw" not in script and "-v pw" not in script
     assert "SET log_min_error_statement = 'panic';" in script
+
+
+def test_init_script_runs_each_step_in_one_transaction() -> None:
+    calls = [
+        line.strip()
+        for line in _text("tools/init-db.sh").splitlines()
+        if line.strip().startswith("psql_admin --")
+    ]
+    assert len(calls) == 2
+    assert all("--single-transaction" in call for call in calls)
+    assert '--file="$SQL_FILE"' in calls[1]
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
+def test_postgres_is_healthy_only_after_the_last_init_step(name: str) -> None:
+    # The default privileges are created last, in the transaction of init-db.sql.
+    test = yaml.safe_load(_text(name))["services"]["postgres"]["healthcheck"]["test"]
+    assert "pg_default_acl" in test[1]
+    assert "rolname = 'migrator'" in test[1]
+    statements = _sql_statements(_text("tools/init-db.sql"))
+    assert statements[-2].startswith("ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app")
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
+def test_rabbitmq_distribution_listens_on_loopback_only(name: str) -> None:
+    env = yaml.safe_load(_text(name))["services"]["rabbitmq"]["environment"]
+    assert env["ERL_EPMD_ADDRESS"] == "127.0.0.1"
+    assert "inet_dist_use_interface {127,0,0,1}" in env["RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS"]
+    assert env["RABBITMQ_NODENAME"] == "rabbit@localhost"
 
 
 def test_pg_hba_accepts_scram_only() -> None:
@@ -403,9 +433,84 @@ def test_runtime_has_no_dev_tools_or_uv() -> None:
     assert "uv sync --frozen --no-dev" in _stage("build")
 
 
+def _dockerignore_regex(pattern: str) -> str:
+    """A .dockerignore pattern as a regex: ``**`` any depth, ``*``/``?`` within one segment."""
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+            if pattern.startswith("/", i):
+                out += "/?"
+                i += 1
+            continue
+        char = pattern[i]
+        out += "[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+        i += 1
+    return out
+
+
+def _excluded(path: str) -> bool:
+    """Docker's rule: the last pattern matching the path or one of its parents wins."""
+    lines = [line.strip() for line in _text(".dockerignore").splitlines()]
+    excluded = False
+    parents = ["/".join(path.split("/")[:n]) for n in range(1, path.count("/") + 2)]
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        negate = line.startswith("!")
+        regex = _dockerignore_regex(line.removeprefix("!").strip("/"))
+        if any(re.fullmatch(regex, parent) for parent in parents):
+            excluded = not negate
+    return excluded
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/payments-test-plan-v1.2.md",
+        "src/payments/settings.py",
+        "tests/unit/test_stack_files.py",
+        "mock/webhook_mock/__init__.py",
+        "migrations/alembic.ini",
+        "tools/compose_policy.py",
+        "Dockerfile",
+        "pyproject.toml",
+        "uv.lock",
+        ".env.example",
+    ],
+)
+def test_qa_build_context_includes(path: str) -> None:
+    # tests/meta/test_matrix.py reads the test plan inside the qa image.
+    assert (ROOT / path).exists(), path
+    assert not _excluded(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".secrets/api_key",
+        ".secrets-test/db_test_password",
+        "mock/.secrets/api_key",
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".venv/bin/python",
+        "docs/payments-spec-v1.2.md",
+        "docs/payments-implementation-plan-v1.2.md",
+        "artifacts/coverage.json",
+        "src/payments/__pycache__/settings.cpython-314.pyc",
+        "server.key",
+    ],
+)
+def test_build_context_excludes(path: str) -> None:
+    assert _excluded(path)
+
+
 def test_secrets_never_enter_the_build_context() -> None:
     ignored = set(_text(".dockerignore").split())
     assert {".secrets", ".secrets-test", "**/.secrets", "**/.secrets-test", ".git"} <= ignored
-    assert {".env", ".claude"} <= ignored
+    assert {".env*", "!.env.example", ".claude"} <= ignored
     gitignored = set(_text(".gitignore").split())
     assert {".secrets/", ".secrets-test/", ".env"} <= gitignored
