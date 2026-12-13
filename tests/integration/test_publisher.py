@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from payments.adapters import rabbit
 from payments.db.listen import OutboxListener, Wakeup, listen_connector
 from payments.db.outbox import Lease, OutboxStorageError, OutboxStore, StorageErrorCode
+from payments.db.session import WORKER_COMMAND_TIMEOUT_SECONDS, database_engine
 from payments.domain.constants import TaskKind
 from payments.domain.messages import build_envelope
 from payments.settings import WorkerSettings
@@ -68,12 +69,27 @@ async def admin(database: OutboxDatabase) -> AsyncIterator[asyncpg.Connection]:
         await connection.close()
 
 
+def worker_db_settings(database: OutboxDatabase) -> WorkerSettings:
+    return WorkerSettings(
+        db_host=database.server.host,
+        db_port=database.server.port,
+        db_name=database.name,
+        db_user=database.worker,
+    )
+
+
 @pytest.fixture
 async def engines(database: OutboxDatabase) -> AsyncIterator[Callable[[], AsyncEngine]]:
+    """Engines built like the worker's own (pool, timeouts, hidden parameters)."""
     created: list[AsyncEngine] = []
 
     def make() -> AsyncEngine:
-        engine = database.worker_engine()
+        engine = database_engine(
+            worker_db_settings(database),
+            database.worker_password,
+            application_name="payments-it-publisher",
+            command_timeout=WORKER_COMMAND_TIMEOUT_SECONDS,
+        )
         created.append(engine)
         return engine
 
@@ -527,13 +543,8 @@ async def test_notify_wakes_the_publisher_without_waiting_for_the_poll(
     make_publisher: MakePublisher,
 ) -> None:
     wakeup = Wakeup(NO_POLL)
-    settings = WorkerSettings(
-        db_host=database.server.host,
-        db_port=database.server.port,
-        db_name=database.name,
-        db_user=database.worker,
-    )
-    listener = OutboxListener(listen_connector(settings, database.worker_password), wakeup)
+    connect = listen_connector(worker_db_settings(database), database.worker_password)
+    listener = OutboxListener(connect, wakeup)
     publisher = await make_publisher(wakeup=wakeup)
     listening = asyncio.create_task(listener.run())
     try:
