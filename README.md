@@ -489,6 +489,7 @@ outbox              rows 53
   retries           payment.process 0 · webhook.send 2
   backlog           unpublished 0 · due 0 · backing off 0 · leased 0 · lag 0 s
   stuck > 10 min    0
+  unpublishable     0
   older than 30 d   0
 orphaned payments   0 · no open task of payment.process 0 · webhook.send 0
 delivery (60 min)  count 24 · p50 74656 ms · p95 75667 ms
@@ -497,6 +498,7 @@ broker              payments.new 0 msg / 1 consumers · payments.dlq 2 msg / 0 c
 
 checks
   ok    stuck_rows                    0  <= 0
+  ok    unpublishable_rows            0  <= 0
   ok    publish_lag_seconds           0  <= 60
   ok    orphaned_payments             0  <= 0
   FAIL  dlq_depth                     2  <= 0
@@ -535,6 +537,7 @@ outbox              rows 98
   retries           payment.process 2 · webhook.send 2
   backlog           unpublished 0 · due 0 · backing off 0 · leased 0 · lag 0 s
   stuck > 10 min    0
+  unpublishable     0
   older than 30 d   0
 orphaned payments   0 · no open task of payment.process 0 · webhook.send 0
 delivery (60 min)  count 45 · p50 72787 ms · p95 75667 ms
@@ -543,6 +546,7 @@ broker              payments.new 0 msg / 1 consumers · payments.dlq 3 msg / 0 c
 
 checks
   ok    stuck_rows                    0  <= 0
+  ok    unpublishable_rows            0  <= 0
   ok    publish_lag_seconds           0  <= 60
   ok    orphaned_payments             0  <= 0
   FAIL  dlq_depth                     3  <= 0
@@ -727,6 +731,7 @@ outbox              rows 11
   retries           payment.process 0 · webhook.send 2
   backlog           unpublished 0 · due 0 · backing off 0 · leased 0 · lag 0 s
   stuck > 10 min    0
+  unpublishable     0
   older than 30 d   0
 orphaned payments   0 · no open task of payment.process 0 · webhook.send 0
 delivery (60 min)  count 3 · p50 5200 ms · p95 12361 ms
@@ -735,6 +740,7 @@ broker              payments.new 0 msg / 1 consumers · payments.dlq 2 msg / 0 c
 
 checks
   ok    stuck_rows                    0  <= 0
+  ok    unpublishable_rows            0  <= 0
   ok    publish_lag_seconds           0  <= 60
   ok    orphaned_payments             0  <= 0
   FAIL  dlq_depth                     2  <= 0
@@ -1054,7 +1060,11 @@ read-only с корневой ФС у api, consumer и qa (migrate остаёт�
 
 `python -m payments.tools.diag` запускается в контейнере consumer и только читает: сводка по
 платежам и outbox, застрявшие строки, глубина DLQ (`--json`, `--log`), либо один платёж с
-цепочкой outbox (`--payment <id>`). По умолчанию CLI ходит в БД под ролью `payments_diag`.
+цепочкой outbox (`--payment <id>`). Застрявшими считаются две группы. `stuck_rows` — строки,
+опубликованные больше 10 минут назад и не обработанные (§7.3). `unpublishable_rows` — строки,
+которые Publisher отверг как сохранённые (`last_publish_error` = `invalid_task` или
+`unroutable_kind`): такую строку он забирает снова примерно раз в минуту, и она каждый раз
+падает так же, пока её не исправит оператор или код. По умолчанию CLI ходит в БД под ролью `payments_diag`.
 Писать ей не дают права: только `SELECT` на `payments` и `outbox`, ни large objects, ни
 CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Read-only транзакции и
 таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL позволяет роли
