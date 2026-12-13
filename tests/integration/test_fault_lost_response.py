@@ -10,13 +10,9 @@ starts answering, i.e. after T1 committed. The client sees a transport error and
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-import signal
-import socket
 import sys
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -29,43 +25,21 @@ from tests.integration.support import (
     AUTH,
     body,
     count_by_key,
+    free_port,
     new_key,
     outbox_rows,
     payment_row,
     post,
+    stop_process,
+    wait_live,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.fault, pytest.mark.case("FLT-01")]
 
-START_DEADLINE_SECONDS = 20.0
 LOSS_DEADLINE_SECONDS = 10.0
 STOP_DEADLINE_SECONDS = 15.0
 # The client gave up on the lost request: a transport error, never an HTTP status.
 LOST: tuple[type[Exception], ...] = (httpx.RemoteProtocolError, httpx.ReadError)
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind((pg.HOST, 0))
-        port: int = sock.getsockname()[1]
-        return port
-
-
-def _tail(log: Path) -> str:
-    return log.read_text(errors="replace")[-2000:]
-
-
-async def _wait_live(base_url: str, process: asyncio.subprocess.Process, log: Path) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + START_DEADLINE_SECONDS
-    async with httpx.AsyncClient(base_url=base_url) as c:
-        while True:
-            assert process.returncode is None, _tail(log)
-            with contextlib.suppress(httpx.TransportError):  # not listening yet
-                if (await c.get("/health/live", headers=AUTH)).status_code == 200:
-                    return
-            assert loop.time() < deadline, "the API did not start"
-            await asyncio.sleep(0.1)
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +47,7 @@ async def api_port(
     pg_server: pg.PgServer, tmp_path_factory: pytest.TempPathFactory
 ) -> AsyncIterator[int]:
     """The real API process, logs in a file (a pipe nobody reads could block it)."""
-    port = _free_port()
+    port = free_port(pg.HOST)
     log = tmp_path_factory.mktemp("flt01") / "api.log"
     env = {**pg_server.env(), "API_HOST": pg.HOST, "API_PORT": str(port), "LOG_LEVEL": "INFO"}
     with log.open("wb") as out:
@@ -81,12 +55,10 @@ async def api_port(
             sys.executable, "-m", "payments.api", env=env, stdout=out, stderr=out, cwd=pg.ROOT
         )
     try:
-        await _wait_live(f"http://{pg.HOST}:{port}", process, log)
+        await wait_live(f"http://{pg.HOST}:{port}", process, log)
         yield port
     finally:
-        if process.returncode is None:
-            process.send_signal(signal.SIGTERM)
-        await asyncio.wait_for(process.wait(), STOP_DEADLINE_SECONDS)
+        await stop_process(process, STOP_DEADLINE_SECONDS)
 
 
 @pytest.fixture
@@ -103,7 +75,8 @@ async def lose_response(api_port: int, key: str, data: Any, relay: int = 0) -> L
     ):
         with pytest.raises(LOST):
             await post(lossy, data, key=key)
-        lost = await asyncio.wait_for(proxy.lost.get(), LOSS_DEADLINE_SECONDS)
+        async with asyncio.timeout(LOSS_DEADLINE_SECONDS):
+            lost = await proxy.next_lost()
     assert proxy.errors == []
     return lost
 
