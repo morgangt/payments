@@ -5,7 +5,10 @@ The SQL itself runs against PostgreSQL in ``tests/integration/test_outbox_lease.
 
 from __future__ import annotations
 
+import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -19,6 +22,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from payments.application.ports import StorageUnavailable
 from payments.db.outbox import (
     ClaimedTask,
+    CorruptTask,
     InvalidTask,
     Lease,
     OutboxStorageError,
@@ -29,6 +33,7 @@ from payments.db.outbox import (
     default_jitter_ms,
     verify_task,
 )
+from payments.db.repo import transient_state
 from payments.domain.constants import PUBLISH_BACKOFF_JITTER_MS, TaskKind
 from payments.domain.messages import AnyEnvelope, build_envelope
 
@@ -211,8 +216,19 @@ def _wrapped(orig: BaseException, *, invalidated: bool = False) -> sa_exc.DBAPIE
         ("23505", StorageErrorCode.INTEGRITY),
         ("23514", StorageErrorCode.INTEGRITY),
         ("42501", StorageErrorCode.ERROR),
-        ("40001", StorageErrorCode.ERROR),
         ("XX000", StorageErrorCode.ERROR),
+        # The rest of the shared transient list (payments.db.repo.transient_state).
+        ("40001", StorageErrorCode.TRANSIENT),
+        ("40P01", StorageErrorCode.TRANSIENT),
+        ("40003", StorageErrorCode.TRANSIENT),
+        ("57000", StorageErrorCode.TRANSIENT),
+        ("25P04", StorageErrorCode.TRANSIENT),
+        ("58000", StorageErrorCode.TRANSIENT),
+        ("25006", StorageErrorCode.TRANSIENT),
+        ("57P04", StorageErrorCode.CONNECTION),
+        # Not in it: they repeat.
+        ("40002", StorageErrorCode.ERROR),
+        ("58P01", StorageErrorCode.ERROR),
     ],
 )
 def test_sqlstate_is_classified(sqlstate: str, code: StorageErrorCode) -> None:
@@ -354,3 +370,78 @@ def test_publish_failure_codes_fit_the_column_and_the_log() -> None:
         assert len(failure.value) <= 64
         assert failure.value.replace("_", "").isalpha()
         assert failure.value.islower()
+
+
+class _Result:
+    def __init__(self, row: dict[str, Any] | None) -> None:
+        self._row = row
+        self.rowcount = 1
+
+    def mappings(self) -> _Result:
+        return self
+
+    def first(self) -> dict[str, Any] | None:
+        return self._row
+
+
+class _ScriptedEngine:
+    """Engine stand-in: each statement gets the next scripted row (the claim, then the UPDATE)."""
+
+    def __init__(self, *rows: dict[str, Any] | None) -> None:
+        self.rows = list(rows)
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[_ScriptedEngine]:
+        yield self
+
+    async def execute(self, _statement: object) -> _Result:
+        return _Result(self.rows.pop(0))
+
+
+def _claimed_corrupt_row(previous_error: str | None) -> dict[str, Any]:
+    payload = _envelope(TaskKind.PAYMENT_PROCESS).model_dump(mode="json")
+    return {
+        "id": OUTBOX_ID,
+        "payment_id": PAYMENT_ID,
+        "kind": TaskKind.PAYMENT_PROCESS.value,
+        "attempt": 1,
+        "payload": payload | {"webhook_url": "https://attacker.example/"},
+        "request_id": uuid.uuid7(),
+        "publish_attempts": 8,
+        "last_publish_error": previous_error,
+        "overdue_seconds": 300.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("previous_error", "level"),
+    [
+        (None, logging.ERROR),
+        (PublishFailure.BROKER_UNAVAILABLE.value, logging.ERROR),
+        (PublishFailure.INVALID_TASK.value, logging.WARNING),
+    ],
+)
+async def test_corrupt_row_is_an_error_when_found_then_a_warning(
+    previous_error: str | None, level: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A corrupt row is claimed again after every backoff, about once a minute: the alarm is
+    # raised once, the following claims only warn (diag keeps listing the row).
+    engine = _ScriptedEngine(_claimed_corrupt_row(previous_error), None)
+    store = OutboxStore(engine, lease_seconds=30, jitter_ms=lambda: 0)  # type: ignore[arg-type]
+    with pytest.raises(CorruptTask):
+        await store.claim_next()
+    [record] = [r for r in caplog.records if r.getMessage() == "outbox.invalid_task"]
+    assert record.levelno == level
+    fields: dict[str, Any] = record.fields  # type: ignore[attr-defined]
+    assert fields == {"outbox_id": OUTBOX_ID, "payment_id": PAYMENT_ID, "publish_attempts": 8}
+    assert "attacker" not in caplog.text
+    assert engine.rows == []  # invalid_task recorded with the backoff
+
+
+@given(st.text(alphabet="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=5, max_size=5))
+def test_publisher_codes_follow_the_shared_transient_list(sqlstate: str) -> None:
+    # Only the log category is the Publisher's own; what is transient is the API's and the
+    # worker's list.
+    code = classify_db_error(_wrapped(_DriverError(sqlstate)))
+    transient = transient_state(sqlstate) is not None
+    assert (code not in {StorageErrorCode.INTEGRITY, StorageErrorCode.ERROR}) is transient
