@@ -107,13 +107,16 @@ def assert_replay(response: httpx.Response, created: dict[str, Any]) -> None:
     assert response.json() == created  # same id and created_at, status still pending
 
 
-# The same request in another serialization: keys reordered, amount as a JSON integer (§3.3).
+# Two metadata keys, so that their order can change as well.
+ORIGINAL = body(metadata={"order_id": "1042", "customer_id": "c-17"})
+# The same request in other serializations (§3.3): the fingerprint is taken of the meaning.
 EQUIVALENT = {
-    "webhook_url": body()["webhook_url"],
-    "metadata": body()["metadata"],
-    "description": body()["description"],
-    "currency": body()["currency"],
-    "amount": 1500,
+    "keys-reordered-integer-amount": {**dict(reversed(ORIGINAL.items())), "amount": 1500},
+    "amount-one-decimal": {**ORIGINAL, "amount": "1500.0"},
+    "metadata-keys-reordered": {
+        **ORIGINAL,
+        "metadata": dict(reversed(ORIGINAL["metadata"].items())),
+    },
 }
 
 
@@ -122,19 +125,22 @@ async def test_retry_after_a_lost_response_returns_the_same_payment(
     api_port: int, api: httpx.AsyncClient, admin: Any, relay: int
 ) -> None:
     key = new_key("flt01")
-    created = accepted(await lose_response(api_port, key, body(), relay))
+    created = accepted(await lose_response(api_port, key, ORIGINAL, relay))
     payment_id = UUID(created["payment_id"])
     tasks = await assert_one_payment(admin, key, payment_id)
 
-    retry = await post(api, body(), key=key)
-    again = await post(api, EQUIVALENT, key=key)
+    retry = await post(api, ORIGINAL, key=key)
+    again = {name: await post(api, data, key=key) for name, data in EQUIVALENT.items()}
 
     assert_replay(retry, created)
-    assert_replay(again, created)
+    for name, response in again.items():
+        assert response.status_code == 202, name
+        assert_replay(response, created)
     assert await assert_one_payment(admin, key, payment_id) == tasks
     fetched = await api.get(retry.headers["Location"], headers=AUTH)
     assert fetched.status_code == 200
     assert (fetched.json()["payment_id"], fetched.json()["amount"]) == (str(payment_id), "1500.00")
+    assert fetched.json()["metadata"] == ORIGINAL["metadata"]
 
 
 async def test_every_retry_after_a_lost_replay_is_still_the_same_payment(
@@ -161,8 +167,10 @@ async def test_every_retry_after_a_lost_replay_is_still_the_same_payment(
         {"currency": "USD"},
         {"webhook_url": "http://webhook-mock:8080/hooks/other"},
         {"metadata": {"order_id": "1043"}},
+        {"description": "Заказ 1043"},
+        {"description": ""},
     ],
-    ids=["amount", "currency", "webhook_url", "metadata"],
+    ids=["amount", "currency", "webhook_url", "metadata", "description", "description-empty"],
 )
 async def test_retry_with_another_body_is_a_conflict(
     api_port: int, api: httpx.AsyncClient, admin: Any, changes: dict[str, Any]
@@ -178,9 +186,10 @@ async def test_retry_with_another_body_is_a_conflict(
     assert conflict.headers["Content-Type"] == "application/problem+json"
     problem = conflict.json()
     assert (problem["code"], problem["status"]) == ("idempotency_conflict", 409)
-    # Nothing of either request leaks back (§3.3 item 6).
-    for value in (created["payment_id"], "1500.0", "webhook-mock", "order_id", "USD"):
-        assert value not in conflict.text
+    # Nothing of either request leaks back (§3.3 item 6), escaped or not.
+    shown = f"{conflict.text}\n{json.dumps(problem, ensure_ascii=False)}"
+    for value in (created["payment_id"], "1500.0", "webhook-mock", "order_id", "USD", "Заказ"):
+        assert value not in shown
     assert await payment_row(admin, key) == before
     await assert_one_payment(admin, key, payment_id)
     # The conflict did not consume or change the key: the original request still replays.
