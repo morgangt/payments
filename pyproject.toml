@@ -38,6 +38,7 @@ dev = [
     "openapi-spec-validator>=0.7,<1",
     "pyyaml>=6,<7",
     "types-pyyaml",
+    "trustme>=1.2,<2",
 ]
 
 [build-system]
