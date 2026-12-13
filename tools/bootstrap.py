@@ -1,0 +1,249 @@
+"""One-shot secret generator for the Compose stacks (spec §8.1 ``bootstrap``, §8.2).
+
+Runs in a container with ``network_mode: none`` where only the secrets directory is writable::
+
+    python tools/bootstrap.py --dir /secrets                  # .secrets/ for compose.yaml
+    python tools/bootstrap.py --dir /secrets --profile test   # .secrets-test/ for compose.test.yaml
+
+The directory and profile may also come from ``SECRETS_DIR`` and ``SECRETS_PROFILE``.
+
+Every secret is 32 bytes from the OS CSPRNG written as 64 lowercase hex characters without a
+trailing newline, one file per secret, mode 0600. Missing files are created; existing files are
+never rewritten, only validated (readers strip trailing whitespace, so a stray newline is fine).
+The run fails when a file is malformed or two secrets are equal: in particular the API key and
+the webhook signing key, which no runtime container can compare (§8.2). Values never reach the
+output; the summary names files only. Pure standard library, so the image needs only Python.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hmac
+import os
+import re
+import secrets
+import stat
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from itertools import combinations
+from pathlib import Path
+from typing import Final
+
+SECRET_BYTES: Final = 32
+FILE_MODE: Final = 0o600
+DIR_MODE: Final = 0o700
+DEFAULT_DIR: Final = "/secrets"
+DIR_ENV: Final = "SECRETS_DIR"
+PROFILE_ENV: Final = "SECRETS_PROFILE"
+# 64 hex characters plus any reasonable trailing whitespace; anything bigger is not a secret.
+MAX_FILE_BYTES: Final = 1024
+
+LOCAL_SECRETS: Final = (
+    "api_key",
+    "webhook_key",
+    "db_admin_password",
+    "db_migrator_password",
+    "db_api_password",
+    "db_worker_password",
+    "amqp_password",
+)
+# The test stack additionally needs the test database role and the test broker account.
+TEST_SECRETS: Final = (*LOCAL_SECRETS, "db_test_password", "amqp_test_password")
+PROFILES: Final[Mapping[str, tuple[str, ...]]] = {"local": LOCAL_SECRETS, "test": TEST_SECRETS}
+
+_HEX_RE: Final = re.compile(rb"[0-9a-fA-F]{64}")
+
+
+class BootstrapError(Exception):
+    """Fatal problem. The message names files, never secret values."""
+
+
+@dataclass(frozen=True, slots=True)
+class Secret:
+    """Outcome for one file; the key is kept out of ``repr`` so it cannot leak into logs."""
+
+    name: str
+    created: bool
+    key: bytes = field(repr=False)
+
+
+def generate_secret() -> str:
+    """32 random bytes from the OS CSPRNG as 64 lowercase hex characters."""
+    return secrets.token_bytes(SECRET_BYTES).hex()
+
+
+def parse_secret(raw: bytes) -> bytes | None:
+    """Key bytes of a secret file's content, or ``None`` if it is not 64 hex characters.
+
+    Trailing whitespace is stripped exactly as the readers do (§8.2); leading whitespace,
+    non-ASCII bytes and oversized files are rejected.
+    """
+    if len(raw) > MAX_FILE_BYTES:
+        return None
+    stripped = raw.rstrip()
+    if _HEX_RE.fullmatch(stripped) is None:
+        return None
+    return bytes.fromhex(stripped.decode("ascii"))
+
+
+def _prepare_directory(directory: Path) -> None:
+    """Create the secrets directory with mode 0700 if it is missing.
+
+    An existing directory (usually a bind mount) is left exactly as it is.
+    """
+    try:
+        directory.mkdir(mode=DIR_MODE, parents=True)
+    except FileExistsError:
+        if not directory.is_dir():
+            raise BootstrapError(f"{directory} exists and is not a directory") from None
+        return
+    directory.chmod(DIR_MODE)  # mkdir's mode is filtered through the umask
+
+
+def _read_existing(path: Path) -> bytes | None:
+    """Content of an existing secret file (at most ``MAX_FILE_BYTES + 1`` bytes) or ``None``.
+
+    Symlinks, directories and other non-regular entries are refused, never followed.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise BootstrapError(f"{path.name}: exists but is not a regular file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(MAX_FILE_BYTES + 1)
+
+
+def _load(directory: Path, names: Sequence[str]) -> dict[str, bytes]:
+    """Validated keys of the files that exist; every malformed file is reported at once."""
+    found: dict[str, bytes] = {}
+    malformed: list[str] = []
+    for name in names:
+        raw = _read_existing(directory / name)
+        if raw is None:
+            continue
+        key = parse_secret(raw)
+        if key is None:
+            malformed.append(name)
+        else:
+            found[name] = key
+    if malformed:
+        raise BootstrapError(
+            f"malformed secret file(s): {', '.join(malformed)}; expected 64 hex characters. "
+            "Fix or remove them; existing files are never overwritten"
+        )
+    return found
+
+
+def _ensure_distinct(keys: Mapping[str, bytes]) -> None:
+    """All secrets must differ pairwise; names of equal pairs are reported, values are not."""
+    equal = [
+        f"{first} and {second}"
+        for (first, first_key), (second, second_key) in combinations(keys.items(), 2)
+        if hmac.compare_digest(first_key, second_key)
+    ]
+    if equal:
+        raise BootstrapError(f"secrets must be distinct; identical: {', '.join(equal)}")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
+def _create(path: Path, value: str) -> None:
+    """Create one secret file: never replaces an existing entry, mode 0600 whatever the umask,
+    flushed to disk. A partially written file is removed so the next run starts clean."""
+    fd = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, FILE_MODE
+    )
+    try:
+        os.fchmod(fd, FILE_MODE)
+        _write_all(fd, value.encode("ascii"))
+        os.fsync(fd)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Persist the new directory entries; some filesystems refuse fsync on a directory."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with contextlib.suppress(OSError):
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def bootstrap(directory: Path, names: Sequence[str]) -> list[Secret]:
+    """Create the missing secrets in ``directory`` and verify the whole set.
+
+    Nothing is written unless every existing file is valid and the complete set, including
+    the freshly generated values, is pairwise distinct. After writing, the files are read
+    back and must hold exactly the expected keys.
+    """
+    _prepare_directory(directory)
+    existing = _load(directory, names)
+    planned = {name: generate_secret() for name in names if name not in existing}
+    expected = {
+        name: existing[name] if name in existing else bytes.fromhex(planned[name]) for name in names
+    }
+    _ensure_distinct(expected)
+    for name, value in planned.items():
+        _create(directory / name, value)
+    if planned:
+        _fsync_directory(directory)
+    if _load(directory, names) != expected:
+        raise BootstrapError("secret files changed while bootstrapping; run it again")
+    return [Secret(name, name in planned, expected[name]) for name in names]
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bootstrap",
+        description="Generate missing secrets; existing files are kept and validated.",
+    )
+    parser.add_argument(
+        "--dir",
+        default=os.environ.get(DIR_ENV, DEFAULT_DIR),
+        help=f"secrets directory (env {DIR_ENV}, default {DEFAULT_DIR})",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=sorted(PROFILES),
+        default=os.environ.get(PROFILE_ENV, "local"),
+        help=f"set of secrets to create (env {PROFILE_ENV}, default local)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point: 0 when every secret is present and valid, 1 otherwise."""
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.profile not in PROFILES:  # a default from the environment skips ``choices``
+        parser.error(f"unknown profile {args.profile!r}; choose from {', '.join(PROFILES)}")
+    directory = Path(args.dir)
+    try:
+        results = bootstrap(directory, PROFILES[args.profile])
+    except (BootstrapError, OSError) as exc:
+        print(f"bootstrap: error: {exc}", file=sys.stderr)
+        return 1
+    print(f"bootstrap: {directory} (profile {args.profile})")
+    for result in results:
+        print(f"  {'created' if result.created else 'kept':<8} {result.name}")
+    created = sum(result.created for result in results)
+    print(f"bootstrap: {created} created, {len(results) - created} kept, all distinct")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
