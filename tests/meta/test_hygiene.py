@@ -282,6 +282,11 @@ def test_this_run_is_not_narrowed_behind_the_scenes(pytestconfig: pytest.Config)
     otherwise look complete (when this test is among the selected ones at all). ``--lf``,
     ``--ff`` and ``--sw`` need the cache, which pyproject.toml turns off (``-p
     no:cacheprovider``), so they cannot narrow a run wherever they come from.
+
+    Limits: a test cannot catch what keeps it from running. ``-k``/``--deselect`` that drop
+    this test, ``--co``/``--collect-only``, ``--setup-plan``/``--setup-only`` (no test body
+    runs) and ``-x``/``--maxfail`` (stops before it) pass unnoticed here. Against those from
+    the environment, qa drops PYTEST_ADDOPTS; on the command line they are in plain sight.
     """
     assert selecting_options(os.environ.get("PYTEST_ADDOPTS", "")) == []
     assert not pytestconfig.pluginmanager.has_plugin("cacheprovider")
