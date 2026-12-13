@@ -3,7 +3,7 @@
 The database comes from ``tests.integration.outbox_pg``: migration 0001 applied by the schema
 owner, the worker role with SELECT/INSERT/UPDATE through default privileges, as in the init
 script (§8.1). The CLI connects as that worker role, its default. Each test starts from empty
-tables and arranges rows as the superuser. Payments carry sentinel client data that must
+tables and arranges rows as the test account. Payments carry sentinel client data that must
 never reach any output. The broker is the session RabbitMQ of ``conftest.py`` with a fresh
 vhost per test.
 """
@@ -39,6 +39,7 @@ from payments.settings import DiagSettings, WorkerSettings
 from payments.tools import diag
 from tests.integration.outbox_pg import OutboxDatabase, outbox_database, postgres_server
 from tests.integration.rabbit_support import RabbitServer
+from tests.integration.services import create_login_role
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
@@ -86,7 +87,7 @@ class Db:
         """A dedicated diagnostic role with SELECT only; its password in ``db_diag_password``."""
         role = f"diag_it_{secrets.token_hex(4)}"
         password = secrets.token_hex(32)
-        await self.admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+        await create_login_role(self.admin, role, password)
         try:
             await self.admin.execute(f"GRANT CONNECT ON DATABASE {self.database.name} TO {role}")
             await self.admin.execute(f"GRANT USAGE ON SCHEMA public TO {role}")
@@ -477,7 +478,8 @@ async def test_the_publisher_listener_is_counted_between_probes(db: Db) -> None:
         async def probed() -> bool:
             return listener.connected and await _listen_statements(db) == ["SELECT 1"]
 
-        # the superuser sees the statement: the probe has replaced LISTEN as the last one
+        # the test account, acting for the worker, sees the statement: the probe has replaced
+        # LISTEN as the last one
         await _until(probed, "the listener probe")
         as_worker = await summarize(db)
         async with db.select_only_role() as role:
@@ -495,7 +497,7 @@ async def test_the_publisher_listener_is_counted_between_probes(db: Db) -> None:
             await task
     assert still_probing == ["SELECT 1"]
     assert as_worker.connections.listening == 1
-    assert as_worker.connections.total >= 2  # the listener and the superuser connection
+    assert as_worker.connections.total >= 2  # the listener and the test account's connection
     # another role sees neither the statement nor the backend type, but the application name
     assert as_other_role.connections.listening == 1
     assert as_other_role.connections.total >= 2

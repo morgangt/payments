@@ -23,6 +23,7 @@ from tests.integration.check_cases import (
     process_task,
     resolve,
 )
+from tests.integration.pg import API_ROLE, WORKER_ROLE
 
 pytestmark = [pytest.mark.unit, pytest.mark.case("DB-04")]
 
@@ -74,13 +75,13 @@ def test_every_writer_role_is_exercised() -> None:
     """T1 rows come from the API, transitions and later tasks from the worker (§2.2)."""
     writers = {(case.table, case.op, case.writer) for case in CHECK_CASES}
     assert {(table, writer) for table, _, writer in writers} == {
-        ("payments", "payments_api"),
-        ("payments", "payments_worker"),
-        ("outbox", "payments_api"),
-        ("outbox", "payments_worker"),
+        ("payments", API_ROLE),
+        ("payments", WORKER_ROLE),
+        ("outbox", API_ROLE),
+        ("outbox", WORKER_ROLE),
     }
     # The API holds no UPDATE privilege: an UPDATE case as the API would test the privilege.
-    assert all(case.writer == "payments_worker" for case in CHECK_CASES if case.op == "update")
+    assert all(case.writer == WORKER_ROLE for case in CHECK_CASES if case.op == "update")
 
 
 def test_parser_reads_tables_and_ignores_prose() -> None:

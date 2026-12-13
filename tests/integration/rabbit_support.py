@@ -1,86 +1,185 @@
-"""Throwaway RabbitMQ for integration tests.
+"""RabbitMQ for integration tests: one broker per session, one fresh vhost per test.
 
-One container per test session on a random loopback port, one fresh vhost per test, so
-tests that break the topology on purpose do not affect each other. ``rabbitmqctl`` inside
-the container gives the view an operator has: arguments, bindings, unacked counts, consumers.
+The broker is a throwaway container (``docker`` mode) or the test stack's ``rabbitmq``
+(``external``, inside ``qa``); see :mod:`tests.integration.services`. Tests that break the
+topology on purpose do not affect each other, since each has a vhost of its own. What an
+operator would look at (arguments, bindings, queue depths, consumers, connections) is read
+through the management API with the test account, the same way in both modes.
+
+Queue depths come from the counters each queue publishes every ``collect_statistics_interval``
+(``enable_queue_totals``, not the sampled statistics); the test brokers set it to
+:data:`STATS_INTERVAL_MS` (``tools/rabbitmq-entrypoint.sh`` for the test stack), and a read
+first lets :data:`STATS_SETTLE_SECONDS` pass, so it is never older than the call. Consumer
+counts come from a passive ``queue.declare``, which the queue answers itself. The consumer list
+(with the single-active flag) is sampled statistics: poll it.
+
+Only :meth:`RabbitServer.ctl` needs the container: tests that use it carry the ``docker_host``
+marker and run on the host, never in ``qa``.
 """
 
 from __future__ import annotations
 
-import json
-import os
+import asyncio
 import secrets
 import socket
-import subprocess
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Final
+from urllib.parse import quote
 
+import aio_pika
+import httpx
 from pydantic import SecretStr
 
-RABBITMQ_IMAGE: Final = os.environ.get("IT_RABBITMQ_IMAGE", "rabbitmq:4.2.9-alpine")
+from tests.integration import services
+from tests.integration.services import LOOPBACK, docker, published_port
+
+STATS_INTERVAL_MS: Final = 250
+# A change reaches the counters within one period; one more as a margin.
+STATS_SETTLE_SECONDS: Final = 2 * STATS_INTERVAL_MS / 1000
 _STARTUP_SECONDS: Final = 120
+_STATS_SECONDS: Final = 10.0
+_HTTP_TIMEOUT: Final = 10.0
+_QUEUE_FIELDS: Final = ("name", "type", "durable", "auto_delete", "exclusive", "arguments")
+_COUNTERS: Final = ("messages_ready", "messages_unacknowledged")
 
 
-def _docker(*args: str, env: dict[str, str] | None = None, timeout: float = 60) -> str:
-    result = subprocess.run(
-        ["docker", *args],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
-    return result.stdout
+def _path(*parts: str) -> str:
+    return "/api/" + "/".join(quote(part, safe="") for part in parts)
 
 
 @dataclass(frozen=True, slots=True)
 class RabbitServer:
-    container: str
     host: str
     port: int
+    management_url: str
     user: str
     password: SecretStr
+    container: str | None = None
 
-    def ctl(self, *args: str) -> str:
-        return _docker("exec", self.container, "rabbitmqctl", "-q", *args)
+    # --- management API -------------------------------------------------------------------
 
-    def ctl_json(self, *args: str) -> list[dict[str, Any]]:
-        rows = json.loads(self.ctl(*args, "--formatter", "json") or "[]")
+    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        response = httpx.request(
+            method,
+            self.management_url + path,
+            auth=(self.user, self.password.get_secret_value()),
+            timeout=_HTTP_TIMEOUT,
+            **kwargs,
+        )
+        response.raise_for_status()
+        return response
+
+    def _get(self, *parts: str, **params: str) -> list[dict[str, Any]]:
+        rows = self._request("GET", _path(*parts), params=params).json()
         assert isinstance(rows, list)
         return rows
 
+    def whoami(self) -> None:
+        self._request("GET", _path("whoami"))
+
+    def add_vhost(self, vhost: str) -> None:
+        """A vhost for one test, with every permission for the test account in it."""
+        self._request("PUT", _path("vhosts", vhost), json={})
+        everything = {"configure": ".*", "write": ".*", "read": ".*"}
+        self._request("PUT", _path("permissions", vhost, self.user), json=everything)
+
+    def delete_vhost(self, vhost: str) -> None:
+        self._request("DELETE", _path("vhosts", vhost))
+
     def queues(self, vhost: str) -> dict[str, dict[str, Any]]:
-        fields = (
-            "name type durable auto_delete exclusive arguments "
-            "messages_ready messages_unacknowledged consumers"
-        )
-        rows = self.ctl_json("list_queues", "-p", vhost, *fields.split())
-        for row in rows:
-            row["arguments"] = {name: value for name, _type, value in row["arguments"]}
-        return {row["name"]: row for row in rows}
+        """Queues of ``vhost`` with their depths and consumer counts as of this call."""
+        time.sleep(STATS_SETTLE_SECONDS)
+        deadline = time.monotonic() + _STATS_SECONDS
+        while True:
+            rows = self._get("queues", vhost, disable_stats="true", enable_queue_totals="true")
+            if all(name in row for row in rows for name in _COUNTERS):
+                break
+            assert time.monotonic() < deadline, "a queue has published no counters"
+            time.sleep(STATS_INTERVAL_MS / 1000)
+        consumers = self._consumer_counts(vhost, [row["name"] for row in rows])
+        return {
+            row["name"]: {
+                **{name: row[name] for name in (*_QUEUE_FIELDS, *_COUNTERS)},
+                "consumers": consumers[row["name"]],
+            }
+            for row in rows
+        }
+
+    def _consumer_counts(self, vhost: str, names: list[str]) -> dict[str, int]:
+        """``consumer_count`` of a passive ``queue.declare`` per queue, on a connection of its
+        own in a thread of its own (callers run inside the test's event loop)."""
+
+        async def count() -> dict[str, int]:
+            connection = await aio_pika.connect(
+                host=self.host,
+                port=self.port,
+                login=self.user,
+                password=self.password.get_secret_value(),
+                virtualhost=vhost,
+            )
+            try:
+                channel = await connection.channel()
+                counts = {}
+                for name in names:
+                    queue = await channel.declare_queue(name, passive=True)
+                    declared = queue.declaration_result
+                    counts[name] = int(declared.consumer_count or 0)
+                return counts
+            finally:
+                await connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, count()).result(timeout=_STATS_SECONDS)
 
     def exchanges(self, vhost: str) -> dict[str, dict[str, Any]]:
-        rows = self.ctl_json(
-            "list_exchanges", "-p", vhost, "name", "type", "durable", "auto_delete", "arguments"
-        )
-        return {row["name"]: row for row in rows if row["name"] and "amq." not in row["name"]}
+        rows = self._get("exchanges", vhost)
+        fields = ("name", "type", "durable", "auto_delete", "arguments")
+        return {
+            row["name"]: {name: row[name] for name in fields}
+            for row in rows
+            if row["name"] and "amq." not in row["name"]
+        }
 
     def bindings(self, vhost: str) -> list[tuple[str, str, str]]:
-        rows = self.ctl_json(
-            "list_bindings", "-p", vhost, "source_name", "destination_name", "routing_key"
-        )
+        rows = self._get("bindings", vhost)
         return sorted(
-            (row["source_name"], row["destination_name"], row["routing_key"])
+            (row["source"], row["destination"], row["routing_key"])
             for row in rows
-            if row["source_name"]  # the implicit default-exchange bindings are not ours
+            if row["source"]  # the implicit default-exchange bindings are not ours
         )
 
     def consumers(self, vhost: str) -> list[dict[str, Any]]:
-        return self.ctl_json("list_consumers", "-p", vhost, "queue_name", "active")
+        """Consumers of ``vhost`` from the sampled statistics: may lag by seconds, poll it."""
+        return [
+            {"queue_name": row["queue"]["name"], "active": row["active"]}
+            for row in self._get("consumers", vhost)
+        ]
 
     def close_connections(self, vhost: str) -> None:
-        self.ctl("close_all_connections", "-p", vhost, "integration test")
+        """Close every client connection in ``vhost`` from the broker side, at once.
+
+        The broker's connection tracking (not the sampled list) closes every connection of the
+        test account. Tests run one at a time, each in a vhost of its own, so these are the
+        connections of ``vhost``; the vhost must exist.
+        """
+        self._request("GET", _path("vhosts", vhost))
+        self._request(
+            "DELETE",
+            _path("connections", "username", self.user),
+            headers={"X-Reason": "integration test"},
+        )
+
+    # --- the container (docker_host tests only) -------------------------------------------
+
+    def ctl(self, *args: str) -> str:
+        """``rabbitmqctl`` in the broker's container: ``docker`` mode only."""
+        if self.container is None:
+            raise services.ServicesError("rabbitmqctl needs the broker's container (docker_host)")
+        return docker("exec", self.container, "rabbitmqctl", "-q", *args, timeout=60)
 
     def set_memory_alarm(self, *, on: bool) -> None:
         """Broker-wide resource alarm: publishing connections get blocked."""
@@ -101,52 +200,102 @@ def _wait_for_port(host: str, port: int, deadline: float) -> None:
             time.sleep(0.5)
 
 
+def _wait_for_management(server: RabbitServer, deadline: float) -> None:
+    while True:
+        try:
+            server.whoami()
+            return
+        except httpx.HTTPError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.5)
+
+
 def _wait_for_node(container: str, deadline: float) -> None:
     # The CLI must not run before the server has created its Erlang cookie: an early
     # ``rabbitmqctl`` would create one of its own and the node would then refuse to boot.
-    while "Server startup complete" not in _docker("logs", container):
+    while "Server startup complete" not in docker("logs", container):
         if time.monotonic() > deadline:
             raise TimeoutError("RabbitMQ did not start in time")
         time.sleep(0.5)
-    _docker("exec", container, "rabbitmqctl", "-q", "await_startup", timeout=60)
+    docker("exec", container, "rabbitmqctl", "-q", "await_startup", timeout=60)
 
 
-def start_server() -> RabbitServer:
-    name = f"payments-it-rabbit-{os.getpid()}-{secrets.token_hex(3)}"
+@contextmanager
+def _container() -> Iterator[RabbitServer]:
+    name = f"payments-it-rabbit-{secrets.token_hex(6)}"
     user = "payments_it"
     password = secrets.token_hex(32)
-    # The password reaches the container through the environment of the docker CLI, so it
-    # is not visible in the process list.
-    env = {**os.environ, "RABBITMQ_DEFAULT_PASS": password}
-    _docker(
+    # The password reaches the container through the environment of the docker CLI, so it is
+    # not visible in the process list. The default user is an administrator, like the test
+    # account of the stack.
+    docker(
         "run",
-        "-d",
+        "--detach",
         "--rm",
         "--name",
         name,
-        "-e",
+        "--label",
+        "payments.it=rabbitmq",
+        "--env",
         f"RABBITMQ_DEFAULT_USER={user}",
-        "-e",
+        "--env",
         "RABBITMQ_DEFAULT_PASS",
-        "-p",
-        "127.0.0.1::5672",
-        RABBITMQ_IMAGE,
-        env=env,
+        "--env",
+        "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS",
+        "--publish",
+        f"{LOOPBACK}::5672",
+        "--publish",
+        f"{LOOPBACK}::15672",
+        services.RABBITMQ_IMAGE,
+        env={
+            "RABBITMQ_DEFAULT_PASS": password,
+            "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": (
+                f"-rabbit collect_statistics_interval {STATS_INTERVAL_MS}"
+            ),
+        },
         timeout=300,
     )
     try:
         deadline = time.monotonic() + _STARTUP_SECONDS
         _wait_for_node(name, deadline)
-        mapped = _docker("port", name, "5672/tcp").splitlines()[0]
-        host, _, port = mapped.rpartition(":")
-        _wait_for_port(host, int(port), deadline)
-    except BaseException:
-        stop_server(name)
-        raise
-    return RabbitServer(name, host, int(port), user, SecretStr(password))
+        host, port = published_port(name, "5672/tcp")
+        management_host, management_port = published_port(name, "15672/tcp")
+        server = RabbitServer(
+            host,
+            port,
+            f"http://{management_host}:{management_port}",
+            user,
+            SecretStr(password),
+            container=name,
+        )
+        _wait_for_port(host, port, deadline)
+        _wait_for_management(server, deadline)
+        yield server
+    finally:
+        docker("stop", "--time", "5", name, timeout=60)
 
 
-def stop_server(container: str) -> None:
-    subprocess.run(
-        ["docker", "stop", "-t", "5", container], check=False, capture_output=True, timeout=60
+@contextmanager
+def rabbit_server_for_session() -> Iterator[RabbitServer]:
+    """The broker and its test account (``administrator``), per :func:`services.mode`."""
+    if services.mode() == "docker":
+        with _container() as server:
+            yield server
+        return
+    host = services.setting("PAYMENTS_IT_AMQP_HOST")
+    port = services.port_setting("PAYMENTS_IT_AMQP_PORT", 5672)
+    management_port = services.port_setting("PAYMENTS_IT_AMQP_MANAGEMENT_PORT", 15672)
+    server = RabbitServer(
+        host,
+        port,
+        f"http://{host}:{management_port}",
+        services.setting("PAYMENTS_IT_AMQP_USER", services.TEST_ACCOUNT),
+        services.password_setting(
+            "PAYMENTS_IT_AMQP_PASSWORD_FILE", "/run/secrets/amqp_test_password"
+        ),
     )
+    deadline = time.monotonic() + _STARTUP_SECONDS
+    _wait_for_port(host, port, deadline)
+    _wait_for_management(server, deadline)
+    yield server

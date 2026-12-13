@@ -42,7 +42,7 @@ TABLES = frozenset({"payments", "outbox"})
 
 @pytest.fixture
 async def admin_conn(pg_server: pg.PgServer) -> AsyncIterator[asyncpg.Connection]:
-    """Superuser session that switches to the writing role inside each transaction."""
+    """Test account session that switches to the writing role inside each transaction."""
     conn = await pg_server.connect()
     try:
         yield conn

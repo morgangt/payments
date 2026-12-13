@@ -1,9 +1,11 @@
-"""A throwaway PostgreSQL 17 for the integration suite.
+"""The session database of the integration suite.
 
-Each test session starts its own container with a random name, a random loopback port and
-random passwords, prepares the roles the way the init script of spec §8.1 does, applies the
-migrations with ``alembic upgrade head`` as the schema owner and removes the container at the
-end. Nothing is shared with a developer's compose stack.
+The test account of :mod:`tests.integration.services` (a throwaway container's or the test
+stack's) creates the database :data:`DB_NAME` and the login roles the services use, laid out
+the way the init script of spec §8.1 does it (role settings of §2.2, default privileges of the
+schema owner), applies the migrations with ``alembic upgrade head`` as the schema owner, and
+drops all of it at the end. Nothing is shared with the stack's own ``payments`` database or its
+roles: the names here are the suite's own, and a run first removes what an interrupted one left.
 """
 
 from __future__ import annotations
@@ -12,26 +14,28 @@ import asyncio
 import os
 import secrets
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 import asyncpg
 
-ROOT: Final = Path(__file__).resolve().parents[2]
-IMAGE: Final = "postgres:17"
-DB_NAME: Final = "payments"
-HOST: Final = "127.0.0.1"
-START_DEADLINE_SECONDS: Final = 60.0
+from tests.integration import services
+from tests.integration.services import PgAccount, create_login_role, drop_database, drop_role
 
-API_ROLE: Final = "payments_api"
-WORKER_ROLE: Final = "payments_worker"
-MIGRATOR_ROLE: Final = "migrator"
+ROOT: Final = Path(__file__).resolve().parents[2]
+DB_NAME: Final = "payments_it"
+# Local listeners of the tests (API processes, closed ports) bind here.
+HOST: Final = services.LOOPBACK
+
+API_ROLE: Final = "payments_api_it"
+WORKER_ROLE: Final = "payments_worker_it"
+MIGRATOR_ROLE: Final = "migrator_it"
 # Same privileges as the API role, statement_timeout far below lock_timeout: lets a test
 # observe a statement timeout without waiting seconds.
-SLOW_API_ROLE: Final = "payments_api_slow"
+SLOW_API_ROLE: Final = "payments_api_slow_it"
 SLOW_STATEMENT_TIMEOUT_MS: Final = 300
+ROLES: Final = (MIGRATOR_ROLE, API_ROLE, WORKER_ROLE, SLOW_API_ROLE)
 
 # Spec §2.2: role timeouts are set with ALTER ROLE, not by the application.
 ROLE_SETTINGS: Final = {
@@ -62,26 +66,41 @@ def _secret() -> str:
 
 @dataclass(frozen=True, slots=True)
 class PgServer:
-    container: str
-    port: int
-    admin_password: str
+    """The session database: the test account plus the roles it created for the services."""
+
+    account: PgAccount
     passwords: dict[str, str]
     secrets_dir: Path
 
-    async def connect(self, role: str = "postgres", database: str = DB_NAME) -> asyncpg.Connection:
-        password = self.admin_password if role == "postgres" else self.passwords[role]
+    @property
+    def host(self) -> str:
+        return self.account.host
+
+    @property
+    def port(self) -> int:
+        return self.account.port
+
+    async def connect(self, role: str | None = None, database: str = DB_NAME) -> asyncpg.Connection:
+        """As ``role``; without one as the test account, which may act for every role here."""
+        if role is None:
+            return await self.account.connect(database)
         return await asyncpg.connect(
-            host=HOST, port=self.port, user=role, password=password, database=database
+            host=self.host,
+            port=self.port,
+            user=role,
+            password=self.passwords[role],
+            database=database,
         )
 
     def env(self) -> dict[str, str]:
-        """Environment of a service process pointed at this database."""
+        """Environment of an API process pointed at this database."""
         return {
             "PATH": os.environ.get("PATH", ""),
             "APP_ENV": "test",
-            "DB_HOST": HOST,
+            "DB_HOST": self.host,
             "DB_PORT": str(self.port),
             "DB_NAME": DB_NAME,
+            "DB_USER": API_ROLE,
             "SECRETS_DIR": str(self.secrets_dir),
         }
 
@@ -100,94 +119,34 @@ async def _run(*args: str, env: dict[str, str] | None = None) -> str:
     return out.decode()
 
 
-async def remove(container: str) -> None:
-    process = await asyncio.create_subprocess_exec(
-        "docker",
-        "rm",
-        "-f",
-        "-v",
-        container,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    await process.wait()
-
-
-async def docker(*args: str) -> str:
-    return await _run("docker", *args)
-
-
-async def start(secrets_dir: Path) -> PgServer:
-    """Start the container and return once it accepts connections. Caller removes it."""
-    container = f"payments-it-{secrets.token_hex(6)}"
-    admin_password = _secret()
-    await docker(
-        "run",
-        "-d",
-        "--rm",
-        "--name",
-        container,
-        "-e",
-        f"POSTGRES_PASSWORD={admin_password}",
-        "-p",
-        f"{HOST}::5432",
-        "--tmpfs",
-        "/var/lib/postgresql/data",
-        IMAGE,
-        "-c",
-        "fsync=off",
-        "-c",
-        "max_connections=200",
-    )
+async def _drop(account: PgAccount) -> None:
+    connection = await account.connect()
     try:
-        mapping = (await docker("port", container, "5432/tcp")).splitlines()[0]
-        port = int(mapping.rsplit(":", 1)[1])
-        server = PgServer(
-            container=container,
-            port=port,
-            admin_password=admin_password,
-            passwords={MIGRATOR_ROLE: _secret(), API_ROLE: _secret(), WORKER_ROLE: _secret()},
-            secrets_dir=secrets_dir,
-        )
-        await _wait_ready(server)
-    except BaseException:
-        await remove(container)
-        raise
-    return server
+        await drop_database(connection, DB_NAME)
+        for role in ROLES:
+            await drop_role(connection, role)
+    finally:
+        await connection.close()
 
 
-async def _wait_ready(server: PgServer) -> None:
-    deadline = time.monotonic() + START_DEADLINE_SECONDS
-    while True:
-        try:
-            conn = await server.connect(database="postgres")
-        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"PostgreSQL did not start: {type(exc).__name__}") from None
-            await asyncio.sleep(0.2)
-            continue
-        await conn.close()
-        return
-
-
-async def bootstrap(server: PgServer) -> None:
+async def create(account: PgAccount, secrets_dir: Path) -> PgServer:
     """Roles, database and default privileges as in the init script (spec §2.2, §8.1)."""
+    server = PgServer(
+        account=account,
+        passwords={MIGRATOR_ROLE: _secret(), API_ROLE: _secret(), WORKER_ROLE: _secret()},
+        secrets_dir=secrets_dir,
+    )
     p = server.passwords
-    conn = await server.connect(database="postgres")
+    await _drop(account)  # whatever an interrupted run left
+    conn = await account.connect()
     try:
-        await conn.execute(f"CREATE ROLE {MIGRATOR_ROLE} LOGIN PASSWORD '{p[MIGRATOR_ROLE]}'")
-        await conn.execute(f"CREATE ROLE {API_ROLE} LOGIN PASSWORD '{p[API_ROLE]}'")
-        await conn.execute(f"CREATE ROLE {WORKER_ROLE} LOGIN PASSWORD '{p[WORKER_ROLE]}'")
-        await conn.execute(f"CREATE ROLE {SLOW_API_ROLE} LOGIN PASSWORD '{p[API_ROLE]}'")
-        for role, settings in ROLE_SETTINGS.items():
-            for name, value in settings.items():
-                await conn.execute(f"ALTER ROLE {role} SET {name} = '{value}'")
+        await create_login_role(conn, MIGRATOR_ROLE, p[MIGRATOR_ROLE])
+        for role in (API_ROLE, WORKER_ROLE):
+            await create_login_role(conn, role, p[role], ROLE_SETTINGS[role])
+        await create_login_role(conn, SLOW_API_ROLE, p[API_ROLE], ROLE_SETTINGS[SLOW_API_ROLE])
         await conn.execute(f"CREATE DATABASE {DB_NAME}")
         await conn.execute(f"REVOKE ALL ON DATABASE {DB_NAME} FROM PUBLIC")
-        await conn.execute(
-            f"GRANT CONNECT ON DATABASE {DB_NAME} "
-            f"TO {MIGRATOR_ROLE}, {API_ROLE}, {WORKER_ROLE}, {SLOW_API_ROLE}"
-        )
+        await conn.execute(f"GRANT CONNECT ON DATABASE {DB_NAME} TO {', '.join(ROLES)}")
     finally:
         await conn.close()
     conn = await server.connect()
@@ -203,6 +162,11 @@ async def bootstrap(server: PgServer) -> None:
         await conn.execute(f"{defaults} GRANT SELECT, INSERT, UPDATE ON TABLES TO {WORKER_ROLE}")
     finally:
         await conn.close()
+    return server
+
+
+async def drop(server: PgServer) -> None:
+    await _drop(server.account)
 
 
 def write_secrets(server: PgServer, api_key: str) -> None:
@@ -219,7 +183,7 @@ def write_secrets(server: PgServer, api_key: str) -> None:
 
 
 async def alembic(server: PgServer, *args: str) -> str:
-    """Run the real ``alembic`` CLI as the migrator role, like the ``migrate`` service."""
+    """Run the real ``alembic`` CLI as the schema owner, like the ``migrate`` service."""
     return await _run(
         sys.executable,
         "-m",
@@ -227,5 +191,5 @@ async def alembic(server: PgServer, *args: str) -> str:
         "-c",
         str(ROOT / "migrations" / "alembic.ini"),
         *args,
-        env=server.env(),
+        env={**server.env(), "DB_USER": MIGRATOR_ROLE},
     )

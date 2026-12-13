@@ -146,8 +146,12 @@ async def test_single_active_consumer(
     for channel in channels:
         queue = await channel.get_queue("payments.new", ensure=False)
         await queue.consume(ignore)
-    await asyncio.sleep(0.3)
-    consumers = rabbit_server.consumers(vhost)
+    # The consumer list is sampled statistics: it shows both after a few seconds.
+    for _ in range(100):
+        consumers = rabbit_server.consumers(vhost)
+        if len(consumers) >= 2:
+            break
+        await asyncio.sleep(0.1)
     assert len(consumers) == 2
     assert sorted(consumer["active"] for consumer in consumers) == [False, True]
     for channel in channels:
