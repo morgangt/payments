@@ -66,11 +66,11 @@ def test_only_allowed_fields_are_emitted(stream: io.StringIO) -> None:
 def test_registered_secrets_are_scrubbed(stream: io.StringIO) -> None:
     register_secret("s3cr3t-password-value")
     register_secret("short")  # too short to register safely, ignored
-    logging.getLogger("aiormq").warning("connect amqp://u:s3cr3t-password-value@host failed")
-    get_logger("t").info("x", reason="s3cr3t-password-value")
+    get_logger("t").info("x", reason="s3cr3t-password-value", error_code="short")
     raw = stream.getvalue()
     assert "s3cr3t-password-value" not in raw
-    assert raw.count("[redacted]") == 2
+    assert raw.count("[redacted]") == 1
+    assert '"error_code":"short"' in raw
 
 
 @pytest.mark.case("SEC-08")
@@ -110,7 +110,7 @@ def test_level_filtering(stream: io.StringIO) -> None:
 
 def test_configure_logging_quiets_third_party(capsys: pytest.CaptureFixture[str]) -> None:
     root = logging.getLogger()
-    old_handlers, old_level = root.handlers[:], root.level
+    old_handlers, old_level, old_raise = root.handlers[:], root.level, logging.raiseExceptions
     try:
         configure_logging("api", "INFO")
         assert logging.getLogger("uvicorn.access").disabled
@@ -121,3 +121,107 @@ def test_configure_logging_quiets_third_party(capsys: pytest.CaptureFixture[str]
     finally:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
+        logging.raiseExceptions = old_raise
+
+
+@pytest.mark.case("SEC-08")
+@pytest.mark.parametrize("name", ["httpx", "asyncio", "faststream.access.rabbit", "aiormq", "t"])
+def test_library_records_never_print_their_text(stream: io.StringIO, name: str) -> None:
+    logger = logging.getLogger(name)
+    logger.warning("POST https://hooks.example.com/p?token=abc failed for %s", "body={}")
+    try:
+        raise RuntimeError("connect postgresql://payments_worker:hunter2@postgres/payments")
+    except RuntimeError:
+        logger.exception("Task exception was never retrieved")
+    first, second = _lines(stream)
+    raw = stream.getvalue()
+    for leaked in ("token", "hunter2", "postgresql", "body=", "never retrieved"):
+        assert leaked not in raw
+    assert first["action"] == second["action"] == "thirdparty.log"
+    assert first["logger"] == name
+    assert second["error_type"] == "RuntimeError"
+
+
+@pytest.mark.case("SEC-08")
+def test_library_handlers_are_adopted(capsys: pytest.CaptureFixture[str]) -> None:
+    from payments.observability import adopt_library_loggers
+
+    root = logging.getLogger()
+    old_handlers, old_level, old_raise = root.handlers[:], root.level, logging.raiseExceptions
+    rabbit = logging.getLogger("faststream.access.rabbit")
+    rabbit.addHandler(logging.StreamHandler())  # what FastStream installs on broker creation
+    rabbit.propagate = False
+    try:
+        configure_logging("worker", "INFO")
+        adopt_library_loggers()
+        assert rabbit.propagate
+        assert rabbit.handlers == []
+        rabbit.error("ValueError: Key (idempotency_key)=(client-secret-key) already exists")
+        captured = capsys.readouterr()
+        assert "client-secret-key" not in captured.out + captured.err
+        assert json.loads(captured.out.splitlines()[-1])["action"] == "thirdparty.log"
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        logging.raiseExceptions = old_raise
+
+
+class _Leaky:
+    def __str__(self) -> str:
+        return "postgresql://u:pw@db/x"
+
+
+@pytest.mark.case("SEC-08")
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("reason", RuntimeError("connect postgresql://u:pw@db"), "[invalid]"),
+        ("error_code", "connect to postgresql://u:pw@db failed", "[invalid]"),
+        ("status", _Leaky(), "[invalid]"),
+        ("payment_id", "not-a-uuid http://x", "[invalid]"),
+        (
+            "payment_id",
+            "01a26f3d-062f-733c-a87c-7573e16cca74",
+            "01a26f3d-062f-733c-a87c-7573e16cca74",
+        ),
+        ("attempt", "3", "[invalid]"),
+        ("attempt", True, "[invalid]"),
+        ("attempt", 3, 3),
+        ("duration_ms", float("nan"), None),
+        ("duration_ms", float("inf"), None),
+        ("duration_ms", 12.5, 12.5),
+        ("duration_ms", 7, 7),
+        ("route", "/api/v1/payments/{payment_id}", "/api/v1/payments/{payment_id}"),
+        ("route", "/api/v1/payments?x=1", "[invalid]"),
+        ("by_status", "pending=3", "[invalid]"),
+        ("by_status", {"pending": 3, "bad key!": 1, "x": "1"}, {"pending": 3}),
+        ("kind", "payment.process", "payment.process"),
+    ],
+)
+def test_field_values_are_constrained(
+    stream: io.StringIO, field: str, value: object, expected: object
+) -> None:
+    get_logger("t").info("x", **{field: value})
+    [entry] = _lines(stream)
+    assert entry[field] == expected
+    assert "pw@" not in stream.getvalue()
+
+
+def test_action_must_be_a_constant(stream: io.StringIO) -> None:
+    get_logger("t").info("payment for http://x?token=1")
+    [entry] = _lines(stream)
+    assert entry["action"] == "[invalid]"
+
+
+def test_bad_format_string_does_not_dump_arguments(capsys: pytest.CaptureFixture[str]) -> None:
+    root = logging.getLogger()
+    old_handlers, old_level, old_raise = root.handlers[:], root.level, logging.raiseExceptions
+    try:
+        configure_logging("api", "INFO")
+        logging.getLogger("aio_pika").warning("%s %s", "amqp://payments:pw-value@rabbitmq")  # noqa: PLE1206
+        captured = capsys.readouterr()
+        assert "pw-value" not in captured.out + captured.err
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        logging.raiseExceptions = old_raise
