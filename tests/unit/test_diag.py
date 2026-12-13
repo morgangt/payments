@@ -30,7 +30,12 @@ from sqlalchemy.pool import NullPool
 
 from payments.adapters import rabbit
 from payments.observability import ALLOWED_FIELDS, JsonFormatter, get_logger
-from payments.settings import ConfigError, DiagSettings
+from payments.settings import (
+    DIAG_DB_PASSWORD_SECRETS,
+    DIAG_ROLE_SECRETS,
+    ConfigError,
+    DiagSettings,
+)
 from payments.tools import diag
 from payments.tools.diag import (
     Backlog,
@@ -291,6 +296,46 @@ def test_payment_exit_code() -> None:
     assert diag.payment_exit_code(make_report(make_row(available_at=ago(61)))) == 1
 
 
+def test_payments_exit_code() -> None:
+    assert diag.payments_exit_code(()) == diag.EXIT_NOT_FOUND
+    healthy, stuck = make_report(), make_report(make_row(published_at=ago(601)))
+    assert diag.payments_exit_code((healthy,)) == diag.EXIT_OK
+    assert diag.payments_exit_code((healthy, stuck)) == diag.EXIT_ATTENTION
+
+
+def _waiting(status: str, webhook: str, age: float, *rows: OutboxRow) -> PaymentReport:
+    report = make_report(*rows)
+    info = replace(report.payment, status=status, webhook_status=webhook, updated_at=ago(age))
+    return replace(report, payment=info)
+
+
+@pytest.mark.parametrize(
+    ("status", "webhook", "age", "rows", "missing"),
+    [
+        ("pending", "not_ready", 301, (), ("payment.process",)),
+        ("pending", "not_ready", 300, (), ()),  # not older than the limit yet
+        ("pending", "not_ready", 3600, ({"handled_at": ago(1)},), ("payment.process",)),
+        ("pending", "not_ready", 3600, ({},), ()),
+        ("pending", "not_ready", 3600, ({"kind": "webhook.send"},), ("payment.process",)),
+        ("succeeded", "scheduled", 900, (), ("webhook.send",)),
+        ("failed", "retry", 900, ({"kind": "webhook.send", "published_at": ago(1)},), ()),
+        ("failed", "retry", 900, ({"kind": "payment.process"},), ("webhook.send",)),
+        ("succeeded", "delivered", 3600, (), ()),
+        ("failed", "dead_letter", 3600, (), ()),
+    ],
+)
+def test_missing_tasks(
+    status: str,
+    webhook: str,
+    age: float,
+    rows: tuple[dict[str, Any], ...],
+    missing: tuple[str, ...],
+) -> None:
+    report = _waiting(status, webhook, age, *(make_row(**row) for row in rows))
+    assert diag.missing_tasks(report) == missing
+    assert diag.payment_exit_code(report) == (1 if missing else 0)
+
+
 # --- checks --------------------------------------------------------------------------------
 
 
@@ -301,7 +346,8 @@ def _verdicts(checks: Sequence[Check]) -> dict[str, Verdict]:
 def test_healthy_summary_passes_every_check() -> None:
     checks = diag.evaluate(make_summary(), HEALTHY_BROKER)
     assert _verdicts(checks) == dict.fromkeys(
-        ("stuck_rows", "publish_lag_seconds", "dlq_depth", "consumers"), Verdict.OK
+        ("stuck_rows", "publish_lag_seconds", "orphaned_payments", "dlq_depth", "consumers"),
+        Verdict.OK,
     )
     assert diag.exit_code(checks) == 0
 
@@ -352,7 +398,21 @@ def test_broker_checks_are_unknown_when_unreachable_and_absent_when_skipped() ->
     assert _verdicts(unreachable)["consumers"] is Verdict.UNKNOWN
     assert diag.exit_code(unreachable) == diag.EXIT_UNAVAILABLE
     skipped = diag.evaluate(make_summary(), BrokerReport("skipped"))
-    assert set(_verdicts(skipped)) == {"stuck_rows", "publish_lag_seconds"}
+    assert set(_verdicts(skipped)) == {"stuck_rows", "publish_lag_seconds", "orphaned_payments"}
+
+
+@pytest.mark.parametrize(
+    ("orphaned", "verdict"),
+    [
+        ({"payment.process": 0, "webhook.send": 0}, Verdict.OK),
+        ({"payment.process": 1, "webhook.send": 0}, Verdict.FAIL),
+        ({"payment.process": 0, "webhook.send": 2}, Verdict.FAIL),
+    ],
+)
+def test_orphaned_payments_check(orphaned: dict[str, int], verdict: Verdict) -> None:
+    checks = diag.evaluate(make_summary(orphaned=orphaned), BrokerReport("skipped"))
+    assert _verdicts(checks)["orphaned_payments"] is verdict
+    assert diag.exit_code(checks) == (0 if verdict is Verdict.OK else 1)
 
 
 def _check(verdict: Verdict) -> Check:
@@ -376,7 +436,11 @@ def test_exit_code_precedence(verdicts: list[Verdict]) -> None:
 def _attention() -> tuple[DbSummary, BrokerReport, tuple[Check, ...]]:
     rows = (stuck_row(900), stuck_row(700))
     summary = make_summary(
-        stuck_count=5, oldest_stuck_at=rows[0].published_at, stuck_rows=rows, old_rows=12
+        stuck_count=5,
+        oldest_stuck_at=rows[0].published_at,
+        stuck_rows=rows,
+        old_rows=12,
+        orphaned={"payment.process": 1, "webhook.send": 2},
     )
     broker = BrokerReport(
         "ok", {rabbit.QUEUE_WORK: QueueStats(3, 1), rabbit.QUEUE_DLQ: QueueStats(2, 0)}
@@ -393,6 +457,8 @@ def test_summary_table() -> None:
     assert "lag 1.5 s" in table
     assert "stuck > 10 min    5 · oldest 900 s" in table
     assert "older than 30 d   12" in table
+    assert "orphaned payments   3 · no open task of payment.process 1 · webhook.send 2" in table
+    assert "  FAIL  orphaned_payments             3  <= 0" in table
     assert "delivery (60 min)  count 8 · p50 2500 ms · p95 4750 ms" in table
     assert "payments.dlq 2 msg / 0 consumers" in table
     assert "  FAIL  stuck_rows                    5  <= 0" in table
@@ -411,6 +477,7 @@ def test_summary_table_without_problems() -> None:
     )
     assert "stuck rows" not in table
     assert "stuck > 10 min    0\n" in table
+    assert "orphaned payments   0 · no open task of payment.process 0 · webhook.send 0" in table
     assert "delivery (10 min)  count 0 · p50 - ms · p95 - ms" in table
     assert "broker              skipped (--no-broker)" in table
 
@@ -457,10 +524,12 @@ def test_summary_json() -> None:
     assert {c["name"]: c["verdict"] for c in document["checks"]} == {
         "stuck_rows": "fail",
         "publish_lag_seconds": "ok",
+        "orphaned_payments": "fail",
         "dlq_depth": "fail",
         "consumers": "ok",
     }
     assert [row["age_seconds"] for row in document["stuck_rows"]] == [900, 700]
+    assert document["orphaned"] == {"payment.process": 1, "webhook.send": 2}
 
 
 def test_summary_json_without_broker() -> None:
@@ -527,11 +596,29 @@ def test_payment_table_of_a_fresh_payment() -> None:
     assert "last error" not in table
 
 
+def test_payment_table_of_an_orphaned_payment() -> None:
+    report = _waiting("pending", "not_ready", 900)
+    assert "  ORPHANED          no open payment.process row" in diag.payment_table(report)
+    assert "ORPHANED" not in diag.payment_table(make_report())
+
+
+def test_payments_table_lists_every_match() -> None:
+    reports = (make_report(), _chain())
+    table = diag.payments_table(reports)
+    assert table.startswith("the ID matches 2 payments (at most 10 shown)\n\n")
+    for report in reports:
+        assert f"payment {report.payment.payment_id} at" in table
+    assert diag.payments_table(reports[:1]) == diag.payment_table(reports[0])
+
+
 def test_payment_json() -> None:
     report = _chain()
-    document = json.loads(diag.payment_json(report))
+    document = json.loads(diag.payments_json((report,)))
     assert document["exit_code"] == 1
-    payment = document["payment"]
+    assert document["matches"] == 1
+    (match,) = document["payments"]
+    assert match["missing_tasks"] == []
+    payment = match["payment"]
     assert payment["payment_id"] == str(report.payment.payment_id)
     assert payment["webhook"] == {
         "status": "retry",
@@ -540,9 +627,10 @@ def test_payment_json() -> None:
         "delivered_at": None,
         "last_error": "http_5xx",
     }
-    assert [row["state"] for row in document["outbox"]] == ["handled", "dead_lettered", "overdue"]
-    assert document["outbox"][1]["source_message_id"] == str(report.rows[0].message_id)
-    assert document["outbox"][2]["source_message_id"] is None
+    outbox = match["outbox"]
+    assert [row["state"] for row in outbox] == ["handled", "dead_lettered", "overdue"]
+    assert outbox[1]["source_message_id"] == str(report.rows[0].message_id)
+    assert outbox[2]["source_message_id"] is None
     # nothing a client sent besides the UUIDs
     assert set(payment) == {
         "payment_id",
@@ -555,6 +643,13 @@ def test_payment_json() -> None:
         "event_id",
         "webhook",
     }
+
+
+def test_payments_json_of_several_matches() -> None:
+    orphaned = _waiting("succeeded", "scheduled", 900)
+    document = json.loads(diag.payments_json((make_report(), orphaned)))
+    assert (document["exit_code"], document["matches"]) == (1, 2)
+    assert [match["missing_tasks"] for match in document["payments"]] == [[], ["webhook.send"]]
 
 
 # --- log records ---------------------------------------------------------------------------
@@ -606,7 +701,14 @@ def test_log_summary(records: io.StringIO) -> None:
     }
     assert by_action["diag.payments"][0]["by_status"] == {"pending": 2, "succeeded": 7, "failed": 1}
     assert len(by_action["diag.outbox.stuck"]) == 2
-    assert {line["reason"] for line in by_action["diag.check"]} == {"stuck_rows", "dlq_depth"}
+    assert {line["reason"] for line in by_action["diag.check"]} == {
+        "stuck_rows",
+        "orphaned_payments",
+        "dlq_depth",
+    }
+    orphaned = by_action["diag.payments.orphaned"][0]
+    assert (orphaned["level"], orphaned["count"]) == ("WARNING", 3)
+    assert orphaned["by_status"] == {"payment.process": 1, "webhook.send": 2}
     assert (
         by_action["diag.delivery"][0] | {"p50_ms": 2500.0, "p95_ms": 4750.0}
         == by_action["diag.delivery"][0]
@@ -630,6 +732,8 @@ def test_log_summary_healthy_and_without_broker(records: io.StringIO) -> None:
     listen = next(line for line in lines if line["action"] == "diag.connections.listen")
     assert listen["state"] == "no_listener"
     assert next(line for line in lines if line["action"] == "diag.broker")["state"] == "skipped"
+    orphaned = next(line for line in lines if line["action"] == "diag.payments.orphaned")
+    assert (orphaned["level"], orphaned["count"]) == ("INFO", 0)
 
 
 def test_log_summary_missing_queue_and_unreachable_broker(records: io.StringIO) -> None:
@@ -649,7 +753,7 @@ def test_log_summary_missing_queue_and_unreachable_broker(records: io.StringIO) 
 
 def test_log_payment(records: io.StringIO) -> None:
     report = _chain()
-    diag.log_payment(get_logger("payments.diag.test"), report)
+    diag.log_payments(get_logger("payments.diag.test"), (report,))
     lines = _lines(records)
     _assert_safe(lines)
     assert lines[0]["action"] == "diag.payment"
@@ -662,17 +766,32 @@ def test_log_payment(records: io.StringIO) -> None:
     ]
     assert rows[1]["reason"] == "processing_exhausted"
     assert rows[2]["error_code"] == "broker_unavailable"
-    assert lines[-1] == lines[-1] | {"action": "diag.summary", "exit_code": 1, "count": 3}
+    assert lines[-1] == lines[-1] | {"action": "diag.summary", "exit_code": 1, "count": 1}
+    assert lines[-1]["level"] == "WARNING"
 
 
 def test_log_payment_without_event(records: io.StringIO) -> None:
     report = make_report(make_row())
     report = replace(report, payment=replace(report.payment, event_id=None, failure_code=None))
-    diag.log_payment(get_logger("payments.diag.test"), report)
+    diag.log_payments(get_logger("payments.diag.test"), (report,))
     lines = _lines(records)
     _assert_safe(lines)
     assert "event_id" not in lines[0]
     assert lines[-1]["level"] == "INFO"
+
+
+def test_log_payments_of_an_orphaned_payment(records: io.StringIO) -> None:
+    report = _waiting("pending", "scheduled", 900)
+    diag.log_payments(get_logger("payments.diag.test"), (report, make_report()))
+    lines = _lines(records)
+    _assert_safe(lines)
+    orphaned = [line for line in lines if line["action"] == "diag.payment.orphaned"]
+    assert [(line["kind"], line["level"]) for line in orphaned] == [
+        ("payment.process", "WARNING"),
+        ("webhook.send", "WARNING"),
+    ]
+    assert orphaned[0]["payment_id"] == str(report.payment.payment_id)
+    assert lines[-1] == lines[-1] | {"action": "diag.summary", "exit_code": 1, "count": 2}
 
 
 # --- errors --------------------------------------------------------------------------------
@@ -761,6 +880,30 @@ def test_diag_settings_with_a_dedicated_role(secrets_dir: Path) -> None:
         secrets_dir=secrets_dir, db_user="payments_diag", db_password_secret="db_diag_password"
     )
     assert settings.load_db_password().get_secret_value() == "1" * 64
+
+
+@pytest.mark.parametrize(
+    ("user", "secret"),
+    [
+        ("payments_worker", "db_api_password"),
+        ("payments_worker", "db_diag_password"),
+        ("payments_api", "db_worker_password"),
+        ("payments_api", "db_diag_password"),
+        ("payments_diag", "db_worker_password"),
+        ("payments_diag", "db_api_password"),
+    ],
+)
+def test_diag_settings_refuse_another_roles_secret(user: str, secret: str) -> None:
+    with pytest.raises((ConfigError, ValidationError), match=f"DB_USER {user} goes with"):
+        DiagSettings(db_user=user, db_password_secret=secret)
+
+
+@pytest.mark.parametrize("secret", sorted(DIAG_DB_PASSWORD_SECRETS))
+def test_diag_settings_pairing(secrets_dir: Path, secret: str) -> None:
+    # every known role with its own secret; a role of an isolated database takes any of them
+    user = next(role for role, paired in DIAG_ROLE_SECRETS.items() if paired == secret)
+    assert DiagSettings(db_user=user, db_password_secret=secret).db_user == user
+    assert DiagSettings(db_user="diag_it_1f2e", db_password_secret=secret).db_user == "diag_it_1f2e"
 
 
 @pytest.mark.parametrize("secret", ["db_migrator_password", "db_admin_password", "api_key", "../x"])
@@ -941,6 +1084,8 @@ async def test_probe_broker() -> None:
         AMQPConnectionError(f"amqp://payments:{PASSWORD}@rabbitmq"),
         ConnectionRefusedError(111, "refused"),
         TimeoutError(),
+        RuntimeError(f"unexpected state of amqp://payments:{PASSWORD}@rabbitmq"),
+        KeyError("x-queue-type"),
     ],
 )
 async def test_probe_broker_failure_keeps_the_class_name_only(error: BaseException) -> None:
@@ -954,7 +1099,7 @@ async def test_probe_broker_failure_keeps_the_class_name_only(error: BaseExcepti
 @dataclass
 class FakeDatabase:
     result: DbSummary = field(default_factory=make_summary)
-    report: PaymentReport | None = None
+    reports: tuple[PaymentReport, ...] = ()
     error: BaseException | None = None
     delay: float = 0.0
     calls: list[tuple[str, Any]] = field(default_factory=list)
@@ -964,10 +1109,10 @@ class FakeDatabase:
         await self._maybe_fail()
         return self.result
 
-    async def payment(self, ident: UUID) -> PaymentReport | None:
-        self.calls.append(("payment", ident))
+    async def payments(self, ident: UUID) -> tuple[PaymentReport, ...]:
+        self.calls.append(("payments", ident))
         await self._maybe_fail()
-        return self.report
+        return self.reports
 
     async def _maybe_fail(self) -> None:
         if self.delay:
@@ -1078,12 +1223,12 @@ def test_cli_payment_table_json_log(
     capsys: pytest.CaptureFixture[str], restore_logging: None
 ) -> None:
     report = _chain()
-    database = FakeDatabase(report=report)
+    database = FakeDatabase(reports=(report,))
     ident = report.rows[1].message_id
     code, out, _ = run("--payment", str(ident), database=database)
     assert code == 1
     assert "overdue" in out
-    assert database.calls == [("payment", ident)]
+    assert database.calls == [("payments", ident)]
     code, out, _ = run("--json", "--payment", str(ident), database=database)
     assert (code, json.loads(out)["exit_code"]) == (1, 1)
     code, out, _ = run("--log", "--payment", str(ident), database=database)
@@ -1093,9 +1238,25 @@ def test_cli_payment_table_json_log(
 
 def test_cli_payment_not_found() -> None:
     ident = uuid4()
-    code, out, _ = run("--payment", str(ident), database=FakeDatabase(report=None))
+    code, out, _ = run("--payment", str(ident), database=FakeDatabase())
     assert code == diag.EXIT_NOT_FOUND
-    assert out.strip() == f"diag: no payment, outbox row or event with ID {ident}"
+    assert out.strip() == f"diag: no payment, outbox row, event or request with ID {ident}"
+    code, out, _ = run("--json", "--payment", str(ident), database=FakeDatabase())
+    assert code == diag.EXIT_NOT_FOUND
+    assert out.startswith("diag: no payment")
+
+
+def test_cli_payment_matching_several_payments(
+    capsys: pytest.CaptureFixture[str], restore_logging: None
+) -> None:
+    database = FakeDatabase(reports=(make_report(), make_report()))
+    code, out, _ = run("--payment", str(uuid4()), database=database)
+    assert code == diag.EXIT_OK
+    assert out.startswith("the ID matches 2 payments")
+    database = FakeDatabase(reports=(make_report(), _waiting("pending", "not_ready", 900)))
+    code, out, _ = run("--json", "--payment", str(uuid4()), database=database)
+    assert code == diag.EXIT_ATTENTION
+    assert json.loads(out)["matches"] == 2
 
 
 @pytest.mark.parametrize(

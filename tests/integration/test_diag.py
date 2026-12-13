@@ -11,12 +11,13 @@ vhost per test.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
 import secrets
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,7 +34,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from payments.adapters import rabbit
-from payments.settings import DiagSettings
+from payments.db import listen
+from payments.settings import DiagSettings, WorkerSettings
 from payments.tools import diag
 from tests.integration.outbox_pg import OutboxDatabase, outbox_database, postgres_server
 from tests.integration.rabbit_support import RabbitServer
@@ -79,14 +81,21 @@ class Db:
         value: datetime = await self.admin.fetchval("SELECT now()")
         return value
 
-    async def connect_as_worker(self) -> asyncpg.Connection:
-        return await asyncpg.connect(
-            host=self.database.server.host,
-            port=self.database.server.port,
-            user=self.database.worker,
-            password=self.database.worker_password.get_secret_value(),
-            database=self.database.name,
-        )
+    @contextlib.asynccontextmanager
+    async def select_only_role(self) -> AsyncIterator[str]:
+        """A dedicated diagnostic role with SELECT only; its password in ``db_diag_password``."""
+        role = f"diag_it_{secrets.token_hex(4)}"
+        password = secrets.token_hex(32)
+        await self.admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+        try:
+            await self.admin.execute(f"GRANT CONNECT ON DATABASE {self.database.name} TO {role}")
+            await self.admin.execute(f"GRANT USAGE ON SCHEMA public TO {role}")
+            await self.admin.execute(f"GRANT SELECT ON payments, outbox TO {role}")
+            (self.secrets_dir / "db_diag_password").write_text(password, encoding="utf-8")
+            yield role
+        finally:
+            await self.admin.execute(f"DROP OWNED BY {role}")
+            await self.admin.execute(f"DROP ROLE {role}")
 
 
 @pytest.fixture
@@ -124,6 +133,7 @@ async def add_payment(
     process_attempts: int | None = None,
     webhook_attempts: int = 0,
     created_ago: float = 60.0,
+    updated_ago: float | None = None,
     delivered_in: float = 2.0,
 ) -> tuple[UUID, UUID | None]:
     """A payment consistent with every CHECK of Appendix D; returns its ID and event ID."""
@@ -139,7 +149,7 @@ async def add_payment(
             next_attempt_at, delivered_at, last_webhook_error)
         VALUES ($1, $2, $3, 100.00, 'RUB', 'SENTINEL-DESCRIPTION', '{"note": "SENTINEL-METADATA"}',
             'https://sentinel.example/hook?token=SENTINEL-TOKEN', $4, false, $5, $6,
-            $7, $7, $8, $9, $10, $11, $12, $13, $14)
+            $7, $15, $8, $9, $10, $11, $12, $13, $14)
         """,
         payment_id,
         f"sentinel-idempotency-{payment_id.hex}",
@@ -155,6 +165,7 @@ async def add_payment(
         now + timedelta(seconds=5) if webhook in {"scheduled", "retry"} else None,
         created + timedelta(seconds=delivered_in) if webhook == "delivered" else None,
         "http_5xx" if webhook in {"retry", "dead_letter"} else None,
+        created if updated_ago is None else now - timedelta(seconds=updated_ago),
     )
     return payment_id, event_id
 
@@ -174,6 +185,7 @@ async def add_row(
     publish_attempts: int = 0,
     error: str | None = None,
     extra: dict[str, Any] | None = None,
+    request_id: UUID | None = None,
 ) -> UUID:
     row_id = uuid.uuid7()
     available = now - timedelta(seconds=available_ago)
@@ -197,7 +209,7 @@ async def add_row(
         kind,
         attempt,
         json.dumps(payload),
-        uuid.uuid4(),
+        request_id or uuid.uuid4(),
         available,
         None if leased_for is None else uuid.uuid4(),
         None if leased_for is None else now + timedelta(seconds=leased_for),
@@ -365,6 +377,7 @@ async def test_summary_of_a_mixed_database(db: Db) -> None:
     checks = {c.name: c for c in diag.evaluate(summary, diag.BrokerReport("skipped"))}
     assert checks["stuck_rows"].verdict is diag.Verdict.FAIL
     assert checks["publish_lag_seconds"].verdict is diag.Verdict.OK
+    assert checks["orphaned_payments"].verdict is diag.Verdict.OK
 
 
 async def test_empty_database_is_healthy(db: Db) -> None:
@@ -373,6 +386,7 @@ async def test_empty_database_is_healthy(db: Db) -> None:
     assert summary.backlog == diag.Backlog(0, 0, 0, 0, None)
     assert (summary.stuck_count, summary.stuck_rows, summary.old_rows) == (0, (), 0)
     assert summary.delivery == diag.Delivery(60, 0, None, None)
+    assert summary.orphaned == {"payment.process": 0, "webhook.send": 0}
     assert diag.exit_code(diag.evaluate(summary, diag.BrokerReport("skipped"))) == 0
 
 
@@ -427,15 +441,81 @@ async def test_leased_rows_are_counted(db: Db) -> None:
     assert (summary.backlog.depth, summary.backlog.due, summary.backlog.leased) == (1, 1, 1)
 
 
-async def test_listen_connections_are_counted(db: Db) -> None:
-    listener = await db.connect_as_worker()
+async def _listen_statements(db: Db) -> list[str]:
+    rows = await db.admin.fetch(
+        "SELECT query FROM pg_stat_activity WHERE application_name = $1",
+        listen.APPLICATION_NAME,
+    )
+    return [row["query"] for row in rows]
+
+
+async def _until(condition: Callable[[], Awaitable[bool]], what: str) -> None:
     try:
-        await listener.add_listener("outbox_ready", lambda *_: None)
+        async with asyncio.timeout(10):
+            while not await condition():
+                await asyncio.sleep(0.02)
+    except TimeoutError:
+        raise AssertionError(f"timed out waiting for {what}") from None
+
+
+async def test_the_publisher_listener_is_counted_between_probes(db: Db) -> None:
+    """The real listener: after ``LISTEN`` its session runs ``SELECT 1`` every few seconds."""
+    settings = WorkerSettings(
+        db_host=db.database.server.host,
+        db_port=db.database.server.port,
+        db_name=db.database.name,
+        db_user=db.database.worker,
+    )
+    listener = listen.OutboxListener(
+        listen.listen_connector(settings, db.database.worker_password),
+        listen.Wakeup(3600.0),
+        probe_interval=0.05,
+    )
+    task = asyncio.ensure_future(listener.run())
+    try:
+
+        async def probed() -> bool:
+            return listener.connected and await _listen_statements(db) == ["SELECT 1"]
+
+        # the superuser sees the statement: the probe has replaced LISTEN as the last one
+        await _until(probed, "the listener probe")
+        as_worker = await summarize(db)
+        async with db.select_only_role() as role:
+            engine = db.engine(db_user=role, db_password_secret="db_diag_password")
+            try:
+                as_other_role = await diag.PostgresDatabase(engine).summary(
+                    stuck_limit=1, window_seconds=60
+                )
+            finally:
+                await engine.dispose()
+        still_probing = await _listen_statements(db)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert still_probing == ["SELECT 1"]
+    assert as_worker.connections.listening == 1
+    assert as_worker.connections.total >= 2  # the listener and the superuser connection
+    # another role sees neither the statement nor the backend type, but the application name
+    assert as_other_role.connections.listening == 1
+    assert as_other_role.connections.total >= 2
+
+
+async def test_no_listener(db: Db) -> None:
+    worker = await asyncpg.connect(
+        host=db.database.server.host,
+        port=db.database.server.port,
+        user=db.database.worker,
+        password=db.database.worker_password.get_secret_value(),
+        database=db.database.name,
+    )
+    try:
+        await worker.add_listener(listen.CHANNEL, lambda *_: None)  # not the Publisher's session
         summary = await summarize(db)
     finally:
-        await listener.close()
-    assert summary.connections.listening == 1
-    assert summary.connections.total >= 2  # the listener and the superuser connection
+        await worker.close()
+    assert summary.connections.listening == 0
+    assert summary.connections.total >= 2
 
 
 # --- read-only session ---------------------------------------------------------------------
@@ -476,21 +556,23 @@ async def test_session_is_read_only_and_bounded(db: Db) -> None:
 
 async def test_payment_found_by_any_of_its_ids(db: Db) -> None:
     seeded = await seed_mixed(db)
+    request_id = await db.admin.fetchval(
+        "SELECT request_id FROM outbox WHERE id = $1", seeded.dead_rows[0]
+    )
     engine = db.engine()
     try:
         database = diag.PostgresDatabase(engine)
-        reports = [
-            await database.payment(ident)
-            for ident in (seeded.dead_payment, seeded.dead_event, seeded.dead_rows[1])
+        found = [
+            await database.payments(ident)
+            for ident in (seeded.dead_payment, seeded.dead_event, seeded.dead_rows[1], request_id)
         ]
-        missing = await database.payment(uuid.uuid4())
+        missing = await database.payments(uuid.uuid4())
     finally:
         await engine.dispose()
-    assert missing is None
-    report = reports[0]
-    assert report is not None
-    for other in reports[1:]:  # a separate transaction each: only now() differs
-        assert other is not None
+    assert missing == ()
+    assert [len(reports) for reports in found] == [1, 1, 1, 1]
+    report = found[0][0]
+    for (other,) in found[1:]:  # a separate transaction each: only now() differs
         assert (other.payment, other.rows) == (report.payment, report.rows)
     info = report.payment
     assert (info.payment_id, info.event_id) == (seeded.dead_payment, seeded.dead_event)
@@ -514,6 +596,80 @@ async def test_payment_found_by_any_of_its_ids(db: Db) -> None:
     assert dead.reason == "delivery_exhausted"
     assert dead.source_message_id is not None
     assert diag.payment_exit_code(report) == 0
+
+
+async def test_a_request_id_shared_by_several_payments(db: Db) -> None:
+    now = await db.now()
+    request_id = uuid.uuid4()
+    payments = []
+    for _ in range(diag.MAX_MATCHES + 2):
+        payment, _ = await add_payment(db, now, "pending", "not_ready", created_ago=5)
+        # two rows of one payment with the request ID: the payment is listed once
+        await add_row(db, now, payment, "payment.process", 1, request_id=request_id)
+        await add_row(db, now, payment, "payment.process", 2, request_id=request_id)
+        payments.append(payment)
+    engine = db.engine()
+    try:
+        reports = await diag.PostgresDatabase(engine).payments(request_id)
+    finally:
+        await engine.dispose()
+    assert [report.payment.payment_id for report in reports] == sorted(payments)[: diag.MAX_MATCHES]
+    assert all(len(report.rows) == 2 for report in reports)
+
+
+# --- orphaned payments ---------------------------------------------------------------------
+
+
+async def test_orphaned_payments(db: Db) -> None:
+    now = await db.now()
+    # pending for 10 minutes with only a handled attempt: nothing will ever process it
+    lost, _ = await add_payment(db, now, "pending", "not_ready", created_ago=600)
+    await add_row(db, now, lost, "payment.process", published_ago=590, handled_ago=580)
+    # the same but changed a minute ago: not counted yet
+    await add_payment(db, now, "pending", "not_ready", created_ago=600, updated_ago=60)
+    # notification scheduled, no row at all
+    unsent, _ = await add_payment(db, now, "succeeded", "scheduled", created_ago=900)
+    await add_row(db, now, unsent, "payment.process", published_ago=899, handled_ago=898)
+    # notification retry whose only send is handled
+    retry, _ = await add_payment(
+        db, now, "failed", "retry", failure="declined", webhook_attempts=1, created_ago=900
+    )
+    await add_row(db, now, retry, "webhook.send", published_ago=800, handled_ago=799)
+    # healthy: an open row of the right kind, even a stuck one
+    waiting, _ = await add_payment(
+        db, now, "succeeded", "retry", webhook_attempts=1, created_ago=900
+    )
+    await add_row(db, now, waiting, "webhook.send", 2, available_ago=-30)
+    stuck, _ = await add_payment(db, now, "pending", "not_ready", created_ago=900)
+    await add_row(db, now, stuck, "payment.process", available_ago=900, published_ago=899)
+    # final states never wait for anything
+    await add_payment(db, now, "succeeded", "delivered", webhook_attempts=1, created_ago=900)
+    await add_payment(
+        db, now, "failed", "dead_letter", failure="declined", webhook_attempts=3, created_ago=900
+    )
+
+    summary = await summarize(db)
+    assert summary.orphaned == {"payment.process": 1, "webhook.send": 2}
+    checks = {c.name: c for c in diag.evaluate(summary, diag.BrokerReport("skipped"))}
+    assert checks["orphaned_payments"].verdict is diag.Verdict.FAIL
+    assert checks["orphaned_payments"].value == 3
+
+    engine = db.engine()
+    try:
+        database = diag.PostgresDatabase(engine)
+        missing = {
+            payment: diag.missing_tasks((await database.payments(payment))[0])
+            for payment in (lost, unsent, retry, waiting, stuck)
+        }
+    finally:
+        await engine.dispose()
+    assert missing == {
+        lost: ("payment.process",),
+        unsent: ("webhook.send",),
+        retry: ("webhook.send",),
+        waiting: (),
+        stuck: (),
+    }
 
 
 # --- the CLI end to end --------------------------------------------------------------------
@@ -596,7 +752,7 @@ async def test_cli_payment(env: Db) -> None:
     _assert_no_client_data(out)
     code, out, _ = await cli("--json", "--payment", str(seeded.dead_event))
     assert code == 0
-    assert json.loads(out)["payment"]["payment_id"] == str(seeded.dead_payment)
+    assert json.loads(out)["payments"][0]["payment"]["payment_id"] == str(seeded.dead_payment)
     _assert_no_client_data(out)
     code, out, _ = await cli("--payment", str(uuid.uuid4()))
     assert code == 4
@@ -606,24 +762,18 @@ async def test_cli_payment(env: Db) -> None:
 async def test_cli_with_a_dedicated_select_only_role(
     env: Db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    role = f"diag_it_{secrets.token_hex(4)}"
-    password = secrets.token_hex(32)
-    database = env.database.name
-    await env.admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
-    try:
-        await env.admin.execute(f"GRANT CONNECT ON DATABASE {database} TO {role}")
-        await env.admin.execute(f"GRANT USAGE ON SCHEMA public TO {role}")
-        await env.admin.execute(f"GRANT SELECT ON payments, outbox TO {role}")
-        (env.secrets_dir / "db_diag_password").write_text(password, encoding="utf-8")
+    async with env.select_only_role() as role:
         monkeypatch.setenv("DB_USER", role)
         monkeypatch.setenv("DB_PASSWORD_SECRET", "db_diag_password")
-        await seed_mixed(env)
+        seeded = await seed_mixed(env)
         code, out, err = await cli("--json", "--no-broker")
-    finally:
-        await env.admin.execute(f"DROP OWNED BY {role}")
-        await env.admin.execute(f"DROP ROLE {role}")
+        payment_code, payment_out, _ = await cli("--json", "--payment", str(seeded.dead_event))
     assert (code, err) == (1, "")
     assert json.loads(out)["payments"]["total"] == 11
+    assert payment_code == 0
+    assert json.loads(payment_out)["payments"][0]["payment"]["payment_id"] == str(
+        seeded.dead_payment
+    )
 
 
 async def test_cli_wrong_password_is_reported_without_it(env: Db) -> None:
@@ -740,6 +890,7 @@ async def test_cli_with_the_broker(
     assert checks == {
         "stuck_rows": "ok",
         "publish_lag_seconds": "ok",
+        "orphaned_payments": "ok",
         "dlq_depth": "fail",
         "consumers": "ok",
     }

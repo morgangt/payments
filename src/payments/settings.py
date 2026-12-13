@@ -242,6 +242,13 @@ class MigratorSettings(_Base):
 DIAG_DB_PASSWORD_SECRETS: Final = frozenset(
     {"db_worker_password", "db_api_password", "db_diag_password"}
 )
+# The roles of the compose stack and the secret of each. Other names (isolated test databases
+# use generated ones) may take any of the secrets above.
+DIAG_ROLE_SECRETS: Final = {
+    "payments_worker": "db_worker_password",
+    "payments_api": "db_api_password",
+    "payments_diag": "db_diag_password",
+}
 
 
 class DiagSettings(_Base):
@@ -275,6 +282,14 @@ class DiagSettings(_Base):
         if value == "guest":
             raise ConfigError("AMQP_USER must not be guest")
         return value
+
+    @model_validator(mode="after")
+    def _paired(self) -> Self:
+        # A known role with another role's secret would fail at login at best; refuse it here.
+        expected = DIAG_ROLE_SECRETS.get(self.db_user)
+        if expected is not None and expected != self.db_password_secret:
+            raise ConfigError(f"DB_USER {self.db_user} goes with DB_PASSWORD_SECRET={expected}")
+        return self
 
     def load_db_password(self) -> SecretStr:
         return read_secret(self.secrets_dir, self.db_password_secret)

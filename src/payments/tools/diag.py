@@ -5,26 +5,32 @@ Runs inside the consumer container::
     python -m payments.tools.diag                       # summary as a table
     python -m payments.tools.diag --json                # the same as one JSON document
     python -m payments.tools.diag --log                 # the same as JSON log records (§7.3)
-    python -m payments.tools.diag --payment <uuid>      # one payment and its outbox chain
+    python -m payments.tools.diag --payment <uuid>      # a payment and its outbox chain
 
 The summary shows what §7.3 asks to observe: payments by status, failure code and delivery
 status; outbox rows by kind with retries and dead rows; the publication backlog and the age of
-the oldest overdue row; stuck rows (published more than 10 minutes ago, not handled); outbox
-rows older than 30 days (§4.4); delivery time p50/p95 over a recent window; connections that
-``LISTEN``; depths of ``payments.new`` and ``payments.dlq``. ``--payment`` accepts a
-``payment_id``, a ``message_id`` (outbox ``id``, also the DLQ message ID) or an ``event_id``,
-which is how the IDs of §6.4 are correlated.
+the oldest overdue row; stuck rows (published more than 10 minutes ago, not handled); orphaned
+payments; outbox rows older than 30 days (§4.4); delivery time p50/p95 over a recent window;
+the Publisher's ``LISTEN`` connection; depths of ``payments.new`` and ``payments.dlq``.
+``--payment`` accepts a ``payment_id``, a ``message_id`` (outbox ``id``, also the DLQ message
+ID), an ``event_id`` or a ``request_id``, which is how the IDs of §6.4 are correlated; an ID
+that matches several payments lists each of them.
 
 Thresholds checked (the exit code reflects them):
 
 * ``stuck_rows`` — no stuck rows; dead rows are never handled (§4.2) and are not stuck;
 * ``publish_lag_seconds`` — the oldest due, unpublished row waits at most 60 s (§5.3);
+* ``orphaned_payments`` — no payment waits for work that has no open task: ``pending`` without
+  an unhandled ``payment.process`` row, or delivery ``scheduled``/``retry`` without an
+  unhandled ``webhook.send`` row, unchanged for more than 5 minutes (§4.3 writes both in one
+  transaction, so this is a broken invariant, not a race);
 * ``dlq_depth`` — ``payments.dlq`` is empty (test plan OPS-12);
 * ``consumers`` — ``payments.new`` has a subscriber.
 
 Exit codes: 0 — every check passed; 1 — a check failed (for ``--payment``: a row of the chain
-is stuck or overdue); 2 — bad usage; 3 — a source could not be read (the database, the broker
-or the configuration) and nothing failed among the rest; 4 — no such payment.
+is stuck or overdue, or the payment is orphaned); 2 — bad usage; 3 — a source could not be
+read (the database, the broker or the configuration) and nothing failed among the rest;
+4 — no such payment.
 
 Safety: the database is read in one ``REPEATABLE READ READ ONLY`` transaction with a statement
 timeout, as the role of the container (``payments_worker`` by default, see
@@ -58,6 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from sqlalchemy.pool import NullPool
 
 from payments.adapters.rabbit import QUEUE_DLQ, QUEUE_WORK
+from payments.db.listen import APPLICATION_NAME as LISTEN_APPLICATION_NAME
 from payments.domain.constants import (
     PUBLISH_DELAY_WARNING_SECONDS,
     FailureCode,
@@ -73,6 +80,7 @@ APPLICATION_NAME: Final = "payments-diag"
 STUCK_AFTER_SECONDS: Final = 600  # §7.3: published more than 10 minutes ago, not handled
 OLD_ROWS_AFTER_DAYS: Final = 30  # §4.4, §7.3
 PUBLISH_LAG_LIMIT_SECONDS: Final = PUBLISH_DELAY_WARNING_SECONDS  # §5.3: warn after a minute
+ORPHANED_AFTER_SECONDS: Final = 300
 DLQ_DEPTH_LIMIT: Final = 0
 MIN_CONSUMERS: Final = 1
 
@@ -83,6 +91,7 @@ DEAD_KINDS: Final = (TaskKind.PAYMENT_DEAD.value, TaskKind.WEBHOOK_DEAD.value)
 
 DEFAULT_LIMIT: Final = 20
 MAX_LIMIT: Final = 1000
+MAX_MATCHES: Final = 10  # payments shown for one ID passed to --payment
 DEFAULT_WINDOW_MINUTES: Final = 60
 MAX_WINDOW_MINUTES: Final = 7 * 24 * 60
 CONNECT_TIMEOUT_SECONDS: Final = 5.0
@@ -236,11 +245,11 @@ class Delivery:
 
 @dataclass(frozen=True, slots=True)
 class Connections:
-    """Other client sessions of this database, and those whose last statement is ``LISTEN``.
+    """Other client sessions of this database, and the Publisher's ``LISTEN`` connections.
 
-    Without ``pg_read_all_stats`` the statement of another role's session is hidden, so
-    ``listening`` counts the sessions of the diagnostic role itself: run as the worker role
-    (the default), it sees the Publisher's ``LISTEN`` connection (§5.3).
+    The ``LISTEN`` connection is recognised by its ``application_name``: its last statement
+    is the periodic ``SELECT 1`` probe, and the statement of another role's session is hidden
+    without ``pg_read_all_stats``, while ``application_name`` is visible to every role.
     """
 
     total: int
@@ -259,10 +268,16 @@ class DbSummary:
     old_rows: int
     delivery: Delivery
     connections: Connections
+    # payments waiting for a task that has no open row, by the kind of the missing task
+    orphaned: dict[str, int] = field(default_factory=lambda: dict.fromkeys(WORK_KINDS, 0))
 
     @property
     def lag_seconds(self) -> float:
         return age_seconds(self.now, self.backlog.oldest_due_at) or 0.0
+
+    @property
+    def orphaned_count(self) -> int:
+        return sum(self.orphaned.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +351,25 @@ class RowState(StrEnum):
 
 
 ATTENTION_STATES: Final = frozenset({RowState.STUCK, RowState.OVERDUE})
+_WEBHOOK_WAITING: Final = frozenset({WebhookStatus.SCHEDULED.value, WebhookStatus.RETRY.value})
+
+
+def missing_tasks(report: PaymentReport) -> tuple[str, ...]:
+    """Kinds of task the payment waits for without an open (unhandled) row (§4.3).
+
+    The same rule as the ``orphaned_payments`` check: only a payment unchanged for more than
+    :data:`ORPHANED_AFTER_SECONDS` counts.
+    """
+    info = report.payment
+    if (age_seconds(report.now, info.updated_at) or 0.0) <= ORPHANED_AFTER_SECONDS:
+        return ()
+    open_kinds = {row.kind for row in report.rows if row.handled_at is None}
+    waiting = []
+    if info.status == PaymentStatus.PENDING.value:
+        waiting.append(TaskKind.PAYMENT_PROCESS.value)
+    if info.webhook_status in _WEBHOOK_WAITING:
+        waiting.append(TaskKind.WEBHOOK_SEND.value)
+    return tuple(kind for kind in waiting if kind not in open_kinds)
 
 
 def row_state(row: OutboxRow, now: datetime) -> RowState:
@@ -405,6 +439,7 @@ def evaluate(summary: DbSummary, broker: BrokerReport) -> tuple[Check, ...]:
     checks = [
         _check("stuck_rows", summary.stuck_count, 0, "max"),
         _check("publish_lag_seconds", summary.lag_seconds, PUBLISH_LAG_LIMIT_SECONDS, "max"),
+        _check("orphaned_payments", summary.orphaned_count, 0, "max"),
     ]
     if broker.state != "skipped":
         checks += _broker_checks(broker)
@@ -423,7 +458,15 @@ def exit_code(checks: Iterable[Check]) -> int:
 
 def payment_exit_code(report: PaymentReport) -> int:
     states = {row_state(row, report.now) for row in report.rows}
-    return EXIT_ATTENTION if states & ATTENTION_STATES else EXIT_OK
+    attention = bool(states & ATTENTION_STATES) or bool(missing_tasks(report))
+    return EXIT_ATTENTION if attention else EXIT_OK
+
+
+def payments_exit_code(reports: Sequence[PaymentReport]) -> int:
+    """For one ID: 4 when nothing matched, else 1 when any matched payment needs attention."""
+    if not reports:
+        return EXIT_NOT_FOUND
+    return max(payment_exit_code(report) for report in reports)
 
 
 # --- sources -------------------------------------------------------------------------------
@@ -432,7 +475,9 @@ def payment_exit_code(report: PaymentReport) -> int:
 class Database(Protocol):
     async def summary(self, *, stuck_limit: int, window_seconds: int) -> DbSummary: ...
 
-    async def payment(self, ident: UUID) -> PaymentReport | None: ...
+    async def payments(self, ident: UUID) -> tuple[PaymentReport, ...]:
+        """Payments matched by any of their IDs, at most :data:`MAX_MATCHES`; may be empty."""
+        ...
 
 
 class BrokerProbe(Protocol):
@@ -489,18 +534,42 @@ _DELIVERY = text(
 )
 _CONNECTIONS = text(
     """
-    SELECT count(*), count(*) FILTER (WHERE query ILIKE 'LISTEN %')
+    SELECT count(*), count(*) FILTER (WHERE application_name = :listen_name)
       FROM pg_stat_activity
      WHERE datname = current_database()
        AND coalesce(backend_type, 'client backend') = 'client backend'
        AND pid <> pg_backend_pid()
     """
 )
-_FIND_PAYMENT = text(
+# A payment written in one transaction with its next task (§4.3) always has an open row of
+# that task while it waits; the age filter keeps a just-repaired state out of the count.
+_ORPHANED = text(
     """
-    SELECT id FROM payments WHERE id = :ident OR event_id = :ident
-    UNION
-    SELECT payment_id FROM outbox WHERE id = :ident
+    SELECT count(*) FILTER (
+               WHERE p.status = 'pending'
+                 AND NOT EXISTS (SELECT 1 FROM outbox o
+                                  WHERE o.payment_id = p.id AND o.kind = 'payment.process'
+                                    AND o.handled_at IS NULL)),
+           count(*) FILTER (
+               WHERE p.webhook_status IN ('scheduled', 'retry')
+                 AND NOT EXISTS (SELECT 1 FROM outbox o
+                                  WHERE o.payment_id = p.id AND o.kind = 'webhook.send'
+                                    AND o.handled_at IS NULL))
+      FROM payments p
+     WHERE (p.status = 'pending' OR p.webhook_status IN ('scheduled', 'retry'))
+       AND p.updated_at < now() - make_interval(secs => :orphaned_seconds)
+    """
+)
+# request_id has no index: that branch scans the outbox, bounded by the statement timeout.
+_FIND_PAYMENTS = text(
+    """
+    SELECT payment_id FROM (
+        SELECT id AS payment_id FROM payments WHERE id = :ident OR event_id = :ident
+        UNION
+        SELECT payment_id FROM outbox WHERE id = :ident OR request_id = :ident
+    ) AS found
+    ORDER BY payment_id
+    LIMIT :limit
     """
 )
 _PAYMENT = text(
@@ -582,7 +651,12 @@ class PostgresDatabase:
             delivered, p50, p95 = (
                 await db.execute(_DELIVERY, {"window_seconds": float(window_seconds)})
             ).one()
-            total, listening = (await db.execute(_CONNECTIONS)).one()
+            total, listening = (
+                await db.execute(_CONNECTIONS, {"listen_name": LISTEN_APPLICATION_NAME})
+            ).one()
+            process, send = (
+                await db.execute(_ORPHANED, {"orphaned_seconds": float(ORPHANED_AFTER_SECONDS)})
+            ).one()
         return DbSummary(
             now=now,
             payments=payments,
@@ -594,53 +668,60 @@ class PostgresDatabase:
             old_rows=old_rows,
             delivery=Delivery(window_seconds, delivered, p50, p95),
             connections=Connections(total, listening),
+            orphaned={TaskKind.PAYMENT_PROCESS.value: process, TaskKind.WEBHOOK_SEND.value: send},
         )
 
-    async def payment(self, ident: UUID) -> PaymentReport | None:
+    async def payments(self, ident: UUID) -> tuple[PaymentReport, ...]:
         async with read_only(self.engine) as db:
             now = (await db.execute(_NOW)).scalar_one()
-            payment_id = (await db.execute(_FIND_PAYMENT, {"ident": ident})).scalar_one_or_none()
-            if payment_id is None:
-                return None
-            info = (await db.execute(_PAYMENT, {"payment_id": payment_id})).one()
-            chain = (await db.execute(_CHAIN, {"payment_id": payment_id})).all()
-        return PaymentReport(
-            now=now,
-            payment=PaymentInfo(
-                payment_id=info[0],
-                status=safe_token(info[1]),
-                failure_code=_optional_token(info[2]),
-                process_attempts=info[3],
-                created_at=info[4],
-                updated_at=info[5],
-                processed_at=info[6],
-                event_id=info[7],
-                webhook_status=safe_token(info[8]),
-                webhook_attempts=info[9],
-                next_attempt_at=info[10],
-                delivered_at=info[11],
-                last_webhook_error=_optional_token(info[12]),
-            ),
-            rows=tuple(
-                OutboxRow(
-                    message_id=row[0],
-                    kind=safe_token(row[1]),
-                    attempt=row[2],
-                    request_id=row[3],
-                    created_at=row[4],
-                    available_at=row[5],
-                    publish_after=row[6],
-                    publish_attempts=row[7],
-                    last_publish_error=_optional_token(row[8]),
-                    published_at=row[9],
-                    handled_at=row[10],
-                    lease_until=row[11],
-                    reason=_optional_token(row[12]),
-                    source_message_id=optional_uuid(row[13]),
-                )
-                for row in chain
-            ),
-        )
+            found = await db.execute(_FIND_PAYMENTS, {"ident": ident, "limit": MAX_MATCHES})
+            reports = []
+            for payment_id in found.scalars().all():
+                info = (await db.execute(_PAYMENT, {"payment_id": payment_id})).one()
+                chain = (await db.execute(_CHAIN, {"payment_id": payment_id})).all()
+                reports.append(_report(now, info, chain))
+        return tuple(reports)
+
+
+def _report(now: datetime, info: Any, chain: Sequence[Any]) -> PaymentReport:
+    """Rows of ``_PAYMENT`` and ``_CHAIN`` as a report; free text is reduced to safe codes."""
+    return PaymentReport(
+        now=now,
+        payment=PaymentInfo(
+            payment_id=info[0],
+            status=safe_token(info[1]),
+            failure_code=_optional_token(info[2]),
+            process_attempts=info[3],
+            created_at=info[4],
+            updated_at=info[5],
+            processed_at=info[6],
+            event_id=info[7],
+            webhook_status=safe_token(info[8]),
+            webhook_attempts=info[9],
+            next_attempt_at=info[10],
+            delivered_at=info[11],
+            last_webhook_error=_optional_token(info[12]),
+        ),
+        rows=tuple(
+            OutboxRow(
+                message_id=row[0],
+                kind=safe_token(row[1]),
+                attempt=row[2],
+                request_id=row[3],
+                created_at=row[4],
+                available_at=row[5],
+                publish_after=row[6],
+                publish_attempts=row[7],
+                last_publish_error=_optional_token(row[8]),
+                published_at=row[9],
+                handled_at=row[10],
+                lease_until=row[11],
+                reason=_optional_token(row[12]),
+                source_message_id=optional_uuid(row[13]),
+            )
+            for row in chain
+        ),
+    )
 
 
 class AmqpProbe:
@@ -712,15 +793,18 @@ async def _guard_db[T](call: Awaitable[T]) -> T:
 
 
 async def probe_broker(probe: BrokerProbe | None) -> BrokerReport:
+    """Queue depths, or ``unavailable`` with the error class name for any failure.
+
+    The database summary is already in hand at this point: whatever the broker client raises
+    (aio-pika and aiormq raise more than ``AMQPError``), the report is still printed, and
+    neither a traceback nor an exception message (host, user, vhost) reaches the output.
+    """
     if probe is None:
         return BrokerReport("skipped")
-    from aio_pika.exceptions import AMQPError
-
     try:
         async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
             queues = await probe.queues(QUEUES)
-    except (AMQPError, OSError, TimeoutError) as exc:
-        # Broker errors may quote the host or the user; the class name is enough.
+    except Exception as exc:  # noqa: BLE001 - reported by class name, see the docstring
         return BrokerReport("unavailable", error=type(exc).__name__)
     return BrokerReport("ok", queues=queues)
 
@@ -797,6 +881,7 @@ def summary_json(summary: DbSummary, broker: BrokerReport, checks: Sequence[Chec
             "oldest_stuck_age_seconds": _seconds(age_seconds(summary.now, summary.oldest_stuck_at)),
             "old_rows": summary.old_rows,
         },
+        "orphaned": summary.orphaned,
         "delivery": {
             "window_seconds": summary.delivery.window_seconds,
             "count": summary.delivery.count,
@@ -874,6 +959,8 @@ def summary_table(summary: DbSummary, broker: BrokerReport, checks: Sequence[Che
             else ""
         ),
         f"  older than 30 d   {summary.old_rows}",
+        f"orphaned payments   {summary.orphaned_count} · "
+        f"no open task of {_counts(summary.orphaned)}",
         f"delivery ({window})  count {delivery.count} · "
         f"p50 {_number(_ms(delivery.p50_seconds), 0)} ms · "
         f"p95 {_number(_ms(delivery.p95_seconds), 0)} ms",
@@ -935,12 +1022,20 @@ def _payment_json(info: PaymentInfo) -> dict[str, Any]:
     }
 
 
-def payment_json(report: PaymentReport) -> str:
+def payments_json(reports: Sequence[PaymentReport]) -> str:
+    """Every payment matched by one ID; usually exactly one."""
     document = {
-        "generated_at": format_timestamp(report.now),
-        "exit_code": payment_exit_code(report),
-        "payment": _payment_json(report.payment),
-        "outbox": [_row_json(row, report.now) for row in report.rows],
+        "generated_at": format_timestamp(reports[0].now),
+        "exit_code": payments_exit_code(reports),
+        "matches": len(reports),
+        "payments": [
+            {
+                "payment": _payment_json(report.payment),
+                "missing_tasks": list(missing_tasks(report)),
+                "outbox": [_row_json(row, report.now) for row in report.rows],
+            }
+            for report in reports
+        ],
     }
     return json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
 
@@ -961,9 +1056,11 @@ def payment_table(report: PaymentReport) -> str:
         f"  webhook           {info.webhook_status} · attempts {info.webhook_attempts} · "
         f"next {_when(info.next_attempt_at)} · delivered {_when(info.delivered_at)}"
         + (f" · last error {info.last_webhook_error}" if info.last_webhook_error else ""),
-        "",
-        f"outbox chain ({len(report.rows)} rows)",
     ]
+    missing = missing_tasks(report)
+    if missing:
+        lines.append(f"  ORPHANED          no open {', '.join(missing)} row")
+    lines += ["", f"outbox chain ({len(report.rows)} rows)"]
     for row in report.rows:
         lines.append(
             f"  {row.message_id}  {row.kind} #{row.attempt}  {row_state(row, report.now).value}"
@@ -985,6 +1082,13 @@ def payment_table(report: PaymentReport) -> str:
             details.append(f"source {row.source_message_id}")
         lines.append("      " + " · ".join(details))
     return "\n".join(lines)
+
+
+def payments_table(reports: Sequence[PaymentReport]) -> str:
+    tables = [payment_table(report) for report in reports]
+    if len(reports) > 1:
+        tables.insert(0, f"the ID matches {len(reports)} payments (at most {MAX_MATCHES} shown)")
+    return "\n\n".join(tables)
 
 
 type _Emit = Callable[..., None]
@@ -1035,6 +1139,9 @@ def log_summary(
         p50_ms=_ms(summary.delivery.p50_seconds),
         p95_ms=_ms(summary.delivery.p95_seconds),
     )
+    (log.warning if summary.orphaned_count else log.info)(
+        "diag.payments.orphaned", count=summary.orphaned_count, by_status=summary.orphaned
+    )
     log.info("diag.connections", count=summary.connections.total)
     log.info(
         "diag.connections.listen",
@@ -1071,8 +1178,19 @@ def log_summary(
     )
 
 
+def log_payments(log: Logger, reports: Sequence[PaymentReport]) -> None:
+    for report in reports:
+        log_payment(log, report)
+    code = payments_exit_code(reports)
+    (log.info if code == EXIT_OK else log.warning)(
+        "diag.summary", count=len(reports), exit_code=code
+    )
+
+
 def log_payment(log: Logger, report: PaymentReport) -> None:
     info = report.payment
+    for kind in missing_tasks(report):
+        log.warning("diag.payment.orphaned", payment_id=info.payment_id, kind=kind)
     _emit(
         log.info,
         "diag.payment",
@@ -1098,13 +1216,6 @@ def log_payment(log: Logger, report: PaymentReport) -> None:
             error_code=row.last_publish_error,
             reason=row.reason,
         )
-    _emit(
-        log.info if payment_exit_code(report) == EXIT_OK else log.warning,
-        "diag.summary",
-        payment_id=info.payment_id,
-        count=len(report.rows),
-        exit_code=payment_exit_code(report),
-    )
 
 
 # --- CLI -----------------------------------------------------------------------------------
@@ -1156,7 +1267,8 @@ def _parser() -> argparse.ArgumentParser:
         "--payment",
         type=_uuid,
         metavar="ID",
-        help="show one payment and its outbox chain; accepts payment_id, message_id or event_id",
+        help="show the payment and its outbox chain; accepts a payment_id, message_id, "
+        f"event_id or request_id (at most {MAX_MATCHES} payments for one ID)",
     )
     parser.add_argument(
         "--no-broker",
@@ -1235,16 +1347,19 @@ async def _run(options: Options, sources: _Sources, out: TextIO) -> int:
     log = get_logger("payments.diag")
     if options.payment is not None:
         async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
-            report = await _guard_db(sources.database.payment(options.payment))
-        if report is None:
-            print(f"diag: no payment, outbox row or event with ID {options.payment}", file=out)
-            return EXIT_NOT_FOUND
-        if options.output == "log":
-            log_payment(log, report)
+            reports = await _guard_db(sources.database.payments(options.payment))
+        if not reports:
+            print(
+                f"diag: no payment, outbox row, event or request with ID {options.payment}",
+                file=out,
+            )
+        elif options.output == "log":
+            log_payments(log, reports)
+        elif options.output == "json":
+            print(payments_json(reports), file=out)
         else:
-            text_out = payment_json(report) if options.output == "json" else payment_table(report)
-            print(text_out, file=out)
-        return payment_exit_code(report)
+            print(payments_table(reports), file=out)
+        return payments_exit_code(reports)
 
     async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
         summary = await _guard_db(
