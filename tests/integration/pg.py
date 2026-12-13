@@ -92,15 +92,15 @@ class PgServer:
             database=database,
         )
 
-    def env(self) -> dict[str, str]:
-        """Environment of an API process pointed at this database."""
+    def env(self, user: str = API_ROLE) -> dict[str, str]:
+        """Environment of a process pointed at this database as ``user`` (the API's role)."""
         return {
             "PATH": os.environ.get("PATH", ""),
             "APP_ENV": "test",
             "DB_HOST": self.host,
             "DB_PORT": str(self.port),
             "DB_NAME": DB_NAME,
-            "DB_USER": API_ROLE,
+            "DB_USER": user,
             "SECRETS_DIR": str(self.secrets_dir),
         }
 
@@ -191,5 +191,5 @@ async def alembic(server: PgServer, *args: str) -> str:
         "-c",
         str(ROOT / "migrations" / "alembic.ini"),
         *args,
-        env={**server.env(), "DB_USER": MIGRATOR_ROLE},
+        env=server.env(MIGRATOR_ROLE),
     )

@@ -25,6 +25,7 @@ from payments.domain.timefmt import format_timestamp
 from payments.settings import ApiSettings
 from tests.integration import pg
 from tests.integration.conftest import api_settings_for
+from tests.integration.services import create_login_role
 from tests.integration.support import (
     AUTH,
     body,
@@ -320,11 +321,9 @@ async def patient_api_role(pg_server: pg.PgServer, admin: Any) -> AsyncIterator[
     """The API role's privileges and password with :data:`PATIENT_LOCK_TIMEOUT`."""
     role = f"payments_api_patient_{secrets.token_hex(4)}"
     password = pg_server.passwords[pg.API_ROLE]
-    await admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    settings = {**pg.ROLE_SETTINGS[pg.API_ROLE], "lock_timeout": PATIENT_LOCK_TIMEOUT}
+    await create_login_role(admin, role, password, settings)
     try:
-        settings = {**pg.ROLE_SETTINGS[pg.API_ROLE], "lock_timeout": PATIENT_LOCK_TIMEOUT}
-        for name, value in settings.items():
-            await admin.execute(f"ALTER ROLE {role} SET {name} = '{value}'")
         await admin.execute(f"GRANT CONNECT ON DATABASE {pg.DB_NAME} TO {role}")
         await admin.execute(f"GRANT USAGE ON SCHEMA public TO {role}")
         await admin.execute(f"GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO {role}")

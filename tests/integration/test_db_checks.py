@@ -7,7 +7,7 @@ the table owner, so the rejection cannot be a missing privilege. Both must fail 
 the same write is then repeated in a rolled-back transaction with only that constraint
 dropped: it succeeds, so the case breaks this constraint and nothing else.
 
-The session is the superuser's, so no role's ``lock_timeout`` applies to it: every transaction
+The session is the test account's, which has no ``lock_timeout`` of its own: every transaction
 sets its own, and a lock held elsewhere fails the case in seconds instead of hanging the run.
 """
 
