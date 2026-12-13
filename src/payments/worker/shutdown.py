@@ -14,35 +14,43 @@ runs the coroutines as tasks and owns the order of shutdown:
    ignores the cancellation is *abandoned* (:attr:`Supervisor.abandoned`), never waited for.
 4. **Close** the resources in reverse registration order: each closer gets at most
    :data:`CLOSE_SECONDS`, all of them together :data:`CLOSE_BUDGET_SECONDS`; one that times out
-   or fails does not stop the next. Closers must not settle messages: closing the channel
+   or fails does not stop the next. A closer registered with ``reserve`` keeps that share of
+   the budget for itself, so the database pool is still disposed when the broker closers ran
+   into their timeouts. Closers must not settle messages: closing the channel
    returns an unacknowledged delivery to the queue with ``redelivered`` (§6.1 step 6), and an
    expired lease returns an outbox row (§5.3). Stop the broker with a short graceful timeout
    or close the AMQP connection directly: the handler in flight was already waited for in
    step 2, waiting for it again here would only eat the budget.
-5. **Exit.** :func:`run_worker` cancels whatever is left on the event loop, waits at most
-   :data:`TEARDOWN_SECONDS`, flushes the logs and ends the process with ``os._exit``. A plain
-   ``asyncio.run`` would wait for abandoned tasks without a limit, and Python as PID 1 of the
-   container ignores a SIGTERM it has no handler for: the worker would hang dead instead of
-   being restarted.
+5. **Exit.** :func:`run_worker` cancels whatever is left on the event loop and finalizes the
+   async generators, both within :data:`TEARDOWN_SECONDS` together, flushes the logs and ends
+   the process with ``os._exit`` — also when a component raised ``SystemExit`` or
+   ``KeyboardInterrupt``. A plain ``asyncio.run`` would wait for abandoned tasks without a
+   limit, the interpreter shutdown would join busy executor threads, and Python as PID 1 of
+   the container ignores a SIGTERM it has no handler for: the worker would hang dead instead
+   of being restarted.
 
 Worst case ``25 + 1 + 1.5 + 0.5 = 28 s`` (:data:`STOP_BUDGET_SECONDS`) stays below
 ``stop_grace_period: 30s``, so Docker never has to SIGKILL a worker.
 
 Entry point of ``worker/main.py``; connections are opened inside ``build``, after the signal
-handlers are installed, so a SIGTERM during start-up is a clean stop as well::
+handlers are installed, so a SIGTERM during start-up is a clean stop as well. Register every
+closer right after its resource is open, so that a start failing half-way closes exactly what
+it opened::
 
     async def build(supervisor: Supervisor) -> None:
+        engine = ...  # the database pool
+        supervisor.on_close("database", engine.dispose, reserve=0.5)
         broker = ...  # connect, declare, attach
+        supervisor.on_close("broker", broker.stop)  # closed before the database
         supervisor.add(
             "subscriber",
             functools.partial(subscriber.run, consumption),
-            stop=consumption.stop,  # basic.cancel, then waits for the handler in flight
+            stop=functools.partial(subscriber.stop, consumption),  # basic.cancel, then waits
             cancel_after_stop=True,  # Subscriber.run ends before the broker is stopped
         )
         supervisor.add("publisher", publisher.run, stop=publisher.request_stop)
         supervisor.add("listen", listener.run)  # cancellation only
         supervisor.add("heartbeat", heartbeat.run, stop=heartbeat.stop)
-        supervisor.on_close("broker", broker.stop)  # after every component has ended
 
     run_worker(Supervisor(settings.shutdown_seconds), build)
 
@@ -74,7 +82,7 @@ MAX_SHUTDOWN_SECONDS: Final = 25.0  # the settings bound of SHUTDOWN_SECONDS
 CANCEL_SECONDS: Final = 1.0
 CLOSE_SECONDS: Final = 1.0  # one closer
 CLOSE_BUDGET_SECONDS: Final = 1.5  # all closers together
-TEARDOWN_SECONDS: Final = 0.5  # what is left on the loop after the supervisor returned
+TEARDOWN_SECONDS: Final = 0.5  # left-over tasks and async generators, after the supervisor
 STOP_BUDGET_SECONDS: Final = 28.0  # below stop_grace_period: 30s
 SIGNALS: Final = (signal.SIGTERM, signal.SIGINT)
 
@@ -108,6 +116,7 @@ class _Component:
 class _Closer:
     name: str
     close: Close
+    reserve: float
 
 
 def _error_of(task: asyncio.Task[Any]) -> BaseException | None:
@@ -173,9 +182,17 @@ class Supervisor:
             raise ValueError("cancel_after_stop needs a stop")
         self._components.append(_Component(name, run, stop, cancel_after_stop))
 
-    def on_close(self, name: str, close: Close) -> None:
-        """Release a resource after every component has ended; reverse order of calls."""
-        self._closers.append(_Closer(name, close))
+    def on_close(self, name: str, close: Close, *, reserve: float = 0.0) -> None:
+        """Release a resource after every component has ended; reverse order of calls.
+
+        ``reserve`` seconds of the common budget are kept for this closer: the closers that
+        run before it cannot use them up.
+        """
+        if not 0 <= reserve <= self.close_seconds:
+            raise ValueError("reserve must be between 0 and close_seconds")
+        if sum(closer.reserve for closer in self._closers) + reserve > self.close_budget_seconds:
+            raise ValueError("the reserves exceed the close budget")
+        self._closers.append(_Closer(name, close, reserve))
 
     def request_stop(self, reason: str = "requested") -> None:
         """Begin the shutdown; a second request skips the rest of the drain."""
@@ -344,8 +361,11 @@ class Supervisor:
         """Run the closers in reverse order; each bounded, all together bounded too."""
         loop = asyncio.get_running_loop()
         budget_end = loop.time() + self.close_budget_seconds
+        reserved = sum(closer.reserve for closer in self._closers)
         for closer in reversed(self._closers):
-            remaining = budget_end - loop.time()
+            # What the closers after this one reserved is not this one's to spend.
+            reserved -= closer.reserve
+            remaining = budget_end - loop.time() - reserved
             if remaining <= 0:
                 self._log.warning("worker.close_skipped", component=closer.name)
                 continue
@@ -394,22 +414,28 @@ async def _start_and_supervise(supervisor: Supervisor, build: Build, logger: Log
 
 
 def _teardown(loop: asyncio.AbstractEventLoop, seconds: float, logger: Logger) -> int:
-    """Cancel every task left on ``loop``, wait at most ``seconds``; the number still running."""
+    """Cancel every task left on ``loop``, then finalize its async generators; the number of
+    tasks still running after ``seconds`` for both steps together.
+
+    Neither step is awaited past the deadline: ``loop.shutdown_asyncgens`` under a timeout
+    would still wait for a generator whose ``finally`` swallows the cancellation.
+    """
+    deadline = loop.time() + seconds
     tasks = [task for task in asyncio.all_tasks(loop) if not task.done()]
     for task in tasks:
         task.cancel()
     pending: set[asyncio.Task[Any]] = set()
     if tasks:
         _, pending = loop.run_until_complete(asyncio.wait(tasks, timeout=seconds))
+    if not pending:
+        finalizer = loop.create_task(loop.shutdown_asyncgens())
+        left = max(0.0, deadline - loop.time())
+        _, pending = loop.run_until_complete(asyncio.wait({finalizer}, timeout=left))
+        for task in pending:
+            task.cancel()  # not awaited: the process ends through os._exit
     if pending:
         logger.error("worker.teardown_abandoned", count=len(pending))
     return len(pending)
-
-
-async def _shutdown_asyncgens(loop: asyncio.AbstractEventLoop, seconds: float) -> None:
-    with contextlib.suppress(TimeoutError):
-        async with asyncio.timeout(seconds):
-            await loop.shutdown_asyncgens()
 
 
 def run_supervised(
@@ -424,6 +450,8 @@ def run_supervised(
     The signal handlers are installed before anything else runs and stay to the end. The
     loop is closed only if nothing is left running on it; otherwise the process must end
     through :func:`run_worker`'s ``os._exit``, and the code is :attr:`ExitCode.FAILED`.
+    ``SystemExit`` and ``KeyboardInterrupt`` raised by a component leave the event loop at
+    once; they propagate after the same bounded teardown.
     """
     loop = asyncio.new_event_loop()
     supervisor._install_signals(loop)
@@ -434,7 +462,6 @@ def run_supervised(
         stragglers = _teardown(loop, teardown_seconds, logger)
         supervisor._remove_signals(loop)
         if not stragglers:
-            loop.run_until_complete(_shutdown_asyncgens(loop, teardown_seconds))
             loop.close()
     if stragglers:
         supervisor._abandoned = True
@@ -443,23 +470,41 @@ def run_supervised(
 
 
 def _flush_and_exit(code: int) -> NoReturn:
-    flush_logging()
-    for stream in (sys.stdout, sys.stderr):
-        with contextlib.suppress(OSError, ValueError):
-            stream.flush()
-    os._exit(code)
+    # The signal handlers are gone by now: a SIGINT, or a failing log handler, must not
+    # skip the exit and leave the process to the interpreter shutdown.
+    try:
+        flush_logging()
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.flush()
+    finally:
+        os._exit(code)
+
+
+def _escaped(supervisor: Supervisor, error: BaseException, logger: Logger) -> int:
+    """Exit code for an exception that left :func:`run_supervised`."""
+    if isinstance(error, KeyboardInterrupt) and not supervisor._signals_owned:
+        return int(ExitCode.OK)  # SIGINT before the handlers were installed: a stop
+    logger.error("worker.crashed", error_code=type(error).__name__, exit_code=int(ExitCode.FAILED))
+    return int(ExitCode.FAILED)
 
 
 def run_worker(
-    supervisor: Supervisor, build: Build, *, teardown_seconds: float = TEARDOWN_SECONDS
+    supervisor: Supervisor,
+    build: Build,
+    *,
+    teardown_seconds: float = TEARDOWN_SECONDS,
+    logger: Logger = log,
 ) -> NoReturn:
     """Process entry point: :func:`run_supervised`, flush the logs, ``os._exit`` with its code.
 
     ``os._exit`` skips the interpreter shutdown, which would otherwise join leftover threads
-    and executors without a limit. A SIGINT that lands before the handlers exist is a stop.
+    and executors without a limit. Nothing may bypass it: ``SystemExit`` or
+    ``KeyboardInterrupt`` from a component is a failure (exit code 1, ``worker.crashed``);
+    only a SIGINT that lands before the handlers exist is a stop with exit code 0.
     """
     try:
-        code = run_supervised(supervisor, build, teardown_seconds=teardown_seconds)
-    except KeyboardInterrupt:
-        code = int(ExitCode.OK)
+        code = run_supervised(supervisor, build, teardown_seconds=teardown_seconds, logger=logger)
+    except BaseException as error:  # noqa: BLE001 - nothing may skip os._exit
+        code = _escaped(supervisor, error, logger)
     _flush_and_exit(code)
