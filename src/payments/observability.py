@@ -23,6 +23,8 @@ from uuid import UUID
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# invalid.message ids are "sha256:" + hex of the raw body (spec §6.1).
+_MESSAGE_ID = re.compile(rf"{_ID.pattern}|sha256:[0-9a-f]{{64}}")
 _TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _ROUTE = re.compile(r"[A-Za-z0-9_./{}-]{1,128}")
 _ACTION = re.compile(r"[a-z0-9_.]{1,64}")
@@ -88,14 +90,21 @@ def _token(value: Any, pattern: re.Pattern[str]) -> str:
     return _INVALID
 
 
+def _is_int(value: Any) -> bool:
+    # IntEnum such as HTTPStatus is fine; bool is not a count.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _safe(key: str, value: Any) -> Any:
     if key in _ID_FIELDS:
-        return str(value) if isinstance(value, UUID) else _token(value, _ID)
+        if isinstance(value, UUID):
+            return str(value)
+        return _token(value, _MESSAGE_ID if key == "message_id" else _ID)
     if key in _INT_FIELDS:
-        return value if type(value) is int else _INVALID
+        return int(value) if _is_int(value) else _INVALID
     if key in _NUMBER_FIELDS:
-        if type(value) is int:
-            return value
+        if _is_int(value):
+            return int(value)
         return value if type(value) is float and math.isfinite(value) else None
     if key in _MAP_FIELDS:
         if not isinstance(value, Mapping):
@@ -189,12 +198,29 @@ _NOISY: Final = (
 )
 
 
+BROKER_LOGGER_NAME: Final = "payments.broker"
+
+
+def broker_logger() -> logging.Logger:
+    """Logger to pass to ``RabbitBroker(logger=...)``.
+
+    Without it FastStream creates ``faststream.access.rabbit`` when the broker starts, with
+    its own plain-text stdout handler and ``propagate=False``, and its middleware logs
+    ``"<Type>: <exception text>"``. This logger has no handler of its own and propagates to
+    the root JSON handler, where library records are reduced to ``thirdparty.log``.
+    """
+    logger = logging.getLogger(BROKER_LOGGER_NAME)
+    logger.handlers.clear()
+    logger.propagate = True
+    return logger
+
+
 def adopt_library_loggers() -> None:
     """Route library loggers through the root JSON handler.
 
     FastStream and uvicorn install their own plain-text handlers with ``propagate=False``,
-    which would bypass the formatter. Call again after creating the broker; run uvicorn with
-    ``log_config=None`` so it does not reinstall them.
+    which would bypass the formatter. Create the broker with :func:`broker_logger` and run
+    uvicorn with ``log_config=None`` so they are not reinstalled later.
     """
     for name in _NOISY:
         logger = logging.getLogger(name)

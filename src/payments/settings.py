@@ -190,7 +190,10 @@ class WorkerSettings(_Base):
         return self
 
     def amqp_url(self) -> str:
-        """Broker URL without credentials; the password is passed to the client separately."""
+        """Broker URL without credentials; pass login/password to FastStream separately.
+
+        aio-pika ignores ``login``/``password`` when a URL is given: use keyword arguments there.
+        """
         from yarl import URL as YURL
 
         return str(

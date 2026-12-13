@@ -4,6 +4,7 @@ import io
 import json
 import logging
 from collections.abc import Iterator
+from http import HTTPStatus
 from uuid import uuid7
 
 import pytest
@@ -187,6 +188,10 @@ class _Leaky:
         ("attempt", "3", "[invalid]"),
         ("attempt", True, "[invalid]"),
         ("attempt", 3, 3),
+        ("http_status", HTTPStatus.OK, 200),
+        ("message_id", "sha256:" + "ab" * 32, "sha256:" + "ab" * 32),
+        ("message_id", "sha256:xyz", "[invalid]"),
+        ("event_id", "sha256:" + "ab" * 32, "[invalid]"),
         ("duration_ms", float("nan"), None),
         ("duration_ms", float("inf"), None),
         ("duration_ms", 12.5, 12.5),
@@ -221,6 +226,35 @@ def test_bad_format_string_does_not_dump_arguments(capsys: pytest.CaptureFixture
         logging.getLogger("aio_pika").warning("%s %s", "amqp://payments:pw-value@rabbitmq")  # noqa: PLE1206
         captured = capsys.readouterr()
         assert "pw-value" not in captured.out + captured.err
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        logging.raiseExceptions = old_raise
+
+
+@pytest.mark.case("SEC-08")
+def test_faststream_broker_logs_through_json(capsys: pytest.CaptureFixture[str]) -> None:
+    from faststream.rabbit import RabbitBroker
+
+    from payments.observability import broker_logger
+
+    root = logging.getLogger()
+    old_handlers, old_level, old_raise = root.handlers[:], root.level, logging.raiseExceptions
+    try:
+        configure_logging("worker", "INFO")
+        broker = RabbitBroker(logger=broker_logger())
+        # What broker.start() does; TestRabbitBroker would replace the logger with a mock.
+        broker.config.logger._setup(broker.context)
+        # What FastStream's LoggingMiddleware writes for an unhandled handler error.
+        error = ValueError("Key (idempotency_key)=(client-secret-key) already exists")
+        broker.config.logger.log(f"ValueError: {error}", logging.ERROR, exc_info=error)
+        assert logging.getLogger("faststream.access.rabbit").handlers == []
+        captured = capsys.readouterr()
+        assert "client-secret-key" not in captured.out + captured.err
+        [entry] = [json.loads(line) for line in captured.out.splitlines()]
+        assert entry["action"] == "thirdparty.log"
+        assert entry["logger"] == "payments.broker"
+        assert entry["error_type"] == "ValueError"
     finally:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
