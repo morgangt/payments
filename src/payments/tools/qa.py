@@ -6,7 +6,7 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
     Ruff lint and format check, strict mypy, ``uv lock --check``, static contract checks, and a
     guard that every test carries a level marker (a test without one never runs in any suite).
     The lint findings are also saved as ``static/ruff.json`` and the type check as JUnit XML,
-    ``static/mypy.xml`` (one test case per file).
+    ``static/mypy.xml`` (a test case per file with errors, a single passing one otherwise).
 ``unit``
     ``unit or property or contract`` tests under coverage, no infrastructure.
 ``test``
@@ -55,7 +55,10 @@ own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``
     mutation.json  mutation/            reserved for the mutation report (§9.5)
 
 **Final report** (``payments.tools.run_report``). Every invocation, ``qa all`` included, ends
-by rewriting ``summary.json`` and ``summary.md``, so the last command of a run leaves the final
+by checking the E2E summary, when there is one: if it fails the anonymisation check, a failed
+``report/e2e-summary`` step is added, its problem paths go to stderr and the command fails.
+Then, with SIGINT and SIGTERM held off, it rewrites ``qa-summary.json``, ``summary.json`` and
+``summary.md``, so the last command of a run leaves the final
 version: run ID, commit, inputs hash, tier, start and end times, the latest status of every
 step, the image versions, which §9.4 reports are present or missing (``mutation.json`` from
 tier P1), the checked E2E summary, and every file of the run directory with its size and
@@ -114,7 +117,8 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -855,6 +859,8 @@ def main(
             run_steps(run, name, steps, base_env=env, execute=execute, results=results)
     except KeyboardInterrupt:
         interrupted = True
+    if not interrupted:
+        results.extend(e2e_summary_check(run))
     ok = all(result.status in OK_STATUSES for result in results)
     exit_code = 130 if interrupted else 0 if ok else 1
     invocation = {
@@ -867,26 +873,54 @@ def main(
         "passed": not interrupted and all(result.status == PASSED for result in results),
         "steps": [asdict(result) for result in results],
     }
-    try:
-        summary = write_summary(run, invocation)
-    except UsageError as exc:
-        print(f"qa: error: {exc}", file=sys.stderr)
-        return exit_code or 2
-    try:
-        run_report.write(
-            artifacts=run.artifacts,
-            manifest=manifest_of(run),
-            qa_summary=summary,
-            finished_at=_now(),
-        )
-    except OSError as exc:
-        print(f"qa: error: cannot write the run report ({exc.__class__.__name__})", file=sys.stderr)
-        return exit_code or 2
+    with signals_held():
+        try:
+            summary = write_summary(run, invocation)
+        except UsageError as exc:
+            print(f"qa: error: {exc}", file=sys.stderr)
+            return exit_code or 2
+        try:
+            run_report.write(
+                artifacts=run.artifacts,
+                manifest=manifest_of(run),
+                qa_summary=summary,
+                finished_at=_now(),
+            )
+        except (OSError, ValueError) as exc:
+            name = exc.__class__.__name__
+            print(f"qa: error: cannot write the run report ({name})", file=sys.stderr)
+            return exit_code or 2
     verdict = "INTERRUPTED" if interrupted else "PASSED" if ok else "FAILED"
     print(render(run, command, results, verdict))
     if interrupted:
         print("qa: interrupted", file=sys.stderr)
     return exit_code
+
+
+def e2e_summary_check(run: Run) -> list[StepResult]:
+    """A failed ``report/e2e-summary`` step if the E2E summary is not anonymised (§9.4).
+
+    The summary is published with the artifacts, so a rejected one fails the command, not only
+    the verdict in ``summary.json``. Only the problem paths are printed, never the values.
+    """
+    section = run_report.e2e_section(run.artifacts)
+    if section["status"] != "rejected":
+        return []
+    print(f"qa: report/e2e-summary: {run_report.E2E_SUMMARY} is not anonymised:", file=sys.stderr)
+    for problem in section["problems"]:
+        print(f"qa:   {problem}", file=sys.stderr)
+    return [StepResult("report", "e2e-summary", FAILED, None, 0.0, None)]
+
+
+@contextmanager
+def signals_held() -> Iterator[None]:
+    """Ignore SIGINT and SIGTERM while the run's records are written, so none is left torn."""
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 def _on_sigterm(signum: int, frame: FrameType | None) -> NoReturn:

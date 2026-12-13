@@ -779,6 +779,9 @@ def test_every_command_rewrites_the_final_report(root: Path, env: dict[str, str]
     env["QA_IMAGES"] = IMAGES
     assert _qa(root, env, FakeExecute(), "check") == 0
     first = _report(root)
+    assert first["result"] == "in progress"  # no coverage gate yet, nothing failed
+    markdown = (root / "artifacts" / "summary.md").read_text(encoding="utf-8")
+    assert "- Result: in progress\n" in markdown
     assert [(s["command"], s["step"]) for s in first["steps"]][:2] == [
         ("check", "ruff-lint"),
         ("check", "ruff-report"),
@@ -808,6 +811,7 @@ def test_every_command_rewrites_the_final_report(root: Path, env: dict[str, str]
         "seconds": report["steps"][-1]["seconds"],
     }
     assert report["passed"] is False
+    assert report["result"] == "failed"
     assert report["complete"] is False
     assert report["e2e"]["status"] == "missing"
     listed = {item["path"]: item for item in report["artifacts"]}
@@ -875,20 +879,119 @@ def test_the_report_never_holds_the_environment(
     assert report["run_id"] == "run-1"
 
 
+@pytest.mark.parametrize(
+    "error", [PermissionError("denied"), UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogate")]
+)
 def test_a_report_that_cannot_be_written_fails_the_command(
     root: Path,
     env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    error: Exception,
 ) -> None:
     def write(**kwargs: Any) -> dict[str, Any]:
-        raise PermissionError(kwargs["artifacts"])
+        raise error
 
     monkeypatch.setattr(run_report, "write", write)
     assert _qa(root, env, FakeExecute(), "unit") == 2
     assert _qa(root, env, FakeExecute(code=lambda argv: 1), "test") == 1
-    assert "cannot write the run report (PermissionError)" in capsys.readouterr().err
+    name = error.__class__.__name__
+    assert f"cannot write the run report ({name})" in capsys.readouterr().err
     assert len(_summary(root)["invocations"]) == 2
+
+
+def test_a_rejected_e2e_summary_fails_the_command(
+    root: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret_url = "http://webhook-mock:8080/hooks/payments?token=abc"
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    capsys.readouterr()
+    e2e = {"scenarios": {"load_sanity": {"case": "OPS-12", "target": secret_url}}}
+    (root / "artifacts" / "e2e-summary.json").write_text(json.dumps(e2e), encoding="utf-8")
+    assert _qa(root, env, FakeExecute(), "e2e") == 1
+    captured = capsys.readouterr()
+    assert "qa: report/e2e-summary: e2e-summary.json is not anonymised:" in captured.err
+    assert "$.scenarios.load_sanity.target: text is not allowed" in captured.err
+    assert "qa e2e: FAILED" in captured.out
+    assert secret_url not in captured.out + captured.err
+    invocation = _summary(root)["invocations"][-1]
+    assert (invocation["exit_code"], invocation["passed"]) == (1, False)
+    assert invocation["steps"][-1] == {
+        "command": "report",
+        "step": "e2e-summary",
+        "status": FAILED,
+        "exit_code": None,
+        "seconds": 0.0,
+        "log": None,
+    }
+    report = _report(root)
+    assert (report["result"], report["passed"]) == ("failed", False)
+    for name in ("summary.json", "summary.md", "qa-summary.json"):
+        assert secret_url not in (root / "artifacts" / name).read_text(encoding="utf-8")
+
+
+def test_a_valid_e2e_summary_adds_no_step(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    e2e = {"mode": "qa", "scenarios": {"load_sanity": {"case": "OPS-12", "payments": 50}}}
+    (root / "artifacts" / "e2e-summary.json").write_text(json.dumps(e2e), encoding="utf-8")
+    assert _qa(root, env, FakeExecute(), "e2e") == 0
+    assert [s["command"] for s in _summary(root)["invocations"][-1]["steps"]] == ["e2e"]
+    assert _report(root)["e2e"]["status"] == "valid"
+
+
+def test_an_interrupted_command_skips_the_e2e_check(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    (root / "artifacts" / "e2e-summary.json").write_text("{", encoding="utf-8")
+
+    def interrupt(argv: tuple[str, ...]) -> int:
+        raise KeyboardInterrupt
+
+    assert _qa(root, env, FakeExecute(code=interrupt), "e2e") == 130
+    steps = _summary(root)["invocations"][-1]["steps"]
+    assert [(s["command"], s["status"]) for s in steps] == [("e2e", INTERRUPTED)]
+
+
+def test_signals_are_held_while_the_records_are_written(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[object] = []
+    write = run_report.write
+
+    def watching(**kwargs: Any) -> dict[str, Any]:
+        seen.extend(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM))
+        return write(**kwargs)
+
+    before = [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)]
+    monkeypatch.setattr(run_report, "write", watching)
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    assert seen == [signal.SIG_IGN, signal.SIG_IGN]
+    assert [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)] == before
+
+
+def test_signals_held_restores_a_handler_installed_outside_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, object]] = []
+
+    def fake_signal(sig: int, handler: object) -> object:
+        calls.append((sig, handler))
+        return None  # what signal.signal returns for a handler not installed from Python
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    with qa.signals_held():
+        pass
+    assert calls[2:] == [(signal.SIGINT, signal.SIG_DFL), (signal.SIGTERM, signal.SIG_DFL)]
+
+
+def test_a_file_name_that_is_not_utf8_does_not_break_the_report(
+    root: Path, env: dict[str, str]
+) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    logs = os.fsencode(root / "artifacts" / "logs")
+    with open(os.path.join(logs, b"odd\xff.log"), "wb") as stream:  # noqa: PTH123, PTH118
+        stream.write(b"x")
+    assert _qa(root, env, FakeExecute(), "test") == 0
+    assert "logs/odd\\xff.log" in {item["path"] for item in _report(root)["artifacts"]}
 
 
 # --- commit SHA -----------------------------------------------------------------------------
