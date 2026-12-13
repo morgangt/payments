@@ -126,6 +126,7 @@ itself prints commands, statuses and paths, never the environment.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -690,11 +691,17 @@ def inputs_digest(root: Path, artifacts: Path) -> str:
     Only regular files are read, through ``run_report.open_regular`` (no FIFO or device can hang
     it). A symlink counts with the bytes of the file it resolves to, which must be a regular file
     inside the project root. Raises ``Unhashable`` for anything else: an unreadable file or
-    directory, a FIFO or device, a dangling link, a link to a directory (not walked: its files
-    could change unnoticed) or out of the project.
+    directory, a FIFO or device, a dangling link, a symlink loop, a link to a directory (not
+    walked: its files could change unnoticed), out of the project, or into what the hash leaves
+    out (the run directory, a cache directory), whose content changes without changing the hash.
+
+    The hash is compared only within one environment. The qa image is built without what
+    ``.dockerignore`` leaves out, ``docs/`` included except the test plan, so the same commit
+    hashes differently on the host and in the image, and a run started on one side cannot be
+    continued on the other.
     """
     digest = hashlib.sha256()
-    real_root = root.resolve()
+    real_root, real_artifacts = root.resolve(), artifacts.resolve()
     try:
         files = sorted(set(_input_files(root, artifacts)))
     except OSError as exc:
@@ -709,14 +716,25 @@ def inputs_digest(root: Path, artifacts: Path) -> str:
                 source = path.resolve(strict=True)
                 if not _inside(source, real_root):
                     raise Unhashable(f"{name}: links out of the project")
+                if (skipped := _left_out(source, real_root, real_artifacts)) is not None:
+                    raise Unhashable(f"{name}: links into {skipped}, which is not hashed")
                 kind = b"l" + os.fsencode(path.readlink()) + b"\0"
             content = _read_regular(source)
         except run_report.NotRegularFile:
             raise Unhashable(f"{name}: not a regular file (nor a link to one)") from None
         except OSError as exc:
-            raise Unhashable(f"{name}: cannot read ({exc.__class__.__name__})") from None
+            reason = "symlink loop" if exc.errno == errno.ELOOP else "cannot read"
+            raise Unhashable(f"{name}: {reason} ({exc.__class__.__name__})") from None
         digest.update(os.fsencode(name) + b"\0" + kind + hashlib.sha256(content).digest())
     return digest.hexdigest()
+
+
+def _left_out(source: Path, root: Path, artifacts: Path) -> str | None:
+    """What ``source`` lies in that the hash leaves out, if anything (``source`` is in ``root``)."""
+    if _inside(source, artifacts):
+        return "the run directory"
+    skipped = [part for part in source.relative_to(root).parts[:-1] if part in _SKIP_DIRS]
+    return skipped[0] if skipped else None
 
 
 def _read_regular(path: Path) -> bytes:

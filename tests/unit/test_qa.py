@@ -1844,6 +1844,46 @@ def test_inputs_hash_refuses_links_it_cannot_follow_safely(
     assert _hash(root) is None
 
 
+@pytest.mark.parametrize(
+    ("links", "where"),
+    [
+        ({"src/a.py": "b.py", "src/b.py": "a.py"}, "src/a.py"),
+        ({"mock": "mock"}, "mock"),
+    ],
+    ids=["pair", "itself"],
+)
+def test_inputs_hash_names_a_symlink_loop(
+    tmp_path: Path, links: dict[str, str], where: str
+) -> None:
+    root = _project(tmp_path)
+    for name, target in links.items():
+        (root / name).symlink_to(target)
+    with pytest.raises(qa.Unhashable, match=f"^{re.escape(where)}: symlink loop \\(OSError\\)$"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
+@pytest.mark.parametrize(
+    ("target", "into"),
+    [
+        ("artifacts/coverage/.coverage", "the run directory"),
+        ("src/pkg/__pycache__/m.cpython-314.pyc", "__pycache__"),
+        ("tests/.hypothesis/examples/x", ".hypothesis"),
+        (".venv/lib/x.py", ".venv"),
+    ],
+)
+def test_inputs_hash_refuses_links_into_what_it_leaves_out(
+    tmp_path: Path, target: str, into: str
+) -> None:
+    """Their content would change, or a run would rewrite it, without changing the hash."""
+    root = _project(tmp_path)
+    (root / target).parent.mkdir(parents=True, exist_ok=True)
+    (root / target).write_text("A = 1\n", encoding="utf-8")
+    (root / "src" / "linked.py").symlink_to(root / target)
+    reason = f"src/linked.py: links into {into}, which is not hashed"
+    with pytest.raises(qa.Unhashable, match=f"^{re.escape(reason)}$"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
 @pytest.mark.parametrize("where", ["src/linked", "mock"])
 def test_inputs_hash_refuses_a_link_to_a_directory(tmp_path: Path, where: str) -> None:
     root = _project(tmp_path)
