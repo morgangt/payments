@@ -5,6 +5,7 @@
 #   tools/clean_clone_check.sh [--results DIR] [SOURCE [REF]]   # default: this repo at HEAD
 #   tools/clean_clone_check.sh --print-blocks [README]
 #   tools/clean_clone_check.sh --record-result DIR passed|failed
+#   tools/clean_clone_check.sh --scan-secrets ROOT LOG
 #
 # SOURCE is a path or URL that `git clone` accepts, REF a branch, tag or commit (a branch of a
 # local SOURCE is found as origin/REF). Only committed content is checked: the clone has no
@@ -26,14 +27,18 @@
 # QA-06 in the case report. With `--results DIR` (a run directory of `qa`, e.g. artifacts/ of
 # the working copy) the verdict is also written as a case result of QA-06 in the format of
 # tests/plugins/cases.py: DIR/cases/clean-clone-<pid>.json, nodeid
-# `tools/clean_clone_check.sh::readme_on_a_clean_clone`, tagged with $QA_RUN_ID or else the
-# run_id of DIR/qa-run.json. A later `qa coverage-gate` merges it into cases.json.
+# `tools/clean_clone_check.sh::readme_on_a_clean_clone`, tagged with the run_id of
+# DIR/qa-run.json (or $QA_RUN_ID, or "local", when DIR has no manifest; a $QA_RUN_ID that
+# differs from the manifest is refused). A later `qa coverage-gate` merges it into cases.json.
 # `--record-result` writes only that file (used by the check itself and by the unit tests).
 #
 # Then it checks what README promises: the payment created by the README (PAYMENT_ID) is
 # final and its event delivered; the webhook mock recorded that event exactly once and
 # rejected no call for a bad signature (it records only calls with a valid signature, §7.1);
-# the QA reports exist in artifacts/. The webhook mock and the database are read from inside
+# the QA reports exist in artifacts/; no value of .secrets*/ appears in artifacts/ or in the
+# log (QA-06 "без секретов"; read by a uid 10001 container without network, from read-only
+# mounts, and only the file names of hits are reported). `--scan-secrets ROOT LOG` runs the
+# same scan on the host (exit 1 on a hit). The webhook mock and the database are read from inside
 # their containers (python -m payments.tools.diag, python -m webhook_mock.cli): no Python is
 # needed on the host. Secrets are never printed.
 #
@@ -58,7 +63,7 @@ readonly CASE_NODE='tools/clean_clone_check.sh::readme_on_a_clean_clone'
 readonly RUN_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 
 usage() {
-    sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -euo pipefail$/{/^#/p}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -95,9 +100,18 @@ record_result() {
         printf 'clean-clone: %s is not a directory\n' "$dir" >&2
         return 2
     }
-    if [[ -z "$run_id" && -s "$dir/qa-run.json" ]]; then
-        run_id="$(tr -d '\n' <"$dir/qa-run.json" |
+    local manifest=""
+    if [[ -s "$dir/qa-run.json" ]]; then
+        manifest="$(tr -d '\n' <"$dir/qa-run.json" |
             sed -n 's/.*"run_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    fi
+    # The manifest names the run the reports belong to; another QA_RUN_ID would split it.
+    if [[ -n "$manifest" ]]; then
+        [[ -z "$run_id" || "$run_id" == "$manifest" ]] || {
+            printf 'clean-clone: QA_RUN_ID differs from the run_id of %s\n' "$dir/qa-run.json" >&2
+            return 2
+        }
+        run_id="$manifest"
     fi
     run_id="${run_id:-local}"
     [[ "$run_id" =~ $RUN_ID_RE ]] || {
@@ -122,6 +136,37 @@ record_result() {
     printf 'clean-clone: %s %s recorded in %s (run %s)\n' "$CASE_ID" "$outcome" "$file" "$run_id" >&2
 }
 
+# SCAN_SECRETS (sh, args ROOT LOG): every value of ROOT/.secrets*/* searched as a fixed string
+# in ROOT/artifacts/ and LOG; prints the files that contain one, never the value, and
+# "unreadable: PATH" when a target could not be read completely (that is no pass either).
+readonly SCAN_SECRETS='
+root=$1 log=$2
+for secret in "$root"/.secrets/* "$root"/.secrets-test/*; do
+    [ -f "$secret" ] || continue
+    value=$(head -n 1 "$secret" | tr -d "\r") || continue
+    [ -n "$value" ] || continue
+    for target in "$root/artifacts" "$log"; do
+        [ -e "$target" ] || continue
+        grep -rlF -e "$value" -- "$target" 2>/dev/null
+        [ $? -le 1 ] || echo "unreadable: $target"
+    done
+done | sort -u
+'
+
+# scan_secrets_host ROOT LOG: the scan with the host's permissions (the unit tests use it).
+scan_secrets_host() {
+    local hits
+    hits="$(sh -c "$SCAN_SECRETS" sh "$1" "$2")"
+    [[ -z "$hits" ]] && return 0
+    while IFS= read -r hit; do
+        case "$hit" in
+            unreadable:*) printf 'secret scan could not read %s\n' "${hit#unreadable: }" >&2 ;;
+            *) printf 'secret value found in %s\n' "$hit" >&2 ;;
+        esac
+    done <<<"$hits"
+    return 1
+}
+
 if [[ "${1:-}" == "--print-blocks" ]]; then
     extract_blocks "${2:-$SELF_DIR/../README.md}" || exit 2
     exit 0
@@ -129,6 +174,11 @@ fi
 if [[ "${1:-}" == "--record-result" ]]; then
     [[ $# -eq 3 ]] || usage
     record_result "$2" "$3"
+    exit $?
+fi
+if [[ "${1:-}" == "--scan-secrets" ]]; then
+    [[ $# -eq 3 && -d "$2" ]] || usage
+    scan_secrets_host "$2" "$3"
     exit $?
 fi
 [[ "${1:-}" == -h || "${1:-}" == --help ]] && usage
@@ -150,13 +200,7 @@ readonly ID="$(date +%s | tail -c 5)$RANDOM"
 readonly PROJECT="cc-$ID"
 readonly QA="cc-$ID-qa"
 readonly TAG="cc-$ID"
-readonly WORK="$(mktemp -d "${TMPDIR:-/tmp}/clean-clone.XXXXXX")"
-readonly CLONE="$WORK/repo"
-readonly LOG="${CLEAN_CLONE_LOG:-$WORK.log}"
-readonly FAILURES="$WORK/failures"
-readonly STATE="$WORK/state"
-: >"$LOG"
-: >"$FAILURES"
+PORT=""
 
 say() { printf 'clean-clone: %s\n' "$*" | tee -a "$LOG" >&2; }
 problem() {
@@ -175,7 +219,6 @@ free_port() {
     done
     return 1
 }
-readonly PORT="$(free_port)"
 
 # The project's environment for docker compose calls of this script (not of the README).
 compose() { (cd "$CLONE" && env COMPOSE_PROJECT_NAME="$PROJECT" IMAGE_TAG="$TAG" API_PORT="$PORT" docker compose "$@"); }
@@ -200,10 +243,12 @@ teardown() {
     fi
     docker image rm "payments-runtime:$TAG" "payments-mock:$TAG" "payments-qa:$TAG" \
         >>"$LOG" 2>&1
-    local leftover
-    leftover="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
-        --filter "label=com.docker.compose.project=$QA")"
-    [[ -z "$leftover" ]] || docker rm -fv $leftover >>"$LOG" 2>&1
+    # One call per project: label filters of one `docker ps` are ANDed.
+    local project leftover
+    for project in "$PROJECT" "$QA"; do
+        leftover="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+        [[ -z "$leftover" ]] || docker rm -fv $leftover >>"$LOG" 2>&1
+    done
     # Secrets and reports belong to uid 10001 (mode 0600 and 0644): the host user can delete
     # neither, so a throw-away container running as that uid empties the directories first.
     if [[ -d "$CLONE" ]]; then
@@ -223,7 +268,8 @@ teardown() {
     fi
     local volumes
     volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")"
-    volumes+="$(docker volume ls -q --filter "label=com.docker.compose.project=$QA")"
+    volumes+=$'\n'"$(docker volume ls -q --filter "label=com.docker.compose.project=$QA")"
+    volumes="$(printf '%s\n' "$volumes" | sed '/^$/d' | tr '\n' ' ')"
     if [[ -n "$volumes" ]]; then
         say "WARNING: volumes left: $volumes"
         code=1
@@ -231,8 +277,23 @@ teardown() {
     say "log: $LOG"
     exit "$code"
 }
+
+# The trap goes in right after the temporary directory exists, so no early exit leaks it.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/clean-clone.XXXXXX")"
+readonly WORK
+readonly CLONE="$WORK/repo"
+readonly LOG="${CLEAN_CLONE_LOG:-$WORK.log}"
+readonly FAILURES="$WORK/failures"
+readonly STATE="$WORK/state"
 trap teardown EXIT
 trap 'exit 130' INT TERM
+: >"$LOG"
+: >"$FAILURES"
+PORT="$(free_port)" || {
+    say "no free port"
+    exit 2
+}
+readonly PORT
 
 # --- 1. clone ----------------------------------------------------------------------------------
 say "clone $SOURCE ${REF:+at $REF} into $CLONE"
@@ -354,6 +415,30 @@ else
 fi
 if [[ -s "$CLONE/artifacts/qa-summary.json" ]]; then
     say "qa-summary.json: $(tr -d ' \n' <"$CLONE/artifacts/qa-summary.json" | grep -o '"status":"[a-z_]*"' | head -n 1)"
+fi
+
+# No secret value in the reports or the log (QA-06). Secrets and reports belong to uid 10001,
+# so the scan runs as that uid, without network, on a read-only mount of the clone; the log
+# (the host user's file) comes in on stdin.
+scan_base="$(sed -n 's/^ARG PYTHON_IMAGE=//p' "$CLONE/Dockerfile" 2>/dev/null | head -n 1)"
+if [[ -z "$scan_base" ]]; then
+    problem "secret scan did not run: no ARG PYTHON_IMAGE in Dockerfile"
+elif hits="$(docker run --rm --network none --user 10001:10001 --cap-drop ALL \
+    --security-opt no-new-privileges:true -i -v "$CLONE:/clone:ro" --entrypoint sh "$scan_base" \
+    -c 'cat >/tmp/cc-log || exit 1'"$SCAN_SECRETS" sh /clone /tmp/cc-log <"$LOG" 2>>"$LOG")"; then
+    if [[ -z "$hits" ]]; then
+        say "ok   no secret value in artifacts/ or the log"
+    else
+        while IFS= read -r hit; do
+            hit="${hit/\/tmp\/cc-log/$LOG}"
+            case "$hit" in
+                unreadable:*) problem "secret scan could not read ${hit#unreadable: /clone/}" ;;
+                *) problem "secret value found in ${hit#/clone/}" ;;
+            esac
+        done <<<"$hits"
+    fi
+else
+    problem "secret scan did not run (see the log)"
 fi
 
 # --- 4. verdict ----------------------------------------------------------------------------

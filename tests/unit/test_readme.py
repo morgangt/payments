@@ -442,6 +442,8 @@ def test_readme_signature_snippet_accepts_appendix_b(monkeypatch: pytest.MonkeyP
     assert verify(b2["secret"], body + b"\n", *args[2:]) is False
     assert verify(b2["secret"], body, str(b2["timestamp"] + 1), *args[3:]) is False
     assert verify(b2["secret"], body, str(b2["timestamp"]), b2["signature"], "other") is False
+    # A non-ASCII header is a rejection, not a crash of the receiver.
+    assert verify(*args[:3], "v1=é" + "0" * 63, *args[4:]) is False
     monkeypatch.setattr(namespace["time"], "time", lambda: float(b2["timestamp"] + 301))
     assert verify(*args) is False
 
@@ -479,8 +481,23 @@ def test_verdict_becomes_a_qa06_result_of_the_run(
     ]
 
 
-def test_qa_run_id_from_the_environment_wins(tmp_path: Path) -> None:
+@pytest.mark.parametrize("env", [{}, {"QA_RUN_ID": "ci-42"}])
+def test_the_manifest_names_the_run(tmp_path: Path, env: dict[str, str]) -> None:
+    (tmp_path / "qa-run.json").write_text('{"run_id": "ci-42"}', encoding="utf-8")
+    assert _record(tmp_path, "passed", **env).returncode == 0
+    run_id, _ = cases_report.load_results(tmp_path / "cases", "ci-42")
+    assert run_id == "ci-42"
+
+
+def test_a_qa_run_id_other_than_the_manifest_is_refused(tmp_path: Path) -> None:
     (tmp_path / "qa-run.json").write_text('{"run_id": "other"}', encoding="utf-8")
+    result = _record(tmp_path, "passed", QA_RUN_ID="ci-42")
+    assert result.returncode == 2
+    assert "differs" in result.stderr
+    assert not (tmp_path / "cases").exists()
+
+
+def test_without_a_manifest_qa_run_id_names_the_run(tmp_path: Path) -> None:
     assert _record(tmp_path, "passed", QA_RUN_ID="ci-42").returncode == 0
     run_id, _ = cases_report.load_results(tmp_path / "cases", "ci-42")
     assert run_id == "ci-42"
@@ -504,3 +521,70 @@ def test_record_refuses_bad_input(tmp_path: Path, outcome: str, env: dict[str, s
 
 def test_record_refuses_a_missing_directory(tmp_path: Path) -> None:
     assert _record(tmp_path / "nope", "passed").returncode == 2
+
+
+# --- QA-06 "без секретов": no secret value in the reports or the log ----------------------
+
+FAKE_SECRET = "5e" * 32  # a made-up value in the format of a generated secret
+
+
+def _plant(root: Path) -> Path:
+    """A clone after a run: secrets, reports and a log, none containing a secret yet."""
+    (root / ".secrets").mkdir()
+    (root / ".secrets" / "webhook_key").write_text(FAKE_SECRET + "\n", encoding="ascii")
+    (root / ".secrets-test").mkdir()
+    (root / ".secrets-test" / "api_key").write_text("ab" * 32, encoding="ascii")
+    (root / "artifacts" / "logs").mkdir(parents=True)
+    (root / "artifacts" / "logs" / "unit.pytest.log").write_text("3462 passed\n", "utf-8")
+    log = root / "run.log"
+    log.write_text("clean-clone: PASSED\n", encoding="utf-8")
+    return log
+
+
+def _scan(root: Path, log: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT), "--scan-secrets", str(root), str(log)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env={"PATH": os.environ["PATH"]},
+    )
+
+
+def test_scan_passes_without_a_secret_value(tmp_path: Path) -> None:
+    result = _scan(tmp_path, _plant(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("where", ["artifacts/logs/unit.pytest.log", "run.log"])
+def test_scan_finds_a_planted_secret_without_printing_it(tmp_path: Path, where: str) -> None:
+    log = _plant(tmp_path)
+    with (tmp_path / where).open("a", encoding="utf-8") as file:
+        file.write(f"Authorization: X-API-Key {FAKE_SECRET}\n")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert f"secret value found in {tmp_path / where}" in result.stderr
+    assert FAKE_SECRET not in result.stdout + result.stderr
+
+
+def test_scan_checks_every_secret_directory(tmp_path: Path) -> None:
+    log = _plant(tmp_path)
+    log.write_text("token " + "ab" * 32 + "\n", encoding="utf-8")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert "ab" * 32 not in result.stderr
+
+
+def test_scan_reports_an_unreadable_target(tmp_path: Path) -> None:
+    result = _scan(tmp_path, _plant(tmp_path) / "not-a-dir")
+    assert result.returncode == 0  # a missing log is skipped, not an error
+    directory = tmp_path / "artifacts" / "logs"
+    directory.chmod(0)
+    try:
+        result = _scan(tmp_path, tmp_path / "run.log")
+    finally:
+        directory.chmod(0o755)
+    assert result.returncode == 1  # tests run as an ordinary uid (the host user or 10001)
+    assert f"secret scan could not read {tmp_path / 'artifacts'}" in result.stderr

@@ -227,3 +227,29 @@ def test_runs_as_a_standalone_script() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "OK" in result.stdout
+
+
+def test_secret_can_come_from_a_process_substitution(tmp_path: Path) -> None:
+    """The README passes the key as ``<(docker compose exec ... cat ...)``: a pipe, not a file."""
+    body_file = tmp_path / "body.json"
+    body_file.write_bytes(BODY)
+    command = (
+        '"$PYTHON" -I "$SCRIPT" --secret-file <(printf %s "$SECRET") --body-file "$BODY"'
+        f" --timestamp {TS} --signature {SIGNATURE} --id {EVENT_ID} --now {TS}"
+    )
+    result = subprocess.run(
+        ["bash", "-c", command],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "PYTHON": sys.executable,
+            "SCRIPT": str(SCRIPT),
+            "SECRET": SECRET,
+            "BODY": str(body_file),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "OK" in result.stdout
