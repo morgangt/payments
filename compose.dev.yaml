@@ -1,0 +1,49 @@
+# Development overlay on top of compose.yaml (spec §8.5). Never used in CI or acceptance.
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml --profile demo up -d --wait
+#   docker compose -f compose.yaml -f compose.dev.yaml run --rm qa unit
+#
+# - src/ (and tests/ for qa) are mounted read-only over the image copies, so a container
+#   restart picks up edits without a rebuild;
+# - the application containers get a writable root filesystem;
+# - PostgreSQL (127.0.0.1:5432) and the RabbitMQ management UI (127.0.0.1:15672) are
+#   published on loopback through the extra `dev-host` network: the `data` network is
+#   internal and cannot publish ports. AMQP itself stays unpublished.
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${DEV_POSTGRES_PORT:-5432}:5432"
+    networks: [data, dev-host]
+
+  rabbitmq:
+    ports:
+      - "127.0.0.1:${DEV_RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    networks: [data, dev-host]
+
+  migrate:
+    read_only: false
+    volumes:
+      - ./src:/app/src:ro
+      - ./migrations:/app/migrations:ro
+
+  api:
+    read_only: false
+    volumes:
+      - ./src:/app/src:ro
+
+  consumer:
+    read_only: false
+    volumes:
+      - ./src:/app/src:ro
+
+  qa:
+    read_only: false
+    volumes:
+      - ./src:/app/src:ro
+      - ./tests:/app/tests:ro
+      - ./mock:/app/mock:ro
+      - ./tools:/app/tools:ro
+
+networks:
+  dev-host: {}

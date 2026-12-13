@@ -1,0 +1,36 @@
+{
+  "rabbit_version": "4.4.1",
+  "users": [
+    {
+      "name": "payments",
+      "password_hash": "@AMQP_PASSWORD_HASH@",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": []
+    },
+    {
+      "name": "payments_test",
+      "password_hash": "@AMQP_TEST_PASSWORD_HASH@",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": ["administrator"]
+    }
+  ],
+  "vhosts": [
+    {"name": "payments"}
+  ],
+  "permissions": [
+    {
+      "user": "payments",
+      "vhost": "payments",
+      "configure": "^payments\\.",
+      "write": "^payments\\.",
+      "read": "^payments\\."
+    }
+  ],
+  "topic_permissions": [],
+  "parameters": [],
+  "global_parameters": [],
+  "policies": [],
+  "queues": [],
+  "exchanges": [],
+  "bindings": []
+}
