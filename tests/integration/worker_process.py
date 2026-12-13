@@ -90,9 +90,9 @@ class Stack:
             **overrides,
         }
 
-    def queue(self, name: str) -> tuple[int, int]:
+    async def queue(self, name: str) -> tuple[int, int]:
         """``(ready, unacknowledged)`` from the management API's queue totals."""
-        row = self.rabbit.queues(self.vhost)[name]
+        row = (await self.rabbit.queues(self.vhost))[name]
         return row["messages_ready"], row["messages_unacknowledged"]
 
     async def queue_state(self, name: str) -> tuple[int, int]:

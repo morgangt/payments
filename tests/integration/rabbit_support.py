@@ -10,8 +10,9 @@ Queue depths come from the counters each queue publishes every ``collect_statist
 (``enable_queue_totals``, not the sampled statistics); the test brokers set it to
 :data:`STATS_INTERVAL_MS` (``tools/rabbitmq-entrypoint.sh`` for the test stack), and a read
 first lets :data:`STATS_SETTLE_SECONDS` pass, so it is never older than the call. Consumer
-counts come from a passive ``queue.declare``, which the queue answers itself. The consumer list
-(with the single-active flag) is sampled statistics: poll it.
+counts come from a passive ``queue.declare``, which the queue answers itself. The read is a
+coroutine: the tests await it, so the settle period never blocks the loop of the subscriber
+they watch. The consumer list (with the single-active flag) is sampled statistics: poll it.
 
 Only :meth:`RabbitServer.ctl` needs the container: tests that use it carry the ``docker_host``
 marker and run on the host, never in ``qa``. A broker outage (the ``broker_outage`` fixture,
@@ -26,7 +27,6 @@ import secrets
 import socket
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any, Final
@@ -48,6 +48,8 @@ STATS_SETTLE_SECONDS: Final = 2 * STATS_INTERVAL_MS / 1000
 _STARTUP_SECONDS: Final = 120
 _STATS_SECONDS: Final = 10.0
 _HTTP_TIMEOUT: Final = 10.0
+# How long a connection of the tracking may stay unknown to the management database.
+_CLOSE_SECONDS: Final = 30.0
 _QUEUE_FIELDS: Final = ("name", "type", "durable", "auto_delete", "exclusive", "arguments")
 _COUNTERS: Final = ("messages_ready", "messages_unacknowledged")
 
@@ -101,17 +103,20 @@ class RabbitServer:
     def delete_vhost(self, vhost: str) -> None:
         self._request("DELETE", _path("vhosts", vhost))
 
-    def queues(self, vhost: str) -> dict[str, dict[str, Any]]:
+    async def queues(self, vhost: str) -> dict[str, dict[str, Any]]:
         """Queues of ``vhost`` with their depths and consumer counts as of this call."""
-        time.sleep(STATS_SETTLE_SECONDS)
+        await asyncio.sleep(STATS_SETTLE_SECONDS)
         deadline = time.monotonic() + _STATS_SECONDS
         while True:
-            rows = self._get("queues", vhost, disable_stats="true", enable_queue_totals="true")
+            rows = await asyncio.to_thread(
+                self._get, "queues", vhost, disable_stats="true", enable_queue_totals="true"
+            )
             if all(name in row for row in rows for name in _COUNTERS):
                 break
             assert time.monotonic() < deadline, "a queue has published no counters"
-            time.sleep(STATS_INTERVAL_MS / 1000)
-        consumers = self._consumer_counts(vhost, [row["name"] for row in rows])
+            await asyncio.sleep(STATS_INTERVAL_MS / 1000)
+        async with asyncio.timeout(_STATS_SECONDS):
+            consumers = await self._consumer_counts(vhost, [row["name"] for row in rows])
         return {
             row["name"]: {
                 **{name: row[name] for name in (*_QUEUE_FIELDS, *_COUNTERS)},
@@ -120,31 +125,26 @@ class RabbitServer:
             for row in rows
         }
 
-    def _consumer_counts(self, vhost: str, names: list[str]) -> dict[str, int]:
+    async def _consumer_counts(self, vhost: str, names: list[str]) -> dict[str, int]:
         """``consumer_count`` of a passive ``queue.declare`` per queue, on a connection of its
-        own in a thread of its own (callers run inside the test's event loop)."""
-
-        async def count() -> dict[str, int]:
-            connection = await aio_pika.connect(
-                host=self.host,
-                port=self.port,
-                login=self.user,
-                password=self.password.get_secret_value(),
-                virtualhost=vhost,
-            )
-            try:
-                channel = await connection.channel()
-                counts = {}
-                for name in names:
-                    queue = await channel.declare_queue(name, passive=True)
-                    declared = queue.declaration_result
-                    counts[name] = int(declared.consumer_count or 0)
-                return counts
-            finally:
-                await connection.close()
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, count()).result(timeout=_STATS_SECONDS)
+        own."""
+        connection = await aio_pika.connect(
+            host=self.host,
+            port=self.port,
+            login=self.user,
+            password=self.password.get_secret_value(),
+            virtualhost=vhost,
+        )
+        try:
+            channel = await connection.channel()
+            counts = {}
+            for name in names:
+                queue = await channel.declare_queue(name, passive=True)
+                declared = queue.declaration_result
+                counts[name] = int(declared.consumer_count or 0)
+            return counts
+        finally:
+            await connection.close()
 
     def exchanges(self, vhost: str) -> dict[str, dict[str, Any]]:
         rows = self._get("exchanges", vhost)
@@ -180,19 +180,49 @@ class RabbitServer:
             if isinstance(name := (row.get("client_properties") or {}).get("connection_name"), str)
         )
 
-    def close_connections(self, vhost: str) -> None:
-        """Close every client connection in ``vhost`` from the broker side, at once.
+    async def close_connections(self, vhost: str) -> None:
+        """Close every client connection in ``vhost`` from the broker side; closed on return.
 
-        The broker's connection tracking (not the sampled list) closes every connection of the
-        test account. Tests run one at a time, each in a vhost of its own, so these are the
-        connections of ``vhost``; the vhost must exist.
+        Which connections, comes from the broker's connection tracking, which is current: those
+        of the test account, then only the ones in ``vhost``. Connections of the account in other
+        vhosts (another run against the same stack) stay open. Closing one by name goes through
+        the management database, which learns of a new connection seconds later (404 until
+        then): a connection still tracked is closed again until it is gone. Connections opened
+        meanwhile (a reconnect) are not touched. The vhost must exist.
         """
-        self._request("GET", _path("vhosts", vhost))
-        self._request(
+        await asyncio.to_thread(self._request, "GET", _path("vhosts", vhost))
+        pending = await asyncio.to_thread(self._tracked, vhost)
+        assert pending, f"no connection in {vhost} to close"
+        deadline = time.monotonic() + _CLOSE_SECONDS
+        while True:
+            for name in sorted(pending):
+                if await asyncio.to_thread(self._close, name):
+                    pending.discard(name)
+            if not pending:
+                return
+            assert time.monotonic() < deadline, f"connections not closed: {sorted(pending)}"
+            await asyncio.sleep(STATS_INTERVAL_MS / 1000)
+            pending &= await asyncio.to_thread(self._tracked, vhost)
+
+    def _tracked(self, vhost: str) -> set[str]:
+        """Names of the test account's connections in ``vhost``, from connection tracking."""
+        rows = self._request("GET", _path("connections", "username", self.user)).json()
+        assert isinstance(rows, list)
+        return {row["name"] for row in rows if row["vhost"] == vhost}
+
+    def _close(self, name: str) -> bool:
+        """Close a connection by name; False while the management database lacks it (404)."""
+        response = httpx.request(
             "DELETE",
-            _path("connections", "username", self.user),
+            self.management_url + _path("connections", name),
+            auth=(self.user, self.password.get_secret_value()),
             headers={"X-Reason": "integration test"},
+            timeout=_HTTP_TIMEOUT,
         )
+        if response.status_code == httpx.codes.NOT_FOUND:
+            return False
+        response.raise_for_status()
+        return True
 
     # --- the container (docker_host tests only) -------------------------------------------
 

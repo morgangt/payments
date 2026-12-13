@@ -105,11 +105,8 @@ async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
         assert settled["webhook_attempts"] == 3
         assert settled["last_webhook_error"] in {"network_error", "timeout"}
 
-        def dead_letter_queued() -> int:
-            return stack.queue(rabbit.QUEUE_DLQ)[0]
-
         async def dlq_depth() -> int:
-            return dead_letter_queued()
+            return (await stack.queue(rabbit.QUEUE_DLQ))[0]
 
         await eventually(dlq_depth, lambda depth: depth == 1)
         assert healthy(stack)
@@ -126,7 +123,7 @@ async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
     assert not stack.heartbeat.exists()
     assert (await stack.payment(second))["status"] == "pending"
     assert (await stack.first_task(second))["handled_at"] is None
-    assert stack.queue(rabbit.QUEUE_WORK) == (1, 0)  # back in the queue, not acknowledged
+    assert await stack.queue(rabbit.QUEUE_WORK) == (1, 0)  # back in the queue, not acknowledged
     actions = child.actions()
     assert actions.index("worker.shutdown_requested") < actions.index("worker.stopped")
     assert actions[-1] == "worker.stopped", json.dumps(child.logs[-8:])
@@ -186,7 +183,7 @@ async def test_webhook_reaches_the_mock_and_sigterm_waits_for_the_handler(
     finished = await stack.payment(second)
     assert finished["status"] == "succeeded"
     assert (await stack.first_task(second))["handled_at"] is not None
-    assert stack.queue(rabbit.QUEUE_WORK) == (0, 0)
+    assert await stack.queue(rabbit.QUEUE_WORK) == (0, 0)
     assert not stack.heartbeat.exists()
     assert child.logs[-1]["action"] == "worker.stopped"
     assert child.logs[-1]["exit_code"] == 0
@@ -250,7 +247,7 @@ async def test_transient_mode_exhausts_the_stage_dead_letters_and_notifies(
         row = await eventually(payment, lambda r: r["webhook_status"] == "delivered", 60)
 
         async def dlq_depth() -> int:
-            return stack.queue(rabbit.QUEUE_DLQ)[0]
+            return (await stack.queue(rabbit.QUEUE_DLQ))[0]
 
         await eventually(dlq_depth, lambda depth: depth == 1)
         view = await mock.event(row["event_id"])

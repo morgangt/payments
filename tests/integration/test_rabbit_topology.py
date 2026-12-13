@@ -51,7 +51,7 @@ async def _get(connection: AbstractRobustConnection, queue: str) -> AbstractInco
     return message
 
 
-def _assert_topology(server: RabbitServer, vhost: str) -> None:
+async def _assert_topology(server: RabbitServer, vhost: str) -> None:
     exchanges = server.exchanges(vhost)
     assert set(exchanges) == {"payments.commands", "payments.dead"}
     for exchange in exchanges.values():
@@ -60,7 +60,7 @@ def _assert_topology(server: RabbitServer, vhost: str) -> None:
             True,
             False,
         )
-    queues = server.queues(vhost)
+    queues = await server.queues(vhost)
     assert set(queues) == {"payments.new", "payments.dlq"}
     for queue in queues.values():
         assert queue["type"] == "classic"
@@ -79,7 +79,7 @@ async def test_declare_twice_is_idempotent(
 ) -> None:
     await rabbit.declare_topology(connection)
     await rabbit.declare_topology(connection)
-    _assert_topology(rabbit_server, vhost)
+    await _assert_topology(rabbit_server, vhost)
     states = await rabbit.verify_topology(connection)
     assert states == {
         "payments.new": rabbit.QueueState("payments.new", 0, 0),
@@ -113,7 +113,7 @@ async def test_conflicting_queue_arguments_stop_the_start(
     assert exc.value.component == queue
     assert exc.value.code == "precondition_failed"
     # The broker kept the operator's queue as it was: no silent fallback, no deletion.
-    assert rabbit_server.queues(vhost)[queue]["arguments"] == arguments
+    assert (await rabbit_server.queues(vhost))[queue]["arguments"] == arguments
     # The failure closed only the declaration channel; the connection is still usable.
     assert not connection.is_closed
     probe = await connection.channel()
@@ -197,12 +197,12 @@ async def test_topology_is_redeclared_after_reconnect(
     await channel.exchange_delete("payments.dead")
     await channel.close()
 
-    rabbit_server.close_connections(vhost)
+    await rabbit_server.close_connections(vhost)
     for _ in range(100):
         await asyncio.sleep(0.1)
-        if set(rabbit_server.queues(vhost)) == {"payments.new", "payments.dlq"}:
+        if set(await rabbit_server.queues(vhost)) == {"payments.new", "payments.dlq"}:
             break
-    _assert_topology(rabbit_server, vhost)
+    await _assert_topology(rabbit_server, vhost)
 
 
 @pytest.mark.case("MQ-02")

@@ -195,7 +195,7 @@ async def test_connection_loss_fails_fast_and_recovers(
 ) -> None:
     publisher = await rabbit.ConfirmedPublisher.open(topology, publish_timeout=5)
     await publisher.publish(rabbit.WORK_ROUTE, _message())
-    rabbit_server.close_connections(vhost)
+    await rabbit_server.close_connections(vhost)
     await asyncio.sleep(0.05)
 
     outcomes: list[PublishErrorCode | None] = []

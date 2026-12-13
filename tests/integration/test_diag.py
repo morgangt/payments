@@ -906,7 +906,7 @@ async def test_probe_reads_depths_with_passive_declarations(
         "payments.absent": None,
     }
     # a passive declaration never creates anything
-    assert "payments.absent" not in rabbit_server.queues(vhost)
+    assert "payments.absent" not in await rabbit_server.queues(vhost)
 
 
 async def test_probe_of_a_vhost_without_topology(
@@ -917,7 +917,7 @@ async def test_probe_of_a_vhost_without_topology(
     assert report == diag.BrokerReport("ok", dict.fromkeys(diag.QUEUES))
     checks = diag.evaluate(_empty_summary(), report)
     assert {c.name: c.verdict for c in checks}["dlq_depth"] is diag.Verdict.FAIL
-    assert rabbit_server.queues(vhost) == {}
+    assert await rabbit_server.queues(vhost) == {}
 
 
 def _empty_summary() -> diag.DbSummary:

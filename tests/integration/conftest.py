@@ -40,16 +40,19 @@ from tests.integration.worker_process import Stack, WebhookMock, webhook_mock, w
 
 
 @pytest.fixture(autouse=True)
-async def _collect_on_the_loop() -> AsyncIterator[None]:
-    """Collect each test's garbage on the event loop's thread.
+async def _collect_on_the_loop(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Collect the garbage of each test with a broker on the event loop's thread.
 
     aio-pika does not close a connection whose ``connect`` failed (a wrong password, a broker
     outage); its ``__del__`` schedules ``close()`` on the running loop. Collected in a thread
-    without one (``asyncio.to_thread``, the broker inspection of ``rabbit_support``) it leaves
-    a ``close`` coroutine that was never awaited, reported as an error of a later test.
+    without one (``asyncio.to_thread``, which the management API calls of ``rabbit_support`` use) it
+    leaves
+    a ``close`` coroutine that was never awaited, reported as an error of a later test. Only
+    tests that reach the broker (every such fixture needs ``rabbit_server``) pay for it.
     """
     yield
-    gc.collect()
+    if "rabbit_server" in request.fixturenames:
+        gc.collect()
 
 
 @pytest.fixture(scope="session")
