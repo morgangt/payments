@@ -17,6 +17,12 @@
 # write reports, the host reads them. A directory created by Docker or left empty (e.g. by
 # `mkdir artifacts`) is taken over; one of the app user is kept with its contents (`qa check`
 # refuses to start a run in a non-empty one); a non-empty one of anybody else is refused.
+#
+# What this script sees is the mount, not the host path: Docker resolves a host-side symlink
+# (./artifacts -> elsewhere) before it mounts, so here it is a plain directory, the symlink's
+# target, and would be taken over like any other. The -L tests below only refuse a link inside
+# the container; refusing a symlinked ./artifacts or ./.secrets-test is the host's step before
+# compose runs (README, "Проверки и отчёты").
 set -euo pipefail
 
 readonly APP_UID=10001
