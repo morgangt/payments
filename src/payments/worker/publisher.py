@@ -308,6 +308,11 @@ class Publisher:
             failure = failure_for(exc.code)
         except TimeoutError:
             failure = PublishFailure.TIMEOUT
+        except ValueError:
+            # Refused before anything was sent (a message without its required properties
+            # or over the size limit): the stored task is at fault, not the broker.
+            self._log.error("publisher.invalid_task", **_ids(task))
+            failure = PublishFailure.INVALID_TASK
         except asyncio.CancelledError:
             if being_cancelled():
                 await self._release(task.lease)

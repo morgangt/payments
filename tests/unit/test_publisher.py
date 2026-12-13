@@ -540,6 +540,18 @@ async def test_message_that_cannot_be_built_is_not_published(
     assert fields(caplog, "publisher.invalid_task")
 
 
+async def test_message_refused_by_the_channel_is_an_invalid_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # ConfirmedPublisher refuses an incomplete message before sending: no unknown outcome.
+    task = make_task()
+    r = rig(claims=[task], results=[ValueError("type is required")])
+    assert await r.publisher.step() is Outcome.FAILED
+    assert r.store.failures == [(task.lease, PublishFailure.INVALID_TASK)]
+    assert fields(caplog, "publisher.invalid_task")
+    assert not fields(caplog, "publisher.publish_error")
+
+
 async def test_corrupt_row_is_skipped(caplog: pytest.LogCaptureFixture) -> None:
     outbox_id = uuid.uuid7()
     r = rig(claims=[CorruptTask(outbox_id), make_task()])

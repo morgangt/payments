@@ -158,7 +158,6 @@ def forged(body: bytes) -> aio_pika.Message:
         type="payment.process",
         headers={"x-request-id": str(uuid4()), "x-forged": "secret-header"},
         content_type="application/json",
-        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
     )
 
 
