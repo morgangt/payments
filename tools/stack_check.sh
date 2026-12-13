@@ -116,6 +116,8 @@ readonly DENIED='permission denied|must be owner'
 # Every row of pg_db_role_setting as role|database|settings ('*' for all). Role settings are
 # defaults a role may change on itself (ALTER ROLE ... SET); this pins them from outside.
 readonly ROLE_SETTINGS_SQL="SELECT coalesce(r.rolname, '*'), coalesce(d.datname, '*'), array_to_string(s.setconfig, ',') FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase ORDER BY 1, 2"
+# Every membership between roles outside pg_*, as role|member|admin|inherit|set, one per line.
+readonly MEMBERSHIPS_SQL="SELECT format('%s|%s|%s|%s|%s', r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option) FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolname !~ '^pg_' AND m.rolname !~ '^pg_' ORDER BY r.rolname, m.rolname"
 # Roles other than a superuser that may run a server-side large-object writer, one per line.
 readonly LO_WRITERS_SQL="SELECT r.rolname || ' ' || p.oid::regprocedure FROM pg_roles r CROSS JOIN pg_proc p WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname IN ('lo_creat', 'lo_create', 'lo_from_bytea', 'lo_import', 'lo_open', 'lo_put', 'lowrite', 'lo_truncate', 'lo_truncate64', 'lo_unlink') AND has_function_privilege(r.oid, p.oid, 'EXECUTE') ORDER BY 1"
 readonly API_SETTINGS='search_path=app,TimeZone=UTC,lock_timeout=3s,statement_timeout=5s,idle_in_transaction_session_timeout=15s'
@@ -426,6 +428,22 @@ check "payments_test: creates an isolated database and applies init-db.sql there
         psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d stack_check_db -f /etc/postgresql/init-db.sql &&
         psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP DATABASE stack_check_db"'
 
+# payments_test administers payments_it, so it can make the administrator a member; pg_hba.conf
+# must still reject the administrator from the data network.
+check "payments_admin: rejected from the data network, even as a member of payments_it" \
+    "${TEST[@]}" exec -T postgres sh -c '
+        export PGPASSWORD="$(cat /run/secrets/db_test_password)"
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "GRANT payments_it TO payments_admin" || exit 1
+        PGPASSWORD="$(cat /run/secrets/db_admin_password)" psql -X -q -h postgres -U payments_admin -d postgres -c "SELECT 1" 2>&1 | grep -q "pg_hba.conf rejects connection"
+        status=$?
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "REVOKE payments_it FROM payments_admin" && exit $status'
+# Nothing inside PostgreSQL stops payments_test from handing a role it administers (its own,
+# payments_it) to the stack's roles: the exact memberships are pinned from outside.
+expect "role memberships: exactly those of init-db.sh, all of them payments_test's" \
+    "$(printf '%s\n' 'migrator|payments_test|f|f|t' 'payments_api|payments_test|f|f|t' \
+        'payments_it|payments_test|t|f|f' 'payments_worker|payments_test|f|f|t')" \
+    admin "$MEMBERSHIPS_SQL"
+
 section "RabbitMQ: accounts"
 rabbit_users() { "${TEST[@]}" exec -T rabbitmq rabbitmqctl -q list_users --no-table-headers | sort; }
 expect "users: payments (no tags), payments_test (administrator, test stack only); no guest" \
@@ -551,6 +569,7 @@ expect "local role settings: exactly those of init-db.sh, none per database or f
 expect "local roles: a connection limit only for payments_diag (3)" \
     "$(printf '%s\n' 'migrator|-1' 'payments_api|-1' 'payments_diag|3' 'payments_worker|-1')" \
     local_admin "SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname IN ('migrator', 'payments_api', 'payments_diag', 'payments_worker') ORDER BY 1"
+expect "local roles: no memberships at all" "" local_admin "$MEMBERSHIPS_SQL"
 check "local: up -d --wait consumer (rabbitmq healthy -> consumer healthy)" \
     "${LOCAL[@]}" up -d --wait --wait-timeout 180 consumer
 expect "consumer: diagnostics default to payments_diag, apart from the worker's DB_USER" \

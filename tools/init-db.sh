@@ -145,7 +145,10 @@ ALTER ROLE payments_diag SET idle_in_transaction_session_timeout = '30s';
 -- Their roles join payments_it, the group tools/pg_hba.conf admits from the data network;
 -- createrole_self_grant gives payments_test SET and INHERIT on each, so it can arrange rows,
 -- change grants and end sessions for them. SET ROLE (without inheriting privileges) to the
--- stack's own roles stays for checks against the `payments` database.
+-- stack's own roles stays for checks against the `payments` database. ADMIN OPTION on
+-- payments_it is what `CREATE ROLE ... IN ROLE payments_it` needs; it also lets payments_test
+-- add any role to the group, so pg_hba.conf rejects the administrator from the network before
+-- the group's line, and tools/stack_check.sh pins every membership.
 CREATE ROLE payments_it NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE payments_test LOGIN CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS
     PASSWORD :'pw_test';

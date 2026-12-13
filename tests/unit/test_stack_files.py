@@ -300,17 +300,28 @@ def test_pg_hba_accepts_scram_only() -> None:
         ["host", "all", "all", "all", "reject"],
     ]
     admin = [rule for rule in rules if rule[2] == "payments_admin"]
-    assert {rule[3] if rule[0] == "host" else "socket" for rule in admin} == {
+    assert [rule[3] if rule[0] == "host" else "socket" for rule in admin] == [
         "socket",
         "127.0.0.1/32",
         "::1/128",
-    }
+        "all",
+    ]
     app = next(rule for rule in rules if "payments_api" in rule[2])
     assert app[3] == "samenet"
     # The login roles of the integration suites, by group membership: from `data` only.
-    assert [rule for rule in rules if rule[2].startswith("+")] == [
+    groups = [index for index, rule in enumerate(rules) if rule[2].startswith("+")]
+    assert [rules[index] for index in groups] == [
         ["host", "all", "+payments_it", "samenet", "scram-sha-256"]
     ]
+    # The administrator is rejected before any group line could admit it from the network:
+    # payments_test, which administers payments_it, can make it a member.
+    reject = rules.index(["host", "all", "payments_admin", "all", "reject"])
+    assert reject < groups[0]
+    assert all(
+        rule[0] == "local" or rule[3] in {"127.0.0.1/32", "::1/128"}
+        for rule in rules[:reject]
+        if "payments_admin" in rule[2].split(",") or rule[2] == "all"
+    )
 
 
 @pytest.mark.parametrize(
