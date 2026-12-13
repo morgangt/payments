@@ -5,10 +5,13 @@ including branches no test reaches; the runtime guard (``tests/plugins/logguard.
 the values and the ``**fields`` the static scan cannot, for in-process calls on every test of
 every suite.
 
-A call counts as a log call whenever its method has a logging name and its receiver is not a
-known non-logger, so a logger kept under a new name (``self._log``, a parameter) is scanned by
-default. The service logs only through :mod:`payments.observability`; the standard library's
-``logging`` would bypass the field allowlist and is not used anywhere else.
+The static scan first finds every expression of a module that holds a payments ``Logger``
+(``log``, ``self._log``, a parameter, ``get_logger(...)`` in place) and checks each call on
+it. A ``debug``/``info``/``warning`` call on anything else means a logger the scan does not
+recognise and is flagged too; ``error``, ``exception``, ``critical`` and ``log`` are left
+alone on other receivers, because ``task.exception()``, ``parser.error()`` and ``math.log()``
+are not logging. The service logs only through :mod:`payments.observability`; the standard
+library's ``logging`` would bypass the field allowlist and is not used anywhere else.
 """
 
 from __future__ import annotations
@@ -28,22 +31,39 @@ from tests.plugins.logguard import LogCall, call_problems, drain, from_service
 
 pytestmark = pytest.mark.unit
 
-_METHODS: Final = frozenset({"debug", "info", "warning", "error", "exception", "critical", "log"})
 _LOGGER_API: Final = frozenset({"debug", "info", "warning", "error"})  # payments Logger
-NOT_LOGGERS: Final = frozenset({"parser"})  # argparse in the mock CLI: parser.error(...)
-_STDLIB: Final = frozenset({"logging.getLogger", *(f"logging.{m}" for m in _METHODS)})
+# Names that mean logging whatever the receiver; error/exception/critical/log do not.
+_UNAMBIGUOUS: Final = frozenset({"debug", "info", "warning"})
+_STDLIB: Final = frozenset(
+    {
+        "logging.getLogger",
+        "logging.shutdown",
+        *(f"logging.{m}" for m in ("debug", "info", "warning", "error", "exception", "critical")),
+        "logging.log",
+    }
+)
 _ACTION: Final = re.compile(r"[a-z0-9_.]{1,64}")
 _NOT_FIELDS: Final = frozenset({"exc"})  # Logger.error(exc=True) attaches the traceback
 _OBSERVABILITY: Final = "payments.observability"
 
 
-def log_calls(tree: ast.AST) -> list[ast.Call]:
+def _receiver(call: ast.Call) -> str | None:
+    return ast.unparse(call.func.value) if isinstance(call.func, ast.Attribute) else None
+
+
+def log_calls(tree: ast.AST, receivers: set[str]) -> list[ast.Call]:
+    """Every method call on an expression that holds a payments ``Logger``."""
+    return [call for call in calls(tree) if _receiver(call) in receivers]
+
+
+def unrecognised_calls(tree: ast.AST, receivers: set[str]) -> list[ast.Call]:
+    """``x.info(...)`` and the like on something not known to be a payments ``Logger``."""
     return [
         call
         for call in calls(tree)
         if isinstance(call.func, ast.Attribute)
-        and call.func.attr in _METHODS
-        and ast.unparse(call.func.value) not in NOT_LOGGERS
+        and call.func.attr in _UNAMBIGUOUS
+        and _receiver(call) not in receivers
     ]
 
 
@@ -114,28 +134,22 @@ def imports_logger(tree: ast.AST) -> bool:
 
 
 def coverage_problems(tree: ast.AST) -> list[str]:
-    """Where the scan would be blind: a logger it does not know or a call it does not read.
+    """Where the scan would be blind: a logger it does not know or does not see used.
 
     * a module that imports the logger from observability holds it somewhere visible;
-    * a module that holds a logger calls it at least once, and every such call is scanned;
-    * every method called on a logger is one the scan reads.
+    * a module that holds a logger calls it at least once;
+    * no ``debug``/``info``/``warning`` call goes to a receiver the scan does not know.
     """
     receivers = logger_receivers(tree)
-    scanned = {id(call) for call in log_calls(tree)}
     problems: list[str] = []
     if imports_logger(tree) and not receivers:
         problems.append("imports the logger but no receiver of it is recognised")
-    on_logger = [
-        call
-        for call in calls(tree)
-        if isinstance(call.func, ast.Attribute) and ast.unparse(call.func.value) in receivers
-    ]
-    if receivers and not on_logger:
+    if receivers and not log_calls(tree, receivers):
         problems.append(f"holds a logger ({', '.join(sorted(receivers))}) but never calls it")
     problems.extend(
-        f"line {call.lineno}: {ast.unparse(call.func)}() is not scanned"
-        for call in on_logger
-        if id(call) not in scanned
+        f"line {call.lineno}: {ast.unparse(call.func)}() goes to something not recognised "
+        "as a payments Logger"
+        for call in unrecognised_calls(tree, receivers)
     )
     return problems
 
@@ -165,14 +179,19 @@ def service_files() -> list[Path]:
 
 @pytest.mark.case("SEC-08")
 def test_service_log_calls_use_allowed_fields_only() -> None:
-    problems = [
-        f"{relative(path)}:{call.lineno}: {problem}"
-        for path in service_files()
-        for call in log_calls(parse(path))
-        for problem in call_problems_static(call)
-    ]
+    problems: list[str] = []
+    seen = 0
+    for path in service_files():
+        tree = parse(path)
+        for call in log_calls(tree, logger_receivers(tree)):
+            seen += 1
+            problems.extend(
+                f"{relative(path)}:{call.lineno}: {problem}"
+                for problem in call_problems_static(call)
+            )
 
     assert problems == []
+    assert seen  # the coverage test below proves no logger is missing
 
 
 @pytest.mark.case("SEC-08")
@@ -199,6 +218,9 @@ def test_service_logs_only_through_observability() -> None:
     assert found == []
 
 
+_RECEIVERS: Final = {"log", "logger", "self._log"}
+
+
 @pytest.mark.case("SEC-08")
 @pytest.mark.parametrize(
     ("source", "expected"),
@@ -218,8 +240,9 @@ def test_service_logs_only_through_observability() -> None:
         ("self._log.warning('x', url=u)", ["fields outside the allowlist ['url']"]),
         ("logger.exception('x')", ["exception() is not part of payments.observability.Logger"]),
         ("log.critical('x')", ["critical() is not part of payments.observability.Logger"]),
+        ("log.msg('x')", ["msg() is not part of payments.observability.Logger"]),
         (
-            "logging.log(20, 'x', body=b)",
+            "log.log(20, 'x', body=b)",
             [
                 "action 20 is not a safe token",
                 "log() is not part of payments.observability.Logger",
@@ -229,22 +252,28 @@ def test_service_logs_only_through_observability() -> None:
     ],
 )
 def test_static_check(source: str, expected: list[str]) -> None:
-    [call] = log_calls(ast.parse(source))
+    [call] = log_calls(ast.parse(source), _RECEIVERS)
 
     assert call_problems_static(call) == expected
 
 
-def test_every_receiver_but_known_non_loggers_is_scanned() -> None:
+def test_only_logger_receivers_are_checked() -> None:
     source = (
+        "task.exception()\n"
+        "future.exception()\n"
+        "math.log(2)\n"
         "parser.error('bad option')\n"
         "self._log.info('x')\n"
         "self.sinks[0].warning('x')\n"
-        "log.info('x')\n"
+        "console.info('x')\n"
+        "log.error('x')\n"
         "items.log\n"
         "print('x')\n"
     )
+    tree = ast.parse(source)
 
-    assert [call.lineno for call in log_calls(ast.parse(source))] == [2, 3, 4]
+    assert [call.lineno for call in log_calls(tree, _RECEIVERS)] == [5, 8]
+    assert [call.lineno for call in unrecognised_calls(tree, _RECEIVERS)] == [6, 7]
 
 
 def test_logger_receivers() -> None:
@@ -294,10 +323,17 @@ def test_logger_receivers() -> None:
             "from payments.observability import get_logger\nlog = get_logger('a')\n",
             ["holds a logger (get_logger('a'), log) but never calls it"],
         ),
-        ("log = get_logger('a')\nlog.msg('x')\n", ["line 2: log.msg() is not scanned"]),
-        ("import argparse\nparser = argparse.ArgumentParser()\nparser.error('x')\n", []),
+        (
+            "log = get_logger('a')\nlog.info('x')\nconsole.info('y')\n",
+            ["line 3: console.info() goes to something not recognised as a payments Logger"],
+        ),
+        (
+            "import math\nimport argparse\nparser = argparse.ArgumentParser()\n"
+            "parser.error('x')\ntask.exception()\nfuture.exception()\nmath.log(2)\n",
+            [],
+        ),
     ],
-    ids=["clean", "unrecognised", "never-called", "unscanned-method", "no-logger"],
+    ids=["clean", "unrecognised", "never-called", "unknown-receiver", "no-logger"],
 )
 def test_scan_blind_spots(source: str, expected: list[str]) -> None:
     assert coverage_problems(ast.parse(source)) == expected
@@ -311,6 +347,7 @@ def test_scan_blind_spots(source: str, expected: list[str]) -> None:
         ("from logging import getLogger\n", [(1, "from logging import")]),
         ("x = logging.getLogger(__name__)\n", [(1, "logging.getLogger")]),
         ("logging.warning('x')\n", [(1, "logging.warning")]),
+        ("logging.shutdown()\n", [(1, "logging.shutdown")]),
         ("from payments.observability import get_logger\nlog = get_logger('a')\n", []),
         ("logging_level = 1\n", []),
     ],
