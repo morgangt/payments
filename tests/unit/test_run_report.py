@@ -875,7 +875,7 @@ E2E_HOST_SETTLED: dict[str, Any] = {
                 "p50_seconds": 1.234,
                 "p95_seconds": 3.456,
             },
-            "created_to_last_delivery_seconds": 12.3,
+            "settle_span_seconds": 12.3,
             "dead_letter_rows": 0,
             "deadline_seconds": 300,
             "delivered": 50,
@@ -951,7 +951,7 @@ def test_names_that_could_carry_data_are_refused(name: str) -> None:
     [
         "p50_seconds",
         "p999",
-        "created_to_last_delivery_seconds",
+        "settle_span_seconds",
         "succeeded/delivered",
         "dead_letter",
     ],
