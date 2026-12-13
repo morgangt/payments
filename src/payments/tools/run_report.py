@@ -30,14 +30,22 @@ ID ``unknown``. Without ``QA_IMAGES`` the images are ``unknown``; malformed entr
       }
     }
 
-Every top-level key is optional, no other key is allowed. Inside a scenario a field name is
-lowercase (``[a-z][a-z0-9_/]*``, at most 64 characters) and a value is ``null``, a boolean, a
-finite number below 10^12 in magnitude (no card-length digit strings), a case ID
-(``OPS-12``), a lowercase word (``succeeded`` or ``failed/declined``), a list of up to 100 such
-scalars, or an object of the same kind (three levels at most). Free text, identifiers, URLs,
-keys, e-mail addresses and anything else fail the check: the field is left out of the report and
-named in ``problems`` by its path (an unacceptable field name is replaced with its position),
-and the run does not pass, because the file itself is published with the artifacts.
+Every top-level key is optional, no other key is allowed. Inside a scenario:
+
+* a field name is one or two lowercase parts joined by ``/`` (``p95_seconds``,
+  ``succeeded/delivered``), each ``[a-z][a-z0-9_]*`` of at most 32 characters, with no run of
+  4 or more digits, no run of 8 or more hex characters (``[0-9a-f]``) and no URL or host part
+  (``http``, ``www``, ``com``, ...): so no card numbers, hex keys or addresses;
+* a value is ``null``, a boolean, an integer below 10^9 in magnitude, a float below 10^6 with
+  at most three decimals (seconds rounded to milliseconds), a case ID (``OPS-12``), a status
+  word of the service or a test outcome (``succeeded``, ``not_ready``, ``passed``; two of them
+  joined by ``/``), a list of up to 100 such scalars, or an object of the same kind (three
+  levels at most).
+
+Free text, identifiers, URLs, keys, e-mail addresses and anything else fail the check: the field
+is left out of the report and named in ``problems`` by its path (an unacceptable field name is
+replaced with its position; at most 50 problems are listed), and the run fails, because the file
+itself is published with the artifacts.
 """
 
 from __future__ import annotations
@@ -51,9 +59,10 @@ import stat
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeIs
 
-from payments.tools.cases_report import TIERS, tier_rank
+from payments.domain.constants import FailureCode, PaymentStatus, WebhookStatus
+from payments.tools.cases_report import TIERS, ReportError, tier_rank, validate_run_id
 
 SUMMARY_JSON: Final = "summary.json"
 SUMMARY_MD: Final = "summary.md"
@@ -98,10 +107,23 @@ _TIME_RE: Final = re.compile(
 )
 _MODE_RE: Final = re.compile(r"qa|host")
 _MACHINE_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,15}")  # platform.machine()
-_FIELD_RE: Final = re.compile(r"[a-z][a-z0-9_/]{0,63}")
+_NAME_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,31}(?:/[a-z][a-z0-9_]{0,31})?")
+_DIGITS_RE: Final = re.compile(r"[0-9]{4,}")
+_HEX_RE: Final = re.compile(r"[0-9a-f]{8,}")
+_HOST_PARTS: Final = frozenset({"http", "https", "www", "mailto", "com", "net", "org", "ru", "io"})
 _CASE_RE: Final = re.compile(r"[A-Z]{2,4}-\d{2}")
-_WORD_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,31}(?:/[a-z][a-z0-9_]{0,31})?")
-_MAX_NUMBER: Final = 10**12
+_WORDS: Final = frozenset(
+    {
+        *(status.value for status in PaymentStatus),
+        *(code.value for code in FailureCode),
+        *(status.value for status in WebhookStatus),
+        *("passed", "failed", "skipped", "error", "timeout"),
+    }
+)
+_MAX_INT: Final = 10**9
+_MAX_FLOAT: Final = 10.0**6
+_MAX_PROBLEMS: Final = 50
+_HASH_RE: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_LIST: Final = 100
 _MAX_DEPTH: Final = 3
 _MAX_E2E_BYTES: Final = 1 << 20
@@ -175,13 +197,13 @@ class _Check:
         if value is None or isinstance(value, bool):
             return True
         if isinstance(value, int):
-            return self._expect(abs(value) < _MAX_NUMBER, path, "number out of range")
+            return self._expect(abs(value) < _MAX_INT, path, "number out of range")
         if isinstance(value, float):
-            ok = math.isfinite(value) and abs(value) < _MAX_NUMBER
-            return self._expect(ok, path, "number out of range")
+            ok = math.isfinite(value) and abs(value) < _MAX_FLOAT and round(value, 3) == value
+            return self._expect(ok, path, "number out of range or too precise")
         if isinstance(value, str):
-            ok = bool(_CASE_RE.fullmatch(value) or _WORD_RE.fullmatch(value))
-            return self._expect(ok, path, "text is not allowed, only case IDs and words")
+            ok = bool(_CASE_RE.fullmatch(value)) or _status_words(value)
+            return self._expect(ok, path, "text is not allowed, only case IDs and status words")
         return self._expect(False, path, "unsupported value")
 
     def value(self, value: object, path: str, depth: int) -> tuple[bool, object]:
@@ -199,7 +221,7 @@ class _Check:
     def fields(self, data: Mapping[object, object], path: str, depth: int) -> dict[str, object]:
         kept: dict[str, object] = {}
         for position, (key, value) in enumerate(data.items()):
-            if not (isinstance(key, str) and _FIELD_RE.fullmatch(key)):
+            if not safe_name(key):
                 self._expect(False, f"{path}.<field {position + 1}>", "field name is not allowed")
                 continue
             ok, clean = self.value(value, f"{path}.{key}", depth)
@@ -211,6 +233,22 @@ class _Check:
         if not condition:
             self.problems.append(f"{path}: {reason}")
         return condition
+
+
+def safe_name(name: object) -> TypeIs[str]:
+    """Whether ``name`` may be a field or scenario name of the E2E summary."""
+    return (
+        isinstance(name, str)
+        and _NAME_RE.fullmatch(name) is not None
+        and _DIGITS_RE.search(name) is None
+        and _HEX_RE.search(name) is None
+        and _HOST_PARTS.isdisjoint(re.split(r"[_/]", name))
+    )
+
+
+def _status_words(value: str) -> bool:
+    parts = value.split("/")
+    return len(parts) <= 2 and all(part in _WORDS for part in parts)
 
 
 def check_e2e_summary(data: object) -> tuple[dict[str, Any], list[str]]:
@@ -272,7 +310,7 @@ def _host(host: object, check: _Check) -> dict[str, Any]:
 
 def _scenarios(scenarios: Mapping[object, object], check: _Check) -> Iterator[tuple[str, Any]]:
     for position, (name, fields) in enumerate(scenarios.items()):
-        if not (isinstance(name, str) and _FIELD_RE.fullmatch(name)):
+        if not safe_name(name):
             check.problems.append(f"$.scenarios.<field {position + 1}>: name is not allowed")
         elif not isinstance(fields, dict):
             check.problems.append(f"$.scenarios.{name}: not an object")
@@ -285,10 +323,14 @@ class _Unreadable(Exception):
 
 
 def _load(path: Path) -> object:
-    if path.is_symlink() or not path.is_file():
-        raise _Unreadable("not a regular file")
     try:
-        raw = path.read_bytes()
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise _Unreadable("not a regular file")
+        if info.st_size > _MAX_E2E_BYTES:
+            raise _Unreadable("larger than 1 MiB")
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_E2E_BYTES + 1)  # it may have grown since
     except OSError as exc:
         raise _Unreadable(exc.__class__.__name__) from None
     if len(raw) > _MAX_E2E_BYTES:
@@ -314,6 +356,9 @@ def e2e_section(artifacts: Path) -> dict[str, Any]:
     except _Unreadable as exc:
         return section | {"status": "rejected", "problems": [f"$: {exc}"], "summary": None}
     summary, problems = check_e2e_summary(data)
+    if len(problems) > _MAX_PROBLEMS:
+        hidden = len(problems) - _MAX_PROBLEMS
+        problems = [*problems[:_MAX_PROBLEMS], f"... and {hidden} more"]
     return section | {
         "status": "rejected" if problems else "valid",
         "problems": problems,
@@ -341,7 +386,7 @@ def list_artifacts(artifacts: Path) -> list[dict[str, Any]]:
     listed: list[dict[str, Any]] = []
 
     def unreadable(exc: OSError) -> None:
-        name = Path(str(exc.filename)).relative_to(artifacts).as_posix()
+        name = _relative(Path(str(exc.filename)), artifacts)
         listed.append(_entry(name, "directory") | {"error": exc.__class__.__name__})
 
     for directory, dirs, names in os.walk(artifacts, onerror=unreadable):
@@ -352,12 +397,17 @@ def list_artifacts(artifacts: Path) -> list[dict[str, Any]]:
     return sorted((item for item in listed if item["path"] not in skip), key=lambda i: i["path"])
 
 
+def _relative(path: Path, artifacts: Path) -> str:
+    """``path`` relative to ``artifacts``; bytes that are not UTF-8 become ``\\xNN``."""
+    return os.fsencode(path.relative_to(artifacts).as_posix()).decode("utf-8", "backslashreplace")
+
+
 def _entry(path: str, kind: str) -> dict[str, Any]:
     return {"path": path, "type": kind, "bytes": None, "sha256": None}
 
 
 def _describe(path: Path, artifacts: Path) -> dict[str, Any]:
-    entry = _entry(path.relative_to(artifacts).as_posix(), "file")
+    entry = _entry(_relative(path, artifacts), "file")
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
@@ -420,18 +470,21 @@ def build(
     listed = list_artifacts(artifacts)
     reports = _reports(listed, tier)
     e2e = e2e_section(artifacts)
-    commit = manifest.get("commit")
-    inputs = manifest.get("inputs")
-    started = manifest.get("started_at")
+    passed = qa_summary.get("passed") is True and e2e["status"] != "rejected"
+    failed = e2e["status"] == "rejected" or any(
+        item.get("exit_code") != 0 or item.get("interrupted") is not False for item in invocations
+    )
     return {
         "report_version": REPORT_VERSION,
-        "run_id": manifest.get("run_id"),
-        "commit": commit if isinstance(commit, str) and COMMIT_RE.fullmatch(commit) else UNKNOWN,
-        "inputs_hash": inputs if isinstance(inputs, str) else UNKNOWN,
+        "run_id": _run_id(manifest.get("run_id")),
+        "commit": _checked(manifest.get("commit"), COMMIT_RE),
+        "inputs_hash": _checked(manifest.get("inputs"), _HASH_RE),
         "tier": tier,
-        "started_at": started if isinstance(started, str) else UNKNOWN,
+        "started_at": _checked(manifest.get("started_at"), _TIME_RE),
         "finished_at": finished_at,
-        "passed": qa_summary.get("passed") is True and e2e["status"] != "rejected",
+        # ``in progress``: nothing failed yet, but no coverage gate ran after the last suite.
+        "result": "passed" if passed else "failed" if failed else "in progress",
+        "passed": passed,
         "complete": all(report["status"] != "missing" for report in reports),
         "images": restore_images(manifest.get("images")),
         "steps": _latest_steps(invocations),
@@ -441,6 +494,17 @@ def build(
     }
 
 
+def _checked(value: object, pattern: re.Pattern[str]) -> str:
+    return value if isinstance(value, str) and pattern.fullmatch(value) else UNKNOWN
+
+
+def _run_id(value: object) -> str:
+    try:
+        return validate_run_id(value)
+    except ReportError:
+        return UNKNOWN
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
     """A short human-readable view of ``summary.json``."""
     missing = [item["path"] for item in report["reports"] if item["status"] == "missing"]
@@ -448,7 +512,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines = [
         f"# QA run {report['run_id']}",
         "",
-        f"- Result: {'passed' if report['passed'] else 'FAILED'}",
+        f"- Result: {report['result'].replace('failed', 'FAILED')}",
         f"- Reports: {'complete' if report['complete'] else 'missing ' + ', '.join(missing)}",
         f"- Commit: {report['commit']}",
         f"- Inputs hash: {report['inputs_hash']}",

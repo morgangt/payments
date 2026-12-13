@@ -270,19 +270,36 @@ def test_non_string_keys_are_refused() -> None:
 @pytest.mark.parametrize(
     ("value", "reason"),
     [
-        (10**12, "number out of range"),
-        (-(10**12), "number out of range"),
-        (1e12, "number out of range"),
-        (float("nan"), "number out of range"),
-        (float("inf"), "number out of range"),
-        ("Text", "text is not allowed, only case IDs and words"),
-        ("ops-12", "text is not allowed, only case IDs and words"),
-        ("OPS-123", "text is not allowed, only case IDs and words"),
-        ("a" * 33, "text is not allowed, only case IDs and words"),
+        (10**9, "number out of range"),
+        (-(10**9), "number out of range"),
+        (4111111111111111, "number out of range"),
+        (10**9 - 1, None),
+        (1e6, "number out of range or too precise"),
+        (4111111111.111111, "number out of range or too precise"),
+        (411.1111111, "number out of range or too precise"),
+        (999999.999, None),
+        (1.234, None),
+        (float("nan"), "number out of range or too precise"),
+        (float("inf"), "number out of range or too precise"),
+        ("Text", "text is not allowed, only case IDs and status words"),
+        ("ops-12", "text is not allowed, only case IDs and status words"),
+        ("OPS-123", "text is not allowed, only case IDs and status words"),
+        ("a" * 33, "text is not allowed, only case IDs and status words"),
+        (
+            "words",
+            "text is not allowed, only case IDs and status words",
+        ),  # a lowercase word, but not a status
+        ("user_at_example_com", "text is not allowed, only case IDs and status words"),
+        ("a1111111111111111111111111111111", "text is not allowed, only case IDs and status words"),
+        (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "text is not allowed, only case IDs and status words",
+        ),
         ("failed/declined", None),
-        ("failed/declined/x", "text is not allowed, only case IDs and words"),
-        ("", "text is not allowed, only case IDs and words"),
-        (10**12 - 1, None),
+        ("pending/not_ready", None),
+        ("passed", None),
+        ("failed/declined/failed", "text is not allowed, only case IDs and status words"),
+        ("", "text is not allowed, only case IDs and status words"),
         (-0.5, None),
         (False, None),
         (None, None),
@@ -411,7 +428,7 @@ def test_e2e_section_valid_and_rejected(tmp_path: Path) -> None:
     assert section["status"] == "rejected"
     assert section["summary"] == {"scenarios": {"load_sanity": {"case": "OPS-12"}}}
     assert section["problems"] == [
-        "$.scenarios.load_sanity.url: text is not allowed, only case IDs and words"
+        "$.scenarios.load_sanity.url: text is not allowed, only case IDs and status words"
     ]
 
 
@@ -458,11 +475,37 @@ def test_e2e_section_is_not_followed_through_a_link_or_into_a_directory(tmp_path
 def test_e2e_section_read_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_e2e(tmp_path, "{}")
 
-    def read_bytes(path: Path) -> bytes:
+    def denied(path: Path, *args: Any, **kwargs: Any) -> Any:
         raise PermissionError(path)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", denied)
     assert e2e_section(tmp_path)["problems"] == ["$: PermissionError"]
+
+
+def test_e2e_section_that_grew_after_the_size_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_e2e(tmp_path, " " * (1 << 20) + "{}")
+    lstat = Path.lstat
+
+    def small(path: Path) -> os.stat_result:
+        info = list(lstat(path))
+        info[6] = 2  # st_size as it was a moment ago
+        return os.stat_result(info)
+
+    monkeypatch.setattr(Path, "lstat", small)
+    assert e2e_section(tmp_path)["problems"] == ["$: larger than 1 MiB"]
+
+
+def test_e2e_problems_are_capped(tmp_path: Path) -> None:
+    bad = {"scenarios": {"s": {f"field_{n}": "free text" for n in range(60)}}}
+    _write_e2e(tmp_path, json.dumps(bad))
+    problems = e2e_section(tmp_path)["problems"]
+    assert len(problems) == 51
+    assert (
+        problems[0] == "$.scenarios.s.field_0: text is not allowed, only case IDs and status words"
+    )
+    assert problems[-1] == "... and 10 more"
 
 
 # --- artifacts ------------------------------------------------------------------------------
@@ -609,6 +652,7 @@ def test_report_of_a_complete_run(tmp_path: Path) -> None:
         "tier": "P0",
         "started_at": "2026-12-13T11:00:00+00:00",
         "finished_at": FINISHED,
+        "result": "passed",
         "passed": True,
         "complete": True,
         "images": {
@@ -807,3 +851,189 @@ def test_write_leaves_both_files_and_never_lists_itself(tmp_path: Path) -> None:
     assert json.loads((tmp_path / SUMMARY_JSON).read_text(encoding="utf-8")) == second
     assert (tmp_path / SUMMARY_MD).read_text(encoding="utf-8") == render_markdown(second)
     assert [item["path"] for item in second["artifacts"]] == ["cases.json"]
+
+
+# --- review follow-ups: names, real E2E summaries, manifest values, file names --------------
+
+HEX_SECRET = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+# What the E2E suite (tests/e2e/summary.py) writes: a host run where every payment settled, and
+# a run in the qa container where the wait for OPS-12 ran out.
+E2E_HOST_SETTLED: dict[str, Any] = {
+    "finished_at": "2026-12-13T11:20:41+00:00",
+    "host": {"cpus": 2, "machine": "x86_64"},
+    "mode": "host",
+    "project": "e2e-0a1b2c3d",
+    "scenarios": {
+        "cold_start": {"case": "OPS-01", "seconds": 95.3},
+        "database_outage": {"case": "OPS-06", "ready_after_restart_seconds": 4.2},
+        "load_sanity": {
+            "burst_seconds": 0.84,
+            "case": "OPS-12",
+            "created_to_delivered": {
+                "count": 50,
+                "max_seconds": 4.012,
+                "p50_seconds": 1.234,
+                "p95_seconds": 3.456,
+            },
+            "created_to_last_delivery_seconds": 12.3,
+            "dead_letter_rows": 0,
+            "deadline_seconds": 300,
+            "delivered": 50,
+            "dlq_messages": 0,
+            "outcomes": {"failed": 5, "succeeded": 45},
+            "payments": 50,
+            "settled": True,
+            "unhandled_work_rows": 0,
+        },
+    },
+    "started_at": "2026-12-13T11:02:10+00:00",
+}
+E2E_QA_UNSETTLED: dict[str, Any] = {
+    "finished_at": "2026-12-13T11:20:41+00:00",
+    "host": {"cpus": 4, "machine": "aarch64"},
+    "mode": "qa",
+    "project": "",
+    "scenarios": {
+        "load_sanity": {
+            "case": "OPS-12",
+            "payments": 50,
+            "settled": False,
+            "states": {
+                "failed/dead_letter": 1,
+                "failed/retry": 2,
+                "pending/not_ready": 3,
+                "succeeded/delivered": 40,
+                "succeeded/scheduled": 4,
+            },
+        }
+    },
+    "started_at": "2026-12-13T11:02:10+00:00",
+}
+
+
+@pytest.mark.parametrize("data", [E2E_HOST_SETTLED, E2E_QA_UNSETTLED], ids=["settled", "unsettled"])
+def test_summaries_of_the_e2e_suite_pass(data: dict[str, Any]) -> None:
+    assert check_e2e_summary(data) == (data, [])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        HEX_SECRET,  # generated keys are token_bytes(32).hex()
+        "deadbeef",
+        "key_0123abcd",
+        "x4111111111111111",
+        "x4111111111111111/y4111",
+        "a1111111111111111111111111111111",
+        "card_4111",
+        "user_at_example_com",
+        "webhook_mock/www",
+        "https_host",
+        "a" * 33,
+        "a/b/c",
+        "Upper",
+        "",
+    ],
+)
+def test_names_that_could_carry_data_are_refused(name: str) -> None:
+    candidate: object = name
+    assert not run_report.safe_name(candidate)
+    data = {"scenarios": {"s": {name: 1}, name: {}}}
+    kept, problems = check_e2e_summary(data)
+    assert kept == {"scenarios": {"s": {}}}
+    assert len(problems) == 2
+    if name:
+        assert name not in json.dumps([kept, problems])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "p50_seconds",
+        "p999",
+        "created_to_last_delivery_seconds",
+        "succeeded/delivered",
+        "dead_letter",
+    ],
+)
+def test_names_of_measurements_are_fine(name: str) -> None:
+    assert run_report.safe_name(name)
+
+
+def test_hex_secret_as_a_value_is_refused() -> None:
+    data = {"scenarios": {"s": {"key": HEX_SECRET, "n": [HEX_SECRET]}}}
+    kept, problems = check_e2e_summary(data)
+    assert kept == {"scenarios": {"s": {"n": []}}}
+    assert len(problems) == 2
+    assert HEX_SECRET not in json.dumps([kept, problems])
+
+
+@pytest.mark.parametrize(
+    ("changes", "field"),
+    [
+        ({"run_id": "../x"}, "run_id"),
+        ({"run_id": None}, "run_id"),
+        ({"inputs": "f" * 63}, "inputs_hash"),
+        ({"inputs": "F" * 64}, "inputs_hash"),
+        ({"started_at": "yesterday"}, "started_at"),
+        ({"commit": "abc"}, "commit"),
+    ],
+)
+def test_manifest_values_are_checked_before_they_are_shown(
+    tmp_path: Path, changes: dict[str, Any], field: str
+) -> None:
+    report = build(
+        artifacts=tmp_path,
+        manifest=_manifest(**changes),
+        qa_summary=_qa_summary(),
+        finished_at=FINISHED,
+    )
+    assert report[field] == UNKNOWN
+    assert "../x" not in render_markdown(report)
+
+
+@pytest.mark.parametrize(
+    ("invocations", "qa_passed", "e2e", "result"),
+    [
+        ([], False, None, "in progress"),
+        ([{"exit_code": 0, "interrupted": False}], False, None, "in progress"),
+        ([{"exit_code": 0, "interrupted": False}], True, None, "passed"),
+        ([{"exit_code": 1, "interrupted": False}], False, None, "failed"),
+        ([{"exit_code": 130, "interrupted": True}], False, None, "failed"),
+        ([{"exit_code": 0, "interrupted": False}], True, {"mode": "ci"}, "failed"),
+    ],
+)
+def test_result_tells_a_run_in_progress_from_a_failed_one(
+    tmp_path: Path,
+    invocations: list[dict[str, Any]],
+    qa_passed: bool,
+    e2e: object,
+    result: str,
+) -> None:
+    if e2e is not None:
+        (tmp_path / E2E_SUMMARY).write_text(json.dumps(e2e), encoding="utf-8")
+    report = build(
+        artifacts=tmp_path,
+        manifest=_manifest(),
+        qa_summary=_qa_summary(*invocations, passed=qa_passed),
+        finished_at=FINISHED,
+    )
+    assert report["result"] == result
+    line = {"passed": "passed", "failed": "FAILED", "in progress": "in progress"}[result]
+    assert f"- Result: {line}\n" in render_markdown(report)
+
+
+def test_file_names_that_are_not_utf8_are_escaped(tmp_path: Path) -> None:
+    directory = os.fsencode(tmp_path)
+    with open(os.path.join(directory, b"bad\xff.log"), "wb") as stream:  # noqa: PTH123, PTH118
+        stream.write(b"x")
+    os.mkdir(os.path.join(directory, b"dir\xfe"))  # noqa: PTH102, PTH118
+    os.symlink(b"nowhere", os.path.join(directory, b"dir\xfe", b"link\xfd"))  # noqa: PTH118, PTH211
+    report = write(
+        artifacts=tmp_path, manifest=_manifest(), qa_summary=_qa_summary(), finished_at=FINISHED
+    )
+    assert [item["path"] for item in report["artifacts"]] == [
+        "bad\\xff.log",
+        "dir\\xfe/link\\xfd",
+    ]
+    assert json.loads((tmp_path / SUMMARY_JSON).read_text(encoding="utf-8")) == report
