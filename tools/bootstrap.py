@@ -5,12 +5,14 @@ Runs in a container with ``network_mode: none`` where only the secrets directory
     python tools/bootstrap.py --dir /secrets                  # .secrets/ for compose.yaml
     python tools/bootstrap.py --dir /secrets --profile test   # .secrets-test/ for compose.test.yaml
 
-The directory and profile may also come from ``SECRETS_DIR`` and ``SECRETS_PROFILE``.
+The directory (absolute) and profile may also come from ``SECRETS_DIR`` and
+``SECRETS_PROFILE``; an empty variable counts as unset.
 
 Every secret is 32 bytes from the OS CSPRNG written as 64 lowercase hex characters without a
 trailing newline, one file per secret, mode 0600. Missing files are created; existing files are
 never rewritten, only validated (readers strip trailing whitespace, so a stray newline is fine).
-The run fails when a file is malformed or two secrets are equal: in particular the API key and
+The run fails when a file is malformed or open to group/others, when the directory is writable
+by group/others, or when two secrets are equal: in particular the API key and
 the webhook signing key, which no runtime container can compare (§8.2). Values never reach the
 output; the summary names files only. Pure standard library, so the image needs only Python.
 """
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hmac
 import os
 import re
@@ -54,6 +57,8 @@ TEST_SECRETS: Final = (*LOCAL_SECRETS, "db_test_password", "amqp_test_password")
 PROFILES: Final[Mapping[str, tuple[str, ...]]] = {"local": LOCAL_SECRETS, "test": TEST_SECRETS}
 
 _HEX_RE: Final = re.compile(rb"[0-9a-fA-F]{64}")
+_GROUP_OTHER: Final = 0o077
+_GROUP_OTHER_WRITE: Final = stat.S_IWGRP | stat.S_IWOTH
 
 
 class BootstrapError(Exception):
@@ -91,13 +96,20 @@ def parse_secret(raw: bytes) -> bytes | None:
 def _prepare_directory(directory: Path) -> None:
     """Create the secrets directory with mode 0700 if it is missing.
 
-    An existing directory (usually a bind mount) is left exactly as it is.
+    An existing directory (usually a bind mount) is never changed, but one that group or
+    others can write to is refused: they could plant or swap secret files.
     """
     try:
         directory.mkdir(mode=DIR_MODE, parents=True)
     except FileExistsError:
         if not directory.is_dir():
             raise BootstrapError(f"{directory} exists and is not a directory") from None
+        mode = stat.S_IMODE(directory.stat().st_mode)
+        if mode & _GROUP_OTHER_WRITE:
+            raise BootstrapError(
+                f"{directory} is writable by group or others (mode {mode:04o}); "
+                "restrict it, for example to 0700"
+            ) from None
         return
     directory.chmod(DIR_MODE)  # mkdir's mode is filtered through the umask
 
@@ -105,17 +117,43 @@ def _prepare_directory(directory: Path) -> None:
 def _read_existing(path: Path) -> bytes | None:
     """Content of an existing secret file (at most ``MAX_FILE_BYTES + 1`` bytes) or ``None``.
 
-    Symlinks, directories and other non-regular entries are refused, never followed.
+    Symlinks, directories, FIFOs and other non-regular entries are refused, never followed;
+    the type is checked on the opened descriptor, so nothing can be swapped in between, and
+    ``O_NONBLOCK`` keeps a FIFO from blocking the open. Files readable or writable by group
+    or others are refused as well: the secret may already have leaked, so it is not kept.
     """
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode):
-        raise BootstrapError(f"{path.name}: exists but is not a regular file")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read(MAX_FILE_BYTES + 1)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:  # O_NOFOLLOW hit a symlink
+            raise BootstrapError(f"{path.name}: exists but is not a regular file") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BootstrapError(f"{path.name}: exists but is not a regular file")
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & _GROUP_OTHER:
+            raise BootstrapError(
+                f"{path.name}: permissions {mode:04o} give group or others access; "
+                "expected 0600 or 0400. The file is not rewritten: check whether the "
+                "secret leaked, then chmod 600 it or remove it to regenerate"
+            )
+        return _read_at_most(fd, MAX_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+
+
+def _read_at_most(fd: int, limit: int) -> bytes:
+    data = bytearray()
+    while len(data) < limit:
+        chunk = os.read(fd, limit - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return bytes(data)
 
 
 def _load(directory: Path, names: Sequence[str]) -> dict[str, bytes]:
@@ -213,8 +251,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dir",
-        default=os.environ.get(DIR_ENV, DEFAULT_DIR),
-        help=f"secrets directory (env {DIR_ENV}, default {DEFAULT_DIR})",
+        default=os.environ.get(DIR_ENV) or DEFAULT_DIR,  # an empty variable counts as unset
+        help=f"absolute path of the secrets directory (env {DIR_ENV}, default {DEFAULT_DIR})",
     )
     parser.add_argument(
         "--profile",
@@ -231,6 +269,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.profile not in PROFILES:  # a default from the environment skips ``choices``
         parser.error(f"unknown profile {args.profile!r}; choose from {', '.join(PROFILES)}")
+    if not args.dir or not Path(args.dir).is_absolute():  # never fall back to the cwd
+        parser.error(f"--dir must be an absolute path, got {args.dir!r}")
     directory = Path(args.dir)
     try:
         results = bootstrap(directory, PROFILES[args.profile])

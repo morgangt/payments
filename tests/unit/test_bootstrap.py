@@ -22,6 +22,16 @@ def _hex(byte: int) -> str:
     return f"{byte:02x}" * 32
 
 
+def _mkdir(directory: Path, mode: int = 0o700) -> None:
+    directory.mkdir(parents=True)
+    directory.chmod(mode)
+
+
+def _put(path: Path, content: bytes | str, mode: int = 0o600) -> None:
+    path.write_bytes(content.encode() if isinstance(content, str) else content)
+    path.chmod(mode)
+
+
 def _contents(directory: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in sorted(directory.iterdir())}
 
@@ -138,13 +148,25 @@ def test_modes_do_not_depend_on_umask(tmp_path: Path, capsys: pytest.CaptureFixt
     assert stat.S_IMODE((tmp_path / "secrets" / "api_key").stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("mode", [0o700, 0o711, 0o750, 0o755], ids=oct)
 def test_existing_directory_mode_left_alone(
-    secrets_dir: Path, capsys: pytest.CaptureFixture[str]
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], mode: int
 ) -> None:
-    secrets_dir.mkdir()
-    secrets_dir.chmod(0o750)
+    _mkdir(secrets_dir, mode)
     assert _run(secrets_dir, capsys)[0] == 0
-    assert stat.S_IMODE(secrets_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(secrets_dir.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o720, 0o702, 0o777, 0o1777], ids=oct)
+def test_directory_writable_by_others_is_refused(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], mode: int
+) -> None:
+    _mkdir(secrets_dir, mode)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert f"{secrets_dir} is writable by group or others (mode {mode:04o})" in output
+    assert list(secrets_dir.iterdir()) == []
+    assert stat.S_IMODE(secrets_dir.stat().st_mode) == mode
 
 
 # --- idempotency and no overwrite --------------------------------------------------------
@@ -178,25 +200,43 @@ def test_test_profile_after_local_only_adds_missing(
 
 
 @pytest.mark.case("SEC-09", "OPS-01")
+@pytest.mark.parametrize("mode", [0o600, 0o400], ids=oct)
 def test_existing_valid_file_is_never_rewritten(
-    secrets_dir: Path, capsys: pytest.CaptureFixture[str]
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], mode: int
 ) -> None:
-    secrets_dir.mkdir()
+    _mkdir(secrets_dir)
     original = VALID.upper().encode() + b"\r\n \t"
-    (secrets_dir / "webhook_key").write_bytes(original)
-    (secrets_dir / "webhook_key").chmod(0o640)
+    _put(secrets_dir / "webhook_key", original, mode)
     code, output = _run(secrets_dir, capsys)
     assert code == 0
     assert (secrets_dir / "webhook_key").read_bytes() == original
-    assert stat.S_IMODE((secrets_dir / "webhook_key").stat().st_mode) == 0o640
+    assert stat.S_IMODE((secrets_dir / "webhook_key").stat().st_mode) == mode
     assert "kept     webhook_key" in output
     assert "created  api_key" in output
     _assert_no_values(output, secrets_dir)
 
 
+@pytest.mark.case("SEC-09")
+@pytest.mark.parametrize(
+    "mode", [0o640, 0o604, 0o644, 0o660, 0o620, 0o602, 0o610, 0o601, 0o666], ids=oct
+)
+def test_existing_file_open_to_others_is_refused(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], mode: int
+) -> None:
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "db_worker_password", VALID, mode)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert f"db_worker_password: permissions {mode:04o} give group or others access" in output
+    assert VALID not in output
+    assert [path.name for path in secrets_dir.iterdir()] == ["db_worker_password"]
+    assert (secrets_dir / "db_worker_password").read_text() == VALID
+    assert stat.S_IMODE((secrets_dir / "db_worker_password").stat().st_mode) == mode
+
+
 def test_unrelated_files_are_ignored(secrets_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    secrets_dir.mkdir()
-    (secrets_dir / "README").write_text("not a secret\n")
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "README", "not a secret\n")
     assert _run(secrets_dir, capsys)[0] == 0
     assert (secrets_dir / "README").read_text() == "not a secret\n"
 
@@ -237,8 +277,8 @@ def test_unrelated_files_are_ignored(secrets_dir: Path, capsys: pytest.CaptureFi
 def test_malformed_existing_file_fails_without_writing(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str], content: bytes
 ) -> None:
-    secrets_dir.mkdir()
-    (secrets_dir / "db_api_password").write_bytes(content)
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "db_api_password", content)
     code, output = _run(secrets_dir, capsys)
     assert code == 1
     assert "db_api_password" in output
@@ -251,9 +291,9 @@ def test_malformed_existing_file_fails_without_writing(
 def test_all_malformed_files_reported_together(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secrets_dir.mkdir()
-    (secrets_dir / "api_key").write_bytes(b"short")
-    (secrets_dir / "amqp_password").write_bytes(b"short")
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "api_key", b"short")
+    _put(secrets_dir / "amqp_password", b"short")
     code, output = _run(secrets_dir, capsys)
     assert code == 1
     assert "api_key, amqp_password" in output
@@ -265,7 +305,7 @@ def test_symlinked_secret_is_refused(
 ) -> None:
     target = tmp_path / "elsewhere"
     target.write_text(VALID)
-    secrets_dir.mkdir()
+    _mkdir(secrets_dir)
     (secrets_dir / "api_key").symlink_to(target)
     code, output = _run(secrets_dir, capsys)
     assert code == 1
@@ -277,7 +317,7 @@ def test_symlinked_secret_is_refused(
 def test_dangling_symlink_is_refused(
     secrets_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secrets_dir.mkdir()
+    _mkdir(secrets_dir)
     (secrets_dir / "webhook_key").symlink_to(tmp_path / "missing")
     code, output = _run(secrets_dir, capsys)
     assert code == 1
@@ -288,10 +328,44 @@ def test_dangling_symlink_is_refused(
 def test_directory_in_place_of_secret_is_refused(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (secrets_dir / "amqp_password").mkdir(parents=True)
+    _mkdir(secrets_dir)
+    (secrets_dir / "amqp_password").mkdir()
     code, output = _run(secrets_dir, capsys)
     assert code == 1
     assert "amqp_password: exists but is not a regular file" in output
+
+
+@pytest.mark.timeout(10)
+def test_fifo_in_place_of_secret_is_refused_without_blocking(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mkdir(secrets_dir)
+    os.mkfifo(secrets_dir / "api_key", 0o600)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert "api_key: exists but is not a regular file" in output
+    assert [path.name for path in secrets_dir.iterdir()] == ["api_key"]
+
+
+def test_open_errors_other_than_symlink_are_reported(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "api_key", VALID)
+    real_open = os.open
+
+    def deny_reads(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        if flags & os.O_NONBLOCK:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", deny_reads)
+    code = main(["--dir", str(secrets_dir)])
+    monkeypatch.undo()
+    output = capsys.readouterr().err
+    assert code == 1
+    assert "Permission denied" in output
+    assert VALID not in output
 
 
 def test_target_that_is_a_file_is_refused(
@@ -330,9 +404,9 @@ def test_duplicate_generated_values_fail_without_writing(
 def test_existing_api_key_equal_to_webhook_key_fails(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secrets_dir.mkdir()
-    (secrets_dir / "api_key").write_text(VALID)
-    (secrets_dir / "webhook_key").write_text(VALID.upper() + "\n")
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "api_key", VALID)
+    _put(secrets_dir / "webhook_key", VALID.upper() + "\n")
     code, output = _run(secrets_dir, capsys)
     assert code == 1
     assert "identical: api_key and webhook_key" in output
@@ -343,8 +417,8 @@ def test_existing_api_key_equal_to_webhook_key_fails(
 def test_generated_value_equal_to_existing_fails(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    secrets_dir.mkdir()
-    (secrets_dir / "db_admin_password").write_text(_hex(1))
+    _mkdir(secrets_dir)
+    _put(secrets_dir / "db_admin_password", _hex(1))
     fresh = iter([_hex(1), *(_hex(byte) for byte in range(2, 10))])
     monkeypatch.setattr(bootstrap, "generate_secret", lambda: next(fresh))
     code, output = _run(secrets_dir, capsys)
@@ -501,6 +575,37 @@ def test_arguments_override_environment(
     assert _run(tmp_path / "from-arg", capsys, "--profile", "local")[0] == 0
     assert not (tmp_path / "from-env").exists()
     assert len(list((tmp_path / "from-arg").iterdir())) == len(LOCAL_SECRETS)
+
+
+def test_empty_directory_variable_counts_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SECRETS_DIR", "")
+    assert bootstrap._parser().parse_args([]).dir == "/secrets"
+
+
+@pytest.mark.parametrize("value", ["", "secrets", "./secrets", "../secrets", ".secrets"])
+def test_empty_or_relative_dir_argument_is_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--dir", value])
+    assert exc_info.value.code == 2
+    assert "--dir must be an absolute path" in capsys.readouterr().err
+    assert list(tmp_path.rglob("*")) == [workdir]
+
+
+def test_relative_directory_variable_is_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRETS_DIR", "secrets")
+    with pytest.raises(SystemExit) as exc_info:
+        main([])
+    assert exc_info.value.code == 2
+    assert "--dir must be an absolute path" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_default_directory(monkeypatch: pytest.MonkeyPatch) -> None:
