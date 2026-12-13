@@ -1,8 +1,10 @@
-"""SEC-08 guard: whatever the service logs during the suite stays inside spec §7.3.
+"""SEC-08 guard: what the service logs in-process during the suite stays inside spec §7.3.
 
-Every structured log call (:class:`payments.observability.Logger`) is observed for the whole
-run, at every level, whether or not a handler would emit it. After each test the calls made
-from the service code (``src/payments`` and the webhook mock) during that test are checked:
+Every in-process structured log call (:class:`payments.observability.Logger`) is observed for
+the whole run, at every level, whether or not a handler would emit it. Child processes (the
+service started as a subprocess) are outside its reach; the static scan in
+``tests/meta/test_log_fields.py`` covers their code. After each test the calls made from the
+service code (``src/payments`` and the webhook mock) during that test are checked:
 
 * every field name is in :data:`payments.observability.ALLOWED_FIELDS` — a field outside the
   allowlist is dropped by the formatter, so passing one is either lost diagnostics or an
