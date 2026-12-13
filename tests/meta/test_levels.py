@@ -23,10 +23,10 @@ def test_one_base_level_is_enough(level: str) -> None:
     assert level_problem([level, "case", "parametrize", "timeout"]) is None
 
 
-@pytest.mark.parametrize("refinement", ["concurrency", "fault"])
+@pytest.mark.parametrize("refinement", ["concurrency", "fault", "docker_host"])
 def test_refinements_go_with_integration(refinement: str) -> None:
     assert level_problem(["integration", refinement]) is None
-    assert level_problem(["integration", "concurrency", "fault"]) is None
+    assert level_problem(["integration", "concurrency", "fault", "docker_host"]) is None
     assert level_problem([refinement]) == "no level marker"
     assert level_problem(["unit", refinement]) == (
         f"{refinement} is only valid together with integration"

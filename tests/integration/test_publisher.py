@@ -2,7 +2,8 @@
 
 Real :class:`OutboxStore` leases on the worker role, a real confirmed publishing channel with
 ``on_return_raises`` and a fresh vhost per test. Broken routes are made the way an operator
-would break them: an unbound queue, a stopped broker application.
+would break them: an unbound queue, a broker outage (a relay that stops relaying; the stopped
+broker application on a Docker host).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from tests.integration.outbox_pg import (
     outbox_row,
     postgres_server,
 )
-from tests.integration.rabbit_support import RabbitServer
+from tests.integration.rabbit_support import BrokerOutage, Outage, RabbitServer
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(180)]
 
@@ -111,14 +112,19 @@ async def make_publisher(
     channels: list[rabbit.ConfirmedPublisher] = []
 
     async def make(
-        *, poll: float = FAST_POLL, heal: bool = True, wakeup: Wakeup | None = None
+        *,
+        poll: float = FAST_POLL,
+        heal: bool = True,
+        wakeup: Wakeup | None = None,
+        connection: AbstractRobustConnection | None = None,
     ) -> Publisher:
         store = OutboxStore(engines(), lease_seconds=LEASE_SECONDS)
-        channel = await rabbit.ConfirmedPublisher.open(topology, PUBLISH_TIMEOUT)
+        broker = connection or topology
+        channel = await rabbit.ConfirmedPublisher.open(broker, PUBLISH_TIMEOUT)
         channels.append(channel)
 
         async def declare() -> None:
-            await rabbit.declare_topology(topology)
+            await rabbit.declare_topology(broker)
 
         return Publisher(
             store,
@@ -408,29 +414,40 @@ async def test_missing_exchange_is_declared_again_and_published(
 # --- broker outage ------------------------------------------------------------------------
 
 
-@contextlib.asynccontextmanager
-async def broker_stopped(rabbit_server: RabbitServer) -> AsyncIterator[None]:
-    await asyncio.to_thread(rabbit_server.ctl, "stop_app")
-    try:
-        yield
-    finally:
-        await asyncio.to_thread(rabbit_server.ctl, "start_app")
-        await asyncio.to_thread(rabbit_server.ctl, "await_startup")
-
-
 @pytest.mark.case("OB-02")
 async def test_broker_down_rows_wait_with_backoff_and_go_out_after_recovery(
     admin: asyncpg.Connection,
     topology: AbstractRobustConnection,
     make_publisher: MakePublisher,
-    rabbit_server: RabbitServer,
+    broker_outage: BrokerOutage,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="payments.worker.publisher")
+    connection = await rabbit.connect(
+        broker_outage.settings, broker_outage.password, name="it-outage", reconnect_interval=0.2
+    )
+    try:
+        await _broker_down_then_recovered(
+            admin,
+            topology,
+            await make_publisher(connection=connection),
+            broker_outage.down,
+            caplog,
+        )
+    finally:
+        await connection.close()
+
+
+async def _broker_down_then_recovered(
+    admin: asyncpg.Connection,
+    topology: AbstractRobustConnection,
+    publisher: Publisher,
+    broker_down: Outage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     payment_before: asyncpg.Record | None = None
-    publisher = await make_publisher()
     async with running(publisher):
-        async with broker_stopped(rabbit_server):
+        async with broker_down():
             task_id = await insert_task(admin)
             payment_before = await admin.fetchrow("SELECT * FROM payments")
             failed = await eventually(

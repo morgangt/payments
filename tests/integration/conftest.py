@@ -26,7 +26,13 @@ from payments.db.session import API_COMMAND_TIMEOUT_SECONDS, database_engine
 from payments.domain.constants import AppEnv
 from payments.settings import ApiSettings, WorkerSettings
 from tests.integration import pg, services
-from tests.integration.rabbit_support import RabbitServer, rabbit_server_for_session
+from tests.integration.rabbit_support import (
+    BROKER_OUTAGES,
+    BrokerOutage,
+    RabbitServer,
+    outage_route,
+    rabbit_server_for_session,
+)
 from tests.integration.support import API_KEY, lifespan
 
 
@@ -136,6 +142,16 @@ def worker_settings(rabbit_server: RabbitServer, vhost: str) -> WorkerSettings:
         amqp_vhost=vhost,
         amqp_user=rabbit_server.user,
     )
+
+
+@pytest.fixture(params=BROKER_OUTAGES)
+async def broker_outage(
+    request: pytest.FixtureRequest, rabbit_server: RabbitServer, worker_settings: WorkerSettings
+) -> AsyncIterator[BrokerOutage]:
+    """A broker outage for one client, once through a relay and once (on a Docker host) by
+    stopping the broker; see :func:`~tests.integration.rabbit_support.outage_route`."""
+    async with outage_route(request.param, rabbit_server, worker_settings) as outage:
+        yield outage
 
 
 @pytest.fixture

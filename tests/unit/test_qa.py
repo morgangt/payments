@@ -436,7 +436,7 @@ def test_new_run_id() -> None:
     ("suite", "markers", "measured"),
     [
         ("unit", "unit or property or contract", True),
-        ("test", "integration or concurrency or fault", True),
+        ("test", "(integration or concurrency or fault) and not docker_host", True),
         ("e2e", "e2e", False),
     ],
 )

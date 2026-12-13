@@ -10,7 +10,10 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
 ``unit``
     ``unit or property or contract`` tests under coverage, no infrastructure.
 ``test``
-    ``integration or concurrency or fault`` tests under coverage, real PostgreSQL and RabbitMQ.
+    ``integration or concurrency or fault`` tests under coverage, real PostgreSQL and RabbitMQ
+    (the test stack's services, ``PAYMENTS_IT_SERVICES=external``), except ``docker_host``:
+    tests that stop or alarm a service container run on the Docker host, ``pytest -m
+    docker_host`` (§8.4); the expression deselects them, nothing is skipped.
 ``e2e``
     ``e2e`` tests against the running containers; not measured (test plan §9.1).
 ``mutation``
@@ -232,7 +235,7 @@ class Suite:
 
 SUITES: Final = {
     "unit": Suite("unit or property or contract", measured=True),
-    "test": Suite("integration or concurrency or fault", measured=True),
+    "test": Suite("(integration or concurrency or fault) and not docker_host", measured=True),
     "e2e": Suite("e2e", measured=False),
 }
 

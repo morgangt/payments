@@ -6,7 +6,10 @@ it does not belong. The rule, checked on every collection before ``-m`` deselect
 
 * exactly one base level: ``unit``, ``property``, ``contract``, ``integration`` or ``e2e``;
 * ``concurrency`` and ``fault`` refine ``integration`` (they run in ``qa test`` against the
-  same real PostgreSQL and RabbitMQ), so they are allowed only next to it.
+  same real PostgreSQL and RabbitMQ), so they are allowed only next to it;
+* ``docker_host`` refines it too: the test stops, restarts or alarms the broker or database
+  container itself, so it runs only on a Docker host (``pytest -m docker_host``, the CI step
+  of spec §8.4) and ``qa test`` deselects it (scripts in ``qa`` do not manage Docker, §8.3).
 
 A violation stops the run with a usage error that names the offending tests.
 """
@@ -19,7 +22,7 @@ from typing import Final
 import pytest
 
 BASE_LEVELS: Final = frozenset({"unit", "property", "contract", "integration", "e2e"})
-REFINEMENTS: Final = frozenset({"concurrency", "fault"})
+REFINEMENTS: Final = frozenset({"concurrency", "fault", "docker_host"})
 LEVELS: Final = BASE_LEVELS | REFINEMENTS
 _REFINED_BASE: Final = "integration"
 

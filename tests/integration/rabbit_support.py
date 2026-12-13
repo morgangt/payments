@@ -14,7 +14,9 @@ counts come from a passive ``queue.declare``, which the queue answers itself. Th
 (with the single-active flag) is sampled statistics: poll it.
 
 Only :meth:`RabbitServer.ctl` needs the container: tests that use it carry the ``docker_host``
-marker and run on the host, never in ``qa``.
+marker and run on the host, never in ``qa``. A broker outage (the ``broker_outage`` fixture,
+one test per entry of :data:`BROKER_OUTAGES`) is a :class:`~tests.integration.tcp_relay.TcpRelay`
+that stops relaying (everywhere) or the stopped broker application (``docker_host``).
 """
 
 from __future__ import annotations
@@ -23,19 +25,22 @@ import asyncio
 import secrets
 import socket
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import quote
 
 import aio_pika
 import httpx
+import pytest
 from pydantic import SecretStr
 
+from payments.settings import WorkerSettings
 from tests.integration import services
 from tests.integration.services import LOOPBACK, docker, published_port
+from tests.integration.tcp_relay import TcpRelay
 
 STATS_INTERVAL_MS: Final = 250
 # A change reaches the counters within one period; one more as a margin.
@@ -45,6 +50,12 @@ _STATS_SECONDS: Final = 10.0
 _HTTP_TIMEOUT: Final = 10.0
 _QUEUE_FIELDS: Final = ("name", "type", "durable", "auto_delete", "exclusive", "arguments")
 _COUNTERS: Final = ("messages_ready", "messages_unacknowledged")
+
+# The parameters of the ``broker_outage`` fixture, see :func:`outage_route`.
+BROKER_OUTAGES: Final = (
+    "relay",
+    pytest.param("broker_stopped", marks=pytest.mark.docker_host),
+)
 
 
 def _path(*parts: str) -> str:
@@ -181,12 +192,50 @@ class RabbitServer:
             raise services.ServicesError("rabbitmqctl needs the broker's container (docker_host)")
         return docker("exec", self.container, "rabbitmqctl", "-q", *args, timeout=60)
 
+    @asynccontextmanager
+    async def stopped(self) -> AsyncIterator[None]:
+        """The broker application stopped (connections closed, new ones refused) and back."""
+        await asyncio.to_thread(self.ctl, "stop_app")
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(self.ctl, "start_app")
+            await asyncio.to_thread(self.ctl, "await_startup")
+
     def set_memory_alarm(self, *, on: bool) -> None:
         """Broker-wide resource alarm: publishing connections get blocked."""
         if on:
             self.ctl("set_vm_memory_high_watermark", "absolute", "1")
         else:
             self.ctl("set_vm_memory_high_watermark", "0.4")
+
+
+type Outage = Callable[[], AbstractAsyncContextManager[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerOutage:
+    """Where the client under test connects, and the outage it sees inside ``async with down()``."""
+
+    settings: WorkerSettings
+    password: SecretStr
+    down: Outage
+
+
+@asynccontextmanager
+async def outage_route(
+    outage: str, server: RabbitServer, settings: WorkerSettings
+) -> AsyncIterator[BrokerOutage]:
+    """``relay``: the client goes through a relay that resets its connections and refuses new
+    ones during the outage; the broker keeps running for everyone else. ``broker_stopped``: the
+    broker application itself stops (``docker_host``)."""
+    if outage == "broker_stopped":
+        yield BrokerOutage(settings, server.password, server.stopped)
+        return
+    assert outage == "relay", outage
+    async with TcpRelay(server.host, server.port) as relay:
+        relayed = settings.model_copy(update={"amqp_host": relay.host, "amqp_port": relay.port})
+        yield BrokerOutage(relayed, server.password, relay.outage)
 
 
 def _wait_for_port(host: str, port: int, deadline: float) -> None:

@@ -18,7 +18,7 @@ from faststream.rabbit.subscriber import RabbitSubscriber
 
 from payments.adapters import rabbit
 from payments.settings import WorkerSettings
-from tests.integration.rabbit_support import RabbitServer
+from tests.integration.rabbit_support import BrokerOutage, RabbitServer
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
@@ -307,18 +307,17 @@ async def _sampled_during(subscription: RabbitSubscriber, action: Awaitable[obje
 async def test_subscription_stays_not_ready_through_a_broker_outage(
     rabbit_server: RabbitServer,
     vhost: str,
-    worker_settings: WorkerSettings,
+    broker_outage: BrokerOutage,
     topology: AbstractRobustConnection,
 ) -> None:
     """While the broker is down the heartbeat probe reports the subscriber, every time it is
     read, and only the restored consumer makes it healthy again (spec §8.1)."""
-    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    broker = rabbit.create_broker(broker_outage.settings, broker_outage.password)
     subscription = rabbit.subscribe_work_queue(broker, Recorder())
     await broker.start()
     try:
         assert rabbit.subscription_ready(subscription)
-        await asyncio.to_thread(rabbit_server.ctl, "stop_app")
-        try:
+        async with broker_outage.down():
             await _eventually(lambda: not rabbit.subscription_ready(subscription))
             loop = asyncio.get_running_loop()
             deadline = loop.time() + OUTAGE_SECONDS
@@ -326,9 +325,6 @@ async def test_subscription_stays_not_ready_through_a_broker_outage(
             while loop.time() < deadline:  # several reconnect attempts fail in this window
                 during.append(rabbit.subscription_ready(subscription))
                 await asyncio.sleep(0.05)
-        finally:
-            await asyncio.to_thread(rabbit_server.ctl, "start_app")
-            await asyncio.to_thread(rabbit_server.ctl, "await_startup")
         assert len(during) > 10
         assert not any(during)
         await _eventually(lambda: rabbit.subscription_ready(subscription), seconds=60)
@@ -411,7 +407,7 @@ async def test_second_subscriber_stays_idle_until_the_active_one_leaves(
             await rabbit.stop_broker(first, 0.1)
             await standby.wait(2)
             await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
-            assert _consumers_active(rabbit_server, vhost) == [True]
+            await _eventually(lambda: _consumers_active(rabbit_server, vhost) == [True])
     finally:
         release.set()
         await first.stop()

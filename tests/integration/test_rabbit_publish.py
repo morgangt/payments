@@ -7,7 +7,9 @@ surfaces as :class:`PublishFailed` with a code that is safe for ``last_publish_e
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
+from collections.abc import AsyncIterator
 from uuid import uuid7
 
 import aio_pika
@@ -21,7 +23,8 @@ from payments.adapters.rabbit import PublishErrorCode, PublishFailed
 from payments.domain.constants import TaskKind
 from payments.domain.messages import build_envelope
 from payments.settings import WorkerSettings
-from tests.integration.rabbit_support import RabbitServer
+from tests.integration.rabbit_support import Outage, RabbitServer
+from tests.integration.tcp_relay import TcpRelay
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
@@ -122,25 +125,68 @@ async def test_broker_nack(topology: AbstractRobustConnection) -> None:
     await channel.close()
 
 
+@contextlib.asynccontextmanager
+async def _publishing_connection(
+    blocked_by: str,
+    rabbit_server: RabbitServer,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> AsyncIterator[tuple[AbstractRobustConnection, Outage]]:
+    """A connection to publish on and what blocks it while ``async with`` it.
+
+    ``memory_alarm``: the broker's resource alarm blocks every publishing connection (needs
+    ``rabbitmqctl`` in the container). ``relay``: a relay keeps what the client sends and
+    forwards it, in order, once released; the same outcome for the client.
+    """
+    if blocked_by == "memory_alarm":
+
+        @contextlib.asynccontextmanager
+        async def alarm() -> AsyncIterator[None]:
+            rabbit_server.set_memory_alarm(on=True)
+            try:
+                await asyncio.sleep(0.5)
+                yield
+            finally:
+                rabbit_server.set_memory_alarm(on=False)
+
+        yield topology, alarm
+        return
+    async with TcpRelay(rabbit_server.host, rabbit_server.port) as relay:
+        relayed = worker_settings.model_copy(
+            update={"amqp_host": relay.host, "amqp_port": relay.port}
+        )
+        connection = await rabbit.connect(relayed, rabbit_server.password, name="it-relayed")
+        try:
+            yield connection, relay.holding
+        finally:
+            await connection.close()
+
+
+@pytest.mark.parametrize(
+    "blocked_by", ["relay", pytest.param("memory_alarm", marks=pytest.mark.docker_host)]
+)
 async def test_timeout_is_an_unknown_outcome(
-    rabbit_server: RabbitServer, topology: AbstractRobustConnection
+    blocked_by: str,
+    rabbit_server: RabbitServer,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
 ) -> None:
     """A blocked connection never confirms; the message may still be queued later."""
-    publisher = await rabbit.ConfirmedPublisher.open(topology, publish_timeout=1)
-    rabbit_server.set_memory_alarm(on=True)
-    try:
-        await asyncio.sleep(0.5)
-        started = time.monotonic()
-        with pytest.raises(PublishFailed) as exc:
-            await publisher.publish(rabbit.WORK_ROUTE, _message())
-        assert exc.value.code is PublishErrorCode.TIMEOUT
-        assert 0.9 <= time.monotonic() - started < 3
-    finally:
-        rabbit_server.set_memory_alarm(on=False)
+    async with _publishing_connection(blocked_by, rabbit_server, worker_settings, topology) as (
+        connection,
+        blocked,
+    ):
+        publisher = await rabbit.ConfirmedPublisher.open(connection, publish_timeout=1)
+        async with blocked():
+            started = time.monotonic()
+            with pytest.raises(PublishFailed) as exc:
+                await publisher.publish(rabbit.WORK_ROUTE, _message())
+            assert exc.value.code is PublishErrorCode.TIMEOUT
+            assert 0.9 <= time.monotonic() - started < 3
 
-    await publisher.publish(rabbit.WORK_ROUTE, _message())
-    # The timed-out message reached the queue after the alarm cleared: a timeout is not a
-    # failure, which is why the consumer deduplicates by message_id and handled_at.
+        await publisher.publish(rabbit.WORK_ROUTE, _message())
+    # The timed-out message reached the queue once unblocked: a timeout is not a failure,
+    # which is why the consumer deduplicates by message_id and handled_at.
     assert await _depth(topology) == {"payments.new": 2, "payments.dlq": 0}
 
 

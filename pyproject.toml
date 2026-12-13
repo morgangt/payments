@@ -86,6 +86,7 @@ markers = [
     "integration: real PostgreSQL and RabbitMQ; deselected by default, run with -m integration",
     "concurrency: concurrent requests through barriers",
     "fault: worker child processes and crash points",
+    "docker_host: controls a service container (stop, alarm); on a Docker host only, never in qa",
     "e2e: against running compose services",
 ]
 filterwarnings = ["error", "ignore::DeprecationWarning:faststream.*", "ignore::DeprecationWarning:schemathesis.*"]
