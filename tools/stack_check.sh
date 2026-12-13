@@ -303,9 +303,9 @@ policy() {
 check "policy: resolved compose.yaml (--profile '*')" policy local -f compose.yaml
 check "policy: resolved compose.test.yaml (--profile '*')" policy test -f compose.test.yaml
 check "policy: resolved compose.bootstrap.yaml (--profile '*')" policy bootstrap -f compose.bootstrap.yaml
-expect "qa image: the test plan is in the build context, the other docs are not" "plan-only" \
+expect "qa image: the spec and the test plan are in the build context, the other docs are not" "spec-and-plan" \
     docker run --rm --network none --read-only --entrypoint sh "payments-qa:$IMAGE_TAG" -c '
-        ls /app/docs | tr "\n" " " | grep -qx "payments-test-plan-v1.2.md " && echo plan-only'
+        ls /app/docs | tr "\n" " " | grep -qx "payments-spec-v1.2.md payments-test-plan-v1.2.md " && echo spec-and-plan'
 
 expect "runtime image: user app, no uv/pip/compiler, no test dependencies, bytecode compiled" \
     "10001 none none 1" \

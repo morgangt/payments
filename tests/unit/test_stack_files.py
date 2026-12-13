@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -301,11 +302,16 @@ def _render(
         directory.mkdir(parents=True, exist_ok=True)
     for name, content in secrets.items():
         (secrets_dir / name).write_bytes(content)
-    fake = bin_dir / "docker-entrypoint.sh"
-    fake.write_text('#!/bin/sh\necho "handed over: $*"\n', encoding="utf-8")
-    fake.chmod(0o755)
+    # The stand-in for the image's entrypoint must not be a file of its own: /tmp of the qa
+    # container is noexec. It is a link to sh (on an executable mount), so the wrapper's
+    # `exec docker-entrypoint.sh rabbitmq-server` makes sh read ./rabbitmq-server.
+    shell = shutil.which("sh")
+    assert shell is not None
+    (bin_dir / "docker-entrypoint.sh").symlink_to(shell)
+    (tmp_path / "rabbitmq-server").write_text('echo "handed over: $0 $*"\n', encoding="utf-8")
     return subprocess.run(
         ["bash", str(TOOLS / "rabbitmq-entrypoint.sh"), "rabbitmq-server"],
+        cwd=tmp_path,
         env={
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "SECRETS_DIR": str(secrets_dir),
@@ -470,6 +476,7 @@ def _excluded(path: str) -> bool:
     "path",
     [
         "docs/payments-test-plan-v1.2.md",
+        "docs/payments-spec-v1.2.md",
         "src/payments/settings.py",
         "tests/unit/test_stack_files.py",
         "mock/webhook_mock/__init__.py",
@@ -482,7 +489,8 @@ def _excluded(path: str) -> bool:
     ],
 )
 def test_qa_build_context_includes(path: str) -> None:
-    # tests/meta/test_matrix.py reads the test plan inside the qa image.
+    # tests/meta/test_matrix.py reads the test plan inside the qa image, test_check_cases.py
+    # the spec.
     assert (ROOT / path).exists(), path
     assert not _excluded(path)
 
@@ -497,7 +505,6 @@ def test_qa_build_context_includes(path: str) -> None:
         ".env.local",
         ".git/config",
         ".venv/bin/python",
-        "docs/payments-spec-v1.2.md",
         "docs/payments-implementation-plan-v1.2.md",
         "artifacts/coverage.json",
         "src/payments/__pycache__/settings.cpython-314.pyc",

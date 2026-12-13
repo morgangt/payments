@@ -1002,23 +1002,48 @@ def test_commit_from_the_environment(tmp_path: Path) -> None:
     assert commit_sha(tmp_path, {"QA_COMMIT_SHA": " abc1234 "}) == "abc1234"
 
 
-def _git(cwd: Path, *args: str) -> str:
-    done = subprocess.run(
-        ["git", "-c", "user.name=qa", "-c", "user.email=qa@example.invalid", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    return done.stdout.strip()
+@dataclass
+class FakeGit:
+    """``subprocess.run`` of :func:`qa._git`: the qa image has no git, CI passes the SHA."""
+
+    stdout: bytes
+    returncode: int = 0
+    calls: list[tuple[list[str], Path]] = field(default_factory=list)
+
+    def __call__(self, argv: list[str], *, cwd: Path, **kwargs: object) -> Any:
+        assert kwargs == {"capture_output": True, "timeout": 30, "check": False}
+        self.calls.append((argv, cwd))
+        return subprocess.CompletedProcess(argv, self.returncode, self.stdout, b"")
 
 
-def test_commit_from_git(tmp_path: Path) -> None:
-    _git(tmp_path, "init", "-q")
-    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "x")
-    head = _git(tmp_path, "rev-parse", "HEAD")
-    assert commit_sha(tmp_path, {"QA_COMMIT_SHA": "not-a-sha"}) == head
+def _fake_git(monkeypatch: pytest.MonkeyPatch, git: FakeGit) -> FakeGit:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", git)
+    return git
+
+
+def test_commit_from_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git = _fake_git(monkeypatch, FakeGit(SHA.encode() + b"\n"))
+    assert commit_sha(tmp_path, {"QA_COMMIT_SHA": "not-a-sha"}) == SHA
+    assert commit_sha(tmp_path, {}) == SHA
+    assert git.calls == [(["/usr/bin/git", "rev-parse", "HEAD"], tmp_path)] * 2
+
+
+def test_environment_wins_over_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git = _fake_git(monkeypatch, FakeGit(b"f" * 40))
+    assert commit_sha(tmp_path, {"QA_COMMIT_SHA": SHA}) == SHA
+    assert git.calls == []
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode"),
+    [(SHA.encode(), 128), (b"", 0), (b"not a sha\n", 0), (b"\xff" * 40, 0)],
+)
+def test_no_commit_from_a_failed_or_odd_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: bytes, returncode: int
+) -> None:
+    _fake_git(monkeypatch, FakeGit(stdout, returncode))
+    assert commit_sha(tmp_path, {}) is None
 
 
 def test_no_commit_outside_a_repository(tmp_path: Path) -> None:
