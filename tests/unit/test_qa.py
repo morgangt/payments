@@ -22,6 +22,7 @@ from payments.tools.qa import (
     BLOCKED,
     COMMANDS,
     FAILED,
+    INTERRUPTED,
     NO_TESTS,
     PASSED,
     SKIPPED,
@@ -200,7 +201,7 @@ def test_every_step_gets_the_run_environment(root: Path, env: dict[str, str]) ->
     assert call.env["QA_RUN_ID"] == _manifest(root)["run_id"]
     assert call.env["QA_SUITE"] == "unit"
     assert call.env["ARTIFACTS_DIR"] == str(artifacts)
-    assert call.env["COVERAGE_FILE"] == str(artifacts / "coverage" / ".coverage")
+    assert call.env["COVERAGE_FILE"] == str(artifacts / "coverage" / ".coverage.unit")
     assert call.env["PAYMENTS_API_KEY"] == SECRET  # passed through to the tests, never printed
     assert "COVERAGE_PROCESS_CONFIG" not in call.env
     assert "COVERAGE_PROCESS_START" not in call.env
@@ -305,10 +306,30 @@ def test_broken_manifest_is_rejected(root: Path, env: dict[str, str], content: s
 
 
 def test_manifest_without_a_commit_is_fine(root: Path, env: dict[str, str]) -> None:
+    """Outside git and without $QA_COMMIT_SHA there is nothing to compare."""
     (root / "artifacts").mkdir()
-    (root / "artifacts" / "qa-run.json").write_text('{"run_id": "r1", "commit": 5}')
+    (root / "artifacts" / "qa-run.json").write_text('{"run_id": "r1", "commit": null}')
+    del env["QA_COMMIT_SHA"]
     assert _qa(root, env, FakeExecute(), "unit") == 0
     assert _summary(root)["commit"] is None
+
+
+@pytest.mark.parametrize("recorded", ['"commit": 5', '"commit": "abc1234"', '"tree": "x"'])
+def test_another_commit_is_refused(
+    root: Path, env: dict[str, str], recorded: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (root / "artifacts").mkdir()
+    (root / "artifacts" / "qa-run.json").write_text(f'{{"run_id": "r1", {recorded}}}')
+    fake = FakeExecute()
+    assert _qa(root, env, fake, "unit") == 2
+    assert fake.calls == []
+    assert "the code changed since this run started" in capsys.readouterr().err
+
+
+def test_changed_commit_stops_a_continued_run(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    assert _manifest(root)["commit"] == SHA
+    assert _qa(root, {**env, "QA_COMMIT_SHA": "f" * 40}, FakeExecute(), "test") == 2
 
 
 def test_artifacts_must_be_a_directory(root: Path, env: dict[str, str]) -> None:
@@ -368,9 +389,10 @@ def test_suite_command_line(
     junit = root / "artifacts" / "junit" / f"{suite}.xml"
     assert call.argv == (
         *prefix,
-        *("-m", "pytest", "-m", markers, f"--junitxml={junit}", "-k", "IDE or API", "-x"),
+        *("-m", "pytest", "-k", "IDE or API", "-x", "-m", markers, f"--junitxml={junit}"),
     )
     assert call.env["QA_SUITE"] == suite
+    assert call.env["COVERAGE_FILE"] == str(root / "artifacts" / "coverage" / f".coverage.{suite}")
 
 
 @pytest.mark.parametrize(
@@ -544,14 +566,13 @@ def test_all_runs_in_ci_order_and_keeps_going(root: Path, env: dict[str, str]) -
         "unit",
         "test",
         "e2e",
-        "mutation",
         *["coverage-gate"] * 6,
     ]
     statuses = {
         (s["command"], s["step"]): s["status"] for s in _summary(root)["invocations"][0]["steps"]
     }
     assert statuses[("e2e", "-")] == SKIPPED
-    assert statuses[("mutation", "-")] == SKIPPED  # not part of P0
+    assert ("mutation", "-") not in statuses  # not part of P0
     assert statuses[("unit", "pytest")] == PASSED
     assert statuses[("coverage-gate", "coverage-gate")] == PASSED
     assert "e2e.pytest" not in fake.steps()
@@ -594,14 +615,39 @@ def test_summary_accumulates_and_never_holds_the_environment(
     assert SECRET not in capsys.readouterr().out
 
 
-def test_unreadable_summary_is_started_again(root: Path, env: dict[str, str]) -> None:
+@pytest.mark.parametrize(
+    "content",
+    ["[]", "{", '{"invocations": {}}', '{"invocations": [1]}', b"\xff", '{"invocations": []}'],
+)
+def test_unreadable_or_foreign_summary_is_refused(
+    root: Path, env: dict[str, str], content: str | bytes, capsys: pytest.CaptureFixture[str]
+) -> None:
     _qa(root, env, FakeExecute(), "unit")
-    (root / "artifacts" / "qa-summary.json").write_text("[]", encoding="utf-8")
-    _qa(root, env, FakeExecute(), "e2e")
-    assert [item["command"] for item in _summary(root)["invocations"]] == ["e2e"]
-    (root / "artifacts" / "qa-summary.json").write_text("{", encoding="utf-8")
-    _qa(root, env, FakeExecute(), "e2e")
-    assert len(_summary(root)["invocations"]) == 1
+    path = root / "artifacts" / "qa-summary.json"
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    fake = FakeExecute()
+    assert _qa(root, env, fake, "e2e") == 2
+    assert fake.calls == []
+    assert path.read_bytes() == (content if isinstance(content, bytes) else content.encode())
+    assert "qa-summary.json: " in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_summary_spoiled_during_the_run_is_not_overwritten(
+    root: Path, env: dict[str, str], code: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = root / "artifacts" / "qa-summary.json"
+
+    def spoil(argv: tuple[str, ...]) -> int:
+        path.write_text("{", encoding="utf-8")
+        return code
+
+    assert _qa(root, env, FakeExecute(code=spoil), "unit") == (code or 2)
+    assert path.read_text() == "{"
+    assert "cannot read" in capsys.readouterr().err
 
 
 def test_render() -> None:
@@ -610,17 +656,17 @@ def test_render() -> None:
         StepResult("check", "mypy", PASSED, 0, 5.25, "logs/check.mypy.log"),
         StepResult("mutation", "mutmut", FAILED, None, 0.0, None),
     ]
-    assert render(run, "all", results, passed=False) == textwrap.dedent(
+    assert render(run, "all", results, "FAILED") == textwrap.dedent(
         """\
         qa all: run run-7
-          check/mypy       passed      0       5.2s  logs/check.mypy.log
-          mutation/mutmut  failed      -       0.0s
+          check/mypy       passed         0       5.2s  logs/check.mypy.log
+          mutation/mutmut  failed         -       0.0s
         qa all: FAILED"""
     )
-    assert render(run, "check", [], passed=True) == "qa check: run run-7\nqa check: PASSED"
+    assert render(run, "check", [], "PASSED") == "qa check: run run-7\nqa check: PASSED"
 
 
-def test_interrupt_stops_and_keeps_what_finished(
+def test_interrupt_records_the_running_step(
     root: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     def code(argv: tuple[str, ...]) -> int:
@@ -630,10 +676,42 @@ def test_interrupt_stops_and_keeps_what_finished(
 
     fake = FakeExecute(code=code)
     assert _qa(root, env, fake, "check") == 130
-    steps = _summary(root)["invocations"][0]["steps"]
-    assert [s["step"] for s in steps] == ["ruff-lint", "ruff-format"]
-    assert _summary(root)["invocations"][0]["passed"] is True
-    assert "qa: interrupted" in capsys.readouterr().err
+    [invocation] = _summary(root)["invocations"]
+    steps = invocation["steps"]
+    assert [(s["step"], s["status"]) for s in steps] == [
+        ("ruff-lint", PASSED),
+        ("ruff-format", PASSED),
+        ("mypy", INTERRUPTED),
+    ]
+    assert steps[-1]["exit_code"] is None
+    assert steps[-1]["log"] == "logs/check.mypy.log"
+    assert (invocation["interrupted"], invocation["passed"], invocation["exit_code"]) == (
+        True,
+        False,
+        130,
+    )
+    assert _summary(root)["passed"] is False
+    captured = capsys.readouterr()
+    assert "qa check: INTERRUPTED" in captured.out
+    assert "qa: interrupted" in captured.err
+
+
+def test_interrupted_all_is_not_a_pass(root: Path, env: dict[str, str]) -> None:
+    def code(argv: tuple[str, ...]) -> int:
+        if "coverage" in argv and "run" in argv:
+            raise KeyboardInterrupt
+        return _clean(argv)
+
+    assert _qa(root, env, FakeExecute(code=code), "all") == 130
+    summary = _summary(root)
+    [invocation] = summary["invocations"]
+    assert invocation["steps"][-1]["command"] == "unit"
+    assert invocation["steps"][-1]["status"] == INTERRUPTED
+    assert (invocation["passed"], summary["passed"], summary["gate_passed"]) == (
+        False,
+        False,
+        False,
+    )
 
 
 # --- commit SHA -----------------------------------------------------------------------------
@@ -879,3 +957,207 @@ def test_real_run_measures_child_processes_and_passes_the_gates(
     summary = json.loads((out / "qa-summary.json").read_text())
     assert summary["passed"] is True
     assert [item["command"] for item in summary["invocations"]] == ["unit", "coverage-gate"]
+
+
+# --- stale results and changed code ---------------------------------------------------------
+
+
+def test_a_suite_replaces_only_its_own_previous_outputs(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(), "e2e") == 0
+    artifacts = root / "artifacts"
+    stale = [
+        "coverage/.coverage.unit.host.pid1.Xa.Hb",
+        "cases/unit-1.json",
+        "junit/unit.xml",
+    ]
+    kept = [
+        "coverage/.coverage.test.host.pid2.Xa.Hb",
+        "coverage/.coverage",
+        "cases/test-2.json",
+        "cases/unittest-3.json",
+        "junit/test.xml",
+    ]
+    for name in stale + kept:
+        (artifacts / name).write_text("old", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def code(argv: tuple[str, ...]) -> int:
+        seen.append([name for name in stale + kept if (artifacts / name).exists()])
+        return 0
+
+    assert _qa(root, env, FakeExecute(code=code), "unit") == 0
+    assert seen == [kept]  # deleted before pytest started
+
+
+def test_a_blocked_step_cleans_nothing(tmp_path: Path) -> None:
+    run = Run(tmp_path, tmp_path, "r", None)
+    (tmp_path / "old.txt").write_text("x", encoding="utf-8")
+    steps = [
+        qa.Step("first", ("x",)),
+        qa.Step("second", ("y",), needs=("first",), clean=("old.txt",)),
+    ]
+    results: list[StepResult] = []
+    fake = FakeExecute(code=lambda argv: 1)
+    qa.run_steps(run, "c", steps, base_env={}, execute=fake, results=results)
+    assert [r.status for r in results] == [FAILED, BLOCKED]
+    assert (tmp_path / "old.txt").exists()
+
+
+def _repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    (path / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    _git(path, "init", "-q")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", "x")
+    return path
+
+
+def test_tree_state_follows_uncommitted_changes(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    artifacts = repo / "out"
+    clean = qa.tree_state(repo, artifacts)
+    assert clean is not None
+    assert re.fullmatch(r"[0-9a-f]{64}", clean)
+    # The run directory and ignored files do not count.
+    (repo / "out").mkdir()
+    (repo / "out" / "qa-run.json").write_text("{}", encoding="utf-8")
+    (repo / "ignored").mkdir()
+    (repo / "ignored" / "x").write_text("x", encoding="utf-8")
+    assert qa.tree_state(repo, artifacts) == clean
+    # An untracked file, then its content, then a tracked change all do.
+    (repo / "new.py").write_text("a = 1\n", encoding="utf-8")
+    untracked = qa.tree_state(repo, artifacts)
+    assert untracked != clean
+    (repo / "new.py").write_text("a = 2\n", encoding="utf-8")
+    assert qa.tree_state(repo, artifacts) not in (clean, untracked)
+    (repo / "new.py").unlink()
+    assert qa.tree_state(repo, artifacts) == clean
+    (repo / "pyproject.toml").write_text("[project]\nname = 'y'\n", encoding="utf-8")
+    assert qa.tree_state(repo, artifacts) != clean
+
+
+def test_tree_state_with_the_run_directory_elsewhere(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    assert qa.tree_state(repo, tmp_path / "elsewhere") == qa.tree_state(repo, repo / "out")
+
+
+def test_tree_state_of_an_unreadable_untracked_file(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    clean = qa.tree_state(repo, repo / "out")
+    (repo / "dangling").symlink_to(tmp_path / "missing")
+    assert qa.tree_state(repo, repo / "out") not in (None, clean)
+
+
+def test_tree_state_outside_git(tmp_path: Path) -> None:
+    assert qa.tree_state(tmp_path, tmp_path / "out") is None
+
+
+def test_changed_working_tree_stops_a_continued_run(
+    tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    base = ["--root", str(repo), "--artifacts", "out"]
+    assert main([*base, "unit"], env=env, execute=FakeExecute()) == 0
+    assert json.loads((repo / "out" / "qa-run.json").read_text())["tree"] is not None
+    assert main([*base, "test"], env=env, execute=FakeExecute()) == 0  # its own files are fine
+    (repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+    fake = FakeExecute()
+    assert main([*base, "coverage-gate"], env=env, execute=fake) == 2
+    assert fake.calls == []
+    assert "the code changed since this run started" in capsys.readouterr().err
+    (repo / "src.py").unlink()
+    assert main([*base, "coverage-gate"], env=env, execute=FakeExecute()) == 0
+
+
+# --- what the summary calls a pass ----------------------------------------------------------
+
+
+def test_summary_passes_only_with_a_fresh_gate(root: Path, env: dict[str, str]) -> None:
+    _qa(root, env, FakeExecute(), "unit")
+    assert (_summary(root)["passed"], _summary(root)["gate_passed"]) == (False, False)
+    _qa(root, env, FakeExecute(), "coverage-gate", "--tier", "P1")
+    summary = _summary(root)
+    assert (summary["passed"], summary["gate_passed"]) == (True, True)
+    assert summary["invocations"][-1]["tier"] == "P1"
+    _qa(root, env, FakeExecute(), "test")  # results changed after the gate
+    assert _summary(root)["passed"] is False
+    _qa(root, env, FakeExecute(), "coverage-gate")
+    assert _summary(root)["passed"] is True
+
+
+def test_empty_suite_exits_zero_but_is_not_a_pass(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(code=lambda argv: 5), "test") == 0
+    [invocation] = _summary(root)["invocations"]
+    assert (invocation["exit_code"], invocation["passed"]) == (0, False)
+    assert invocation["steps"][0]["status"] == NO_TESTS
+
+
+def test_failed_case_report_fails_the_summary(root: Path, env: dict[str, str]) -> None:
+    fake = FakeExecute(code=_fail_on("payments.tools.cases_report"))
+    assert _qa(root, env, fake, "coverage-gate") == 1
+    assert (_summary(root)["gate_passed"], _summary(root)["passed"]) == (False, False)
+
+
+def test_skipped_commands_exit_zero_but_are_not_a_pass(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(), "all", "--skip", "e2e") == 0
+    summary = _summary(root)
+    assert summary["invocations"][0]["passed"] is False
+    assert summary["gate_passed"] is True
+    assert summary["passed"] is True  # exit codes are 0 and the gate ran last
+
+
+def test_gate_verdict_ignores_malformed_invocations() -> None:
+    assert qa._gate_passed([{"command": "unit"}, {"steps": "x"}]) is False
+
+
+# --- pytest arguments that would change a suite ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-m", "unit"],
+        ["-mintegration"],
+        ["-p", "no:cases"],
+        ["-pno:tests.plugins.cases"],
+        ["-xp", "no:cases"],
+        ["-vvm", "x"],
+        ["--junitxml=other.xml"],
+        ["--junit-xml", "other.xml"],
+        ["--noconftest"],
+        ["-c", "other.ini"],
+        ["--config-file=other.ini"],
+        ["-o", "addopts="],
+        ["--override-ini=markers="],
+        ["--rootdir=/"],
+        ["--confcutdir", "tests/unit"],
+        ["-k", "IDE", "-m", "e2e"],
+    ],
+)
+def test_suite_option_overrides_are_refused(
+    root: Path, env: dict[str, str], args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = FakeExecute()
+    with pytest.raises(SystemExit) as exc_info:
+        _qa(root, env, fake, "unit", *args)
+    assert exc_info.value.code == 2
+    assert fake.calls == []
+    assert "would override the suite's own pytest options" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-k", "money or pay"],
+        ["-kmp"],  # the value of -k
+        ["-x", "-vv", "-q"],
+        ["-rA", "-Wmp"],
+        ["--maxfail=1", "--lf"],
+        ["--", "-m"],
+        ["tests/unit/test_money.py::test_x"],
+        ["-"],
+    ],
+)
+def test_ordinary_pytest_arguments_are_fine(args: list[str]) -> None:
+    assert qa.forbidden_pytest_arg(args) is None

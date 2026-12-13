@@ -20,20 +20,26 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
     Everything above in that order for a local run; ``mutation`` only from tier P1. A failed
     command does not stop the next one, so the reports always show the whole picture.
 
-Arguments after ``unit``, ``test`` and ``e2e`` go to pytest unchanged (``qa test -k IDE``).
+Arguments after ``unit``, ``test`` and ``e2e`` go to pytest (``qa test -k IDE``); options that
+would change what the suite runs or records (``-m``, ``-p``, ``-c``, ``-o``, ``--junitxml``,
+``--noconftest``, ``--rootdir``, ...) are refused, and the suite's own options come last.
 
 **Run directory.** Reports and coverage data go to ``--artifacts`` (``$ARTIFACTS_DIR``,
 ``artifacts`` by default), which CI mounts and empties before ``qa check``. ``check`` and
 ``all`` start a run and refuse a directory that is not empty (§9.4). They write
 ``qa-run.json`` with a fresh run ID (``$QA_RUN_ID`` when CI sets one, otherwise UTC time plus
-random hex) and the commit SHA; the other commands continue that run, or start one in an empty
-directory. Every pytest process gets the run ID, so ``cases_report`` never merges results of
-another run. Layout::
+random hex), the commit SHA and a hash of uncommitted changes (tracked diff plus untracked
+files outside the run directory). The other commands continue that run, or start one in an
+empty directory; they refuse to continue when the commit or the working tree differs, so
+results of code that no longer exists are never mixed in. Every pytest process gets the run
+ID, so ``cases_report`` never merges results of another run, and every suite first deletes its
+own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``,
+``junit/<suite>.xml``), so a re-run replaces them. Layout::
 
-    qa-run.json  qa-summary.json        run ID, commit; every step with status and exit code
+    qa-run.json  qa-summary.json        run ID, commit, tree hash; every step and its status
     logs/<command>.<step>.log           full output of each step (lint and mypy included)
-    junit/<suite>.xml  cases/*.json     JUnit XML and per-process case results
-    coverage/.coverage.<host>.pid<pid>.<random>   one data file per measured process
+    junit/<suite>.xml  cases/<suite>-<pid>.json   JUnit XML and per-process case results
+    coverage/.coverage.<suite>.<host>.pid<pid>.<random>   one data file per measured process
     coverage/.coverage  coverage.json  coverage.xml  coverage-html/
     cases.json  coverage-gate.json  hypothesis/
 
@@ -49,14 +55,18 @@ measured. The package must be imported from ``src/`` (an editable install), or n
 attributed and the gate reports every module as not measured.
 
 The exit code is 0 when every step passed (or a suite had no tests yet: the case and coverage
-gates catch missing tests), 1 when any step failed, 2 on bad usage. Output of the steps is
-passed through as is; the runner itself prints commands, statuses and paths, never the
-environment.
+gates catch missing tests), 1 when any step failed, 2 on bad usage, 130 when interrupted.
+``qa-summary.json`` is stricter: an invocation is ``passed`` only if every step passed (a suite
+without tests or a skipped command is not a pass), and the run is ``passed`` only if the latest
+coverage gate, run after the last suite, passed both the case report and the thresholds, and no
+invocation failed or was interrupted. Output of the steps is passed through as is; the runner
+itself prints commands, statuses and paths, never the environment.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -94,11 +104,27 @@ NO_TESTS: Final = "no-tests"
 FAILED: Final = "failed"
 BLOCKED: Final = "blocked"
 SKIPPED: Final = "skipped"
+INTERRUPTED: Final = "interrupted"
 OK_STATUSES: Final = frozenset({PASSED, NO_TESTS, SKIPPED})
 EXIT_NO_TESTS: Final = 5  # pytest.ExitCode.NO_TESTS_COLLECTED
 EXIT_CANNOT_START: Final = 127
 _STOP_TIMEOUT: Final = 10.0
 _COMMIT_RE: Final = re.compile(r"[0-9a-f]{7,40}")
+# Pytest options a user may not pass to a suite: they would change the selection, the plugins
+# (the case recorder) or where results go. Short options are also caught inside a cluster.
+_FORBIDDEN_LONG: Final = frozenset(
+    {
+        "--junitxml",
+        "--junit-xml",
+        "--noconftest",
+        "--config-file",
+        "--override-ini",
+        "--rootdir",
+        "--confcutdir",
+    }
+)
+_FORBIDDEN_SHORT: Final = frozenset("mpco")
+_VALUE_SHORT: Final = frozenset("kmpcorW")  # the rest of the cluster is the option's value
 # Variables of an outer coverage process; a suite is measured by its own ``coverage run``.
 _OUTER_COVERAGE: Final = ("COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG")
 
@@ -132,6 +158,8 @@ class Step:
     hint: str = ""
     # Set when the step cannot run at all; it is then reported as failed with this reason.
     unavailable: str = ""
+    # Globs under the run directory deleted right before the step runs (stale outputs).
+    clean: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +178,7 @@ class Run:
     artifacts: Path
     run_id: str
     commit: str | None
+    tree: str | None = None
     python: str = sys.executable
 
     def path(self, *parts: str) -> str:
@@ -246,13 +275,21 @@ def run_steps(
             print(f"qa: {command}/{step.name}: not run, needs {', '.join(blocking)}")
             status, log = BLOCKED, None
         else:
+            for pattern in step.clean:
+                for stale in run.artifacts.glob(pattern):
+                    stale.unlink(missing_ok=True)
             print(f"qa: {command}/{step.name}: {shlex.join(step.argv)}", flush=True)
-            code = execute(
-                step.argv,
-                cwd=run.root,
-                env=step_env(run, base_env, step.env),
-                log=run.artifacts / log_name,
-            )
+            try:
+                code = execute(
+                    step.argv,
+                    cwd=run.root,
+                    env=step_env(run, base_env, step.env),
+                    log=run.artifacts / log_name,
+                )
+            except KeyboardInterrupt:
+                seconds = round(time.monotonic() - started, 3)
+                results.append(StepResult(command, step.name, INTERRUPTED, None, seconds, log_name))
+                raise
             status, log = step.outcomes.get(code, FAILED), log_name
             if status == FAILED and step.hint:
                 print(f"qa: {command}/{step.name}: {step.hint}")
@@ -284,23 +321,37 @@ def check_steps(run: Run) -> list[Step]:
     ]
 
 
+def forbidden_pytest_arg(args: Sequence[str]) -> str | None:
+    """The first user argument that would override a suite option, if any."""
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if arg.split("=", 1)[0] in _FORBIDDEN_LONG:
+                return arg
+        elif arg.startswith("-"):
+            for char in arg[1:]:
+                if char in _FORBIDDEN_SHORT:
+                    return arg
+                if char in _VALUE_SHORT:
+                    break
+    return None
+
+
 def suite_steps(run: Run, suite: str, pytest_args: Sequence[str]) -> list[Step]:
     spec = SUITES[suite]
     pytest = (
-        "-m",
-        "pytest",
-        "-m",
-        spec.markers,
-        f"--junitxml={run.path('junit', f'{suite}.xml')}",
-        *pytest_args,
+        *("-m", "pytest", *pytest_args),
+        *("-m", spec.markers, f"--junitxml={run.path('junit', f'{suite}.xml')}"),
     )
     prefix = ("-m", "coverage", "run") if spec.measured else ()
     return [
         Step(
             "pytest",
             (run.python, *prefix, *pytest),
-            env={"QA_SUITE": suite},
+            env={"QA_SUITE": suite, "COVERAGE_FILE": run.path("coverage", f".coverage.{suite}")},
             outcomes={0: PASSED, EXIT_NO_TESTS: NO_TESTS},
+            clean=(f"coverage/.coverage.{suite}.*", f"cases/{suite}-*.json", f"junit/{suite}.xml"),
         )
     ]
 
@@ -384,27 +435,55 @@ def new_run_id(now: datetime | None = None) -> str:
     return f"{stamp}-{secrets.token_hex(4)}"
 
 
-def commit_sha(root: Path, env: Mapping[str, str]) -> str | None:
-    """``$QA_COMMIT_SHA`` if it looks like a SHA, else ``git rev-parse HEAD``, else ``None``."""
-    given = env.get("QA_COMMIT_SHA", "").strip().lower()
-    if _COMMIT_RE.fullmatch(given):
-        return given
+def _git(root: Path, *args: str) -> bytes | None:
+    """Output of a read-only git command in ``root``; ``None`` without git or on failure."""
     git = shutil.which("git")
     if git is None:
         return None
     try:
         done = subprocess.run(  # noqa: S603 - fixed arguments
-            [git, "rev-parse", "HEAD"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
+            [git, *args], cwd=root, capture_output=True, timeout=30, check=False
         )
     except OSError, subprocess.TimeoutExpired:
         return None
-    sha = done.stdout.strip()
-    return sha if done.returncode == 0 and _COMMIT_RE.fullmatch(sha) else None
+    return done.stdout if done.returncode == 0 else None
+
+
+def commit_sha(root: Path, env: Mapping[str, str]) -> str | None:
+    """``$QA_COMMIT_SHA`` if it looks like a SHA, else ``git rev-parse HEAD``, else ``None``."""
+    given = env.get("QA_COMMIT_SHA", "").strip().lower()
+    if _COMMIT_RE.fullmatch(given):
+        return given
+    sha = (_git(root, "rev-parse", "HEAD") or b"").decode("ascii", "replace").strip()
+    return sha if _COMMIT_RE.fullmatch(sha) else None
+
+
+def tree_state(root: Path, artifacts: Path) -> str | None:
+    """SHA-256 of uncommitted changes: the diff against HEAD plus untracked, non-ignored files.
+
+    Files under ``artifacts`` are left out, since the run itself writes there. ``None`` outside a
+    git work tree (an image without ``.git``), where the commit from the environment is all
+    there is.
+    """
+    diff = _git(root, "diff", "HEAD", "--binary", "--no-color", "--no-ext-diff", "--no-textconv")
+    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if diff is None or others is None:
+        return None
+    try:
+        skip: str | None = artifacts.relative_to(root).as_posix() + "/"
+    except ValueError:
+        skip = None
+    digest = hashlib.sha256(diff)
+    for raw in sorted(name for name in others.split(b"\0") if name):
+        name = raw.decode("utf-8", "surrogateescape")
+        if skip is not None and name.startswith(skip):
+            continue
+        digest.update(raw + b"\0")
+        try:
+            digest.update(hashlib.sha256((root / name).read_bytes()).digest())
+        except OSError:
+            digest.update(b"unreadable")
+    return digest.hexdigest()
 
 
 def _is_empty(directory: Path) -> bool:
@@ -425,8 +504,13 @@ def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool
             run_id = validate_run_id(data.get("run_id") if isinstance(data, dict) else None)
             if wanted is not None and wanted != run_id:
                 raise UsageError(f"QA_RUN_ID {wanted!r} differs from the run in {manifest}")
-            commit = data.get("commit")
-            return Run(root, artifacts, run_id, commit if isinstance(commit, str) else None)
+            commit, tree = commit_sha(root, env), tree_state(root, artifacts)
+            if (data.get("commit"), data.get("tree")) != (commit, tree):
+                raise UsageError(
+                    "the code changed since this run started (commit or uncommitted changes);"
+                    " start a new run in an empty directory"
+                )
+            return Run(root, artifacts, run_id, commit, tree)
         if not _is_empty(artifacts):
             raise UsageError(
                 f"{artifacts} is not empty: every run starts with an empty directory"
@@ -437,10 +521,10 @@ def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool
         raise UsageError(f"run ID: {exc}") from None
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise UsageError(f"{manifest}: cannot read ({exc.__class__.__name__})") from None
-    run = Run(root, artifacts, run_id, commit_sha(root, env))
+    run = Run(root, artifacts, run_id, commit_sha(root, env), tree_state(root, artifacts))
     for name in ("cases", "coverage", "junit", "logs"):
         (artifacts / name).mkdir(parents=True, exist_ok=True)
-    payload = {"run_id": run_id, "started_at": _now(), "commit": run.commit}
+    payload = {"run_id": run_id, "started_at": _now(), "commit": run.commit, "tree": run.tree}
     _write_json(manifest, payload)
     return run
 
@@ -453,42 +537,66 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
-def write_summary(
-    run: Run, command: str, args: Sequence[str], started: str, results: Sequence[StepResult]
-) -> bool:
-    """Append this invocation to ``qa-summary.json``; return whether all of it passed."""
+def load_summary(run: Run) -> dict[str, Any]:
+    """The run's ``qa-summary.json``, or a new one; anything unreadable or foreign is an error.
+
+    The summary is the record of the run: it is never reset silently.
+    """
     path = run.artifacts / SUMMARY
+    if not path.exists():
+        return {"run_id": run.run_id, "commit": run.commit, "invocations": []}
     try:
-        summary = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, ValueError:
-        summary = None
-    if not isinstance(summary, dict) or not isinstance(summary.get("invocations"), list):
-        summary = {"run_id": run.run_id, "commit": run.commit, "invocations": []}
-    passed = all(result.status in OK_STATUSES for result in results)
-    summary["invocations"].append(
-        {
-            "command": command,
-            "args": list(args),
-            "started_at": started,
-            "passed": passed,
-            "steps": [asdict(result) for result in results],
-        }
-    )
-    summary["passed"] = all(item.get("passed") is True for item in summary["invocations"])
-    _write_json(path, summary)
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise UsageError(f"{path}: cannot read ({exc.__class__.__name__})") from None
+    invocations = data.get("invocations") if isinstance(data, dict) else None
+    if not isinstance(invocations, list) or not all(isinstance(i, dict) for i in invocations):
+        raise UsageError(f"{path}: not a qa summary")
+    if data.get("run_id") != run.run_id:
+        raise UsageError(f"{path}: belongs to another run, not {run.run_id}")
+    return cast("dict[str, Any]", data)
+
+
+def _gate_passed(invocations: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the latest coverage gate passed and no suite ran after it."""
+    passed = False
+    cases_passed = False
+    for invocation in invocations:
+        steps = invocation.get("steps")
+        for step in steps if isinstance(steps, list) else []:
+            command, name, status = step.get("command"), step.get("step"), step.get("status")
+            if command in (*SUITES, "mutation") and status != SKIPPED:
+                passed = False  # results changed after the last gate
+            elif command == "coverage-gate" and name == "cases-report":
+                cases_passed = status == PASSED
+            elif command == "coverage-gate" and name == "coverage-gate":
+                passed = cases_passed and status == PASSED
     return passed
 
 
-def render(run: Run, command: str, results: Sequence[StepResult], passed: bool) -> str:
+def write_summary(run: Run, invocation: Mapping[str, Any]) -> dict[str, Any]:
+    """Append ``invocation`` to ``qa-summary.json`` and recompute the run's verdict."""
+    summary = load_summary(run)
+    invocations: list[dict[str, Any]] = summary["invocations"]
+    invocations.append(dict(invocation))
+    summary["gate_passed"] = _gate_passed(invocations)
+    summary["passed"] = summary["gate_passed"] and all(
+        item.get("exit_code") == 0 and item.get("interrupted") is False for item in invocations
+    )
+    _write_json(run.artifacts / SUMMARY, summary)
+    return summary
+
+
+def render(run: Run, command: str, results: Sequence[StepResult], verdict: str) -> str:
     lines = [f"qa {command}: run {run.run_id}"]
     width = max((len(f"{r.command}/{r.step}") for r in results), default=0)
     for result in results:
         code = "-" if result.exit_code is None else str(result.exit_code)
         lines.append(
-            f"  {f'{result.command}/{result.step}':<{width}}  {result.status:<8}  {code:>3}"
+            f"  {f'{result.command}/{result.step}':<{width}}  {result.status:<11}  {code:>3}"
             f"  {result.seconds:>8.1f}s  {result.log or ''}".rstrip()
         )
-    lines.append(f"qa {command}: {'PASSED' if passed else 'FAILED'}")
+    lines.append(f"qa {command}: {verdict}")
     return "\n".join(lines)
 
 
@@ -550,36 +658,56 @@ def main(
 ) -> int:
     parser = _parser()
     args, extra = parser.parse_known_args(argv)
-    if extra and args.command not in SUITES:
+    command: str = args.command
+    if extra and command not in SUITES:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if (refused := forbidden_pytest_arg(extra)) is not None:
+        parser.error(f"{refused!r} would override the suite's own pytest options")
     env = os.environ if env is None else env
     root = (args.root or Path.cwd()).resolve()
     artifacts = root / (args.artifacts or Path(env.get("ARTIFACTS_DIR") or "artifacts"))
-    command: str = args.command
     try:
         run = open_run(root, artifacts.resolve(), env, fresh=command in ("check", "all"))
+        load_summary(run)
     except UsageError as exc:
         print(f"qa: error: {exc}", file=sys.stderr)
         return 2
-    commands = plan_all(args.tier, args.skip) if command == "all" else [command]
+    planned = plan_all(args.tier, []) if command == "all" else [command]
+    skipped = set(args.skip) if command == "all" else set()
     started = _now()
     results: list[StepResult] = []
     interrupted = False
     try:
-        for name in COMMANDS if command == "all" else commands:
-            if name not in commands:
+        for name in planned:
+            if name in skipped:
                 results.append(StepResult(name, "-", SKIPPED, None, 0.0, None))
                 continue
             steps = _steps_for(name, run, args, extra)
             run_steps(run, name, steps, base_env=env, execute=execute, results=results)
     except KeyboardInterrupt:
         interrupted = True
-    passed = write_summary(run, command, extra, started, results) and not interrupted
-    print(render(run, command, results, passed))
+    ok = all(result.status in OK_STATUSES for result in results)
+    exit_code = 130 if interrupted else 0 if ok else 1
+    invocation = {
+        "command": command,
+        "args": list(extra),
+        "tier": getattr(args, "tier", None),
+        "started_at": started,
+        "exit_code": exit_code,
+        "interrupted": interrupted,
+        "passed": not interrupted and all(result.status == PASSED for result in results),
+        "steps": [asdict(result) for result in results],
+    }
+    try:
+        write_summary(run, invocation)
+    except UsageError as exc:
+        print(f"qa: error: {exc}", file=sys.stderr)
+        return exit_code or 2
+    verdict = "INTERRUPTED" if interrupted else "PASSED" if ok else "FAILED"
+    print(render(run, command, results, verdict))
     if interrupted:
         print("qa: interrupted", file=sys.stderr)
-        return 130
-    return 0 if passed else 1
+    return exit_code
 
 
 def _on_sigterm(signum: int, frame: FrameType | None) -> NoReturn:
