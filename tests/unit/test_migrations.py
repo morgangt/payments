@@ -30,6 +30,7 @@ from payments.domain.constants import (
     TaskKind,
     WebhookStatus,
 )
+from tests.appendix_d import spec_checks
 from tests.migration_support import (
     Column,
     ForeignKey,
@@ -51,56 +52,10 @@ pytestmark = pytest.mark.unit
 
 # --- expected schema, from the spec ---------------------------------------------------------
 
-# Appendix D, copied verbatim (the multi-line ck_payload_ids joined into one line).
-APPENDIX_D: dict[str, dict[str, str]] = {
-    "payments": {
-        "ck_amount": "amount >= 0.01 AND amount <= 999999999999.99",
-        "ck_currency": "currency IN ('RUB','USD','EUR')",
-        "ck_metadata_obj": "jsonb_typeof(metadata) = 'object'",
-        "ck_status": "status IN ('pending','succeeded','failed')",
-        "ck_failure_code": (
-            "failure_code IS NULL OR failure_code IN ('declined','processing_exhausted')"
-        ),
-        "ck_failure_only_failed": "(status = 'failed') = (failure_code IS NOT NULL)",
-        "ck_process_attempts": "process_attempts BETWEEN 0 AND 3",
-        "ck_pending_attempts": "status <> 'pending' OR process_attempts <= 2",
-        "ck_final_attempts": "status = 'pending' OR process_attempts >= 1",
-        "ck_final_fields": (
-            "(status = 'pending') = (processed_at IS NULL)"
-            " AND (status = 'pending') = (event_id IS NULL)"
-        ),
-        "ck_webhook_status": (
-            "webhook_status IN ('not_ready','scheduled','retry','delivered','dead_letter')"
-        ),
-        "ck_webhook_not_ready": "(status = 'pending') = (webhook_status = 'not_ready')",
-        "ck_webhook_attempts": "webhook_attempts BETWEEN 0 AND 3",
-        "ck_webhook_scheduled": "webhook_status <> 'scheduled' OR webhook_attempts = 0",
-        "ck_webhook_retry": "webhook_status <> 'retry' OR webhook_attempts IN (1,2)",
-        "ck_webhook_dead": "webhook_status <> 'dead_letter' OR webhook_attempts = 3",
-        "ck_webhook_delivered": (
-            "webhook_status <> 'delivered' OR webhook_attempts BETWEEN 1 AND 3"
-        ),
-        "ck_next_attempt": (
-            "(webhook_status IN ('scheduled','retry')) = (next_attempt_at IS NOT NULL)"
-        ),
-        "ck_delivered_at": "(webhook_status = 'delivered') = (delivered_at IS NOT NULL)",
-        "ck_idempotency_key": "idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$'",
-        "ck_request_hash": "octet_length(request_hash) = 32",
-    },
-    "outbox": {
-        "ck_kind": "kind IN ('payment.process','webhook.send','payment.dead','webhook.dead')",
-        "ck_attempt": "attempt BETWEEN 1 AND 3",
-        "ck_dead_attempt": "kind NOT LIKE '%.dead' OR attempt = 3",
-        "ck_lease_pair": "(lease_token IS NULL) = (lease_until IS NULL)",
-        "ck_publish_attempts": "publish_attempts >= 0",
-        "ck_publish_after": "publish_after >= available_at",
-        "ck_payload_obj": "jsonb_typeof(payload) = 'object'",
-        "ck_payload_ids": (
-            "(payload->>'message_id')::uuid = id AND (payload->>'payment_id')::uuid = payment_id"
-            " AND payload->>'kind' = kind AND (payload->>'attempt')::int = attempt"
-        ),
-    },
-}
+# Appendix D as the spec writes it: the same parser as the DB-04 case list (tests/appendix_d.py).
+APPENDIX_D: dict[str, dict[str, str]] = {}
+for _check in spec_checks():
+    APPENDIX_D.setdefault(_check.table, {})[_check.name] = _check.expression
 
 TS = "timestamp with time zone"
 NOT_NULL, NULLABLE = True, False
