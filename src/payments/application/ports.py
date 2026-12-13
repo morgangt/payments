@@ -32,6 +32,14 @@ class StorageUnavailable(Exception):
     """The database, pool or a lock/statement timeout prevented the operation (→ 503)."""
 
 
+class StorageError(Exception):
+    """The database rejected the operation for a reason a retry will not fix (→ 500).
+
+    A constraint violation after validation, a missing privilege or a schema that does not
+    match the code: a bug or a deployment mistake, not an outage. Carries no driver text.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class NewPayment:
     payment_id: UUID
