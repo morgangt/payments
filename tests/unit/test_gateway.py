@@ -9,7 +9,7 @@ import logging
 import secrets
 from collections.abc import Iterator
 from decimal import Decimal
-from typing import Any
+from typing import Any, get_args
 from uuid import UUID, uuid7
 
 import pytest
@@ -22,24 +22,30 @@ from payments.adapters.gateway import (
     delay_seconds,
     emulated_outcome,
 )
-from payments.application.ports import GatewayRequest, PaymentGateway
+from payments.adapters.urlpolicy import UrlPolicy
+from payments.application.create_payment import CreatePayment, PaymentInput
+from payments.application.ports import GatewayOutcome, GatewayRequest, PaymentGateway
 from payments.domain.constants import (
     GATEWAY_DECLINE_DRAW_RANGE,
     GATEWAY_FAILURE_MODE,
     GATEWAY_MAX_DELAY_SECONDS,
     GATEWAY_MIN_DELAY_SECONDS,
     MAX_ATTEMPTS,
+    MOCK_WEBHOOK_URL,
+    AppEnv,
     Currency,
     FailureCode,
     GatewayFailureMode,
     PaymentStatus,
     TaskKind,
     WebhookStatus,
+    WebhookUrlPolicy,
 )
 from payments.domain.errors import GatewayUnavailableBeforeExecution
 from payments.domain.transitions import PaymentState, ProcessOutcome, decide_process
 from payments.observability import JsonFormatter
 from payments.settings import ApiSettings, WorkerSettings
+from tests.fakes import FakeRepository
 
 pytestmark = pytest.mark.unit
 
@@ -117,14 +123,25 @@ def entries(buffer: io.StringIO) -> list[dict[str, Any]]:
 # --- PAY-01: every draw value in both modes ---------------------------------------------
 
 
+async def stored_request(value: int) -> GatewayRequest:
+    """Run T1 with a fixed draw and build the gateway request from the stored row."""
+    repo = FakeRepository()
+    create = CreatePayment(
+        repo, UrlPolicy(WebhookUrlPolicy.ANY_PUBLIC, AppEnv.TEST), draw=lambda: value
+    )
+    payment = PaymentInput(AMOUNT, Currency.RUB, "order", {}, MOCK_WEBHOOK_URL)
+    await create("draw-key", payment, uuid7())
+    [row] = repo.inserted
+    return GatewayRequest(row.payment_id, 1, row.amount, row.currency, row.simulate_decline)
+
+
 @pytest.mark.case("PAY-01")
 @pytest.mark.parametrize("mode", MODES)
 async def test_all_ten_draw_values(mode: GatewayFailureMode) -> None:
-    results: list[ProcessOutcome] = []
-    for value in range(GATEWAY_DECLINE_DRAW_RANGE):
-        # Same rule as T1 in CreatePayment: only 0 is the negative outcome.
-        req = request(simulate_decline=value == 0)
-        results.append(await outcome_or_error(gateway(mode), req))
+    # simulate_decline comes from the real T1 mapping, not from a copy of the rule.
+    stored = [await stored_request(value) for value in range(GATEWAY_DECLINE_DRAW_RANGE)]
+    assert [r.simulate_decline for r in stored] == [True] + [False] * 9
+    results = [await outcome_or_error(gateway(mode), r) for r in stored]
     assert results.count(ProcessOutcome.SUCCEEDED) == 9
     negative = (
         ProcessOutcome.DECLINED
@@ -168,10 +185,26 @@ def test_production_wiring_uses_real_sleep_and_csprng() -> None:
     }
 
 
-def test_mode_is_not_a_setting() -> None:
-    # Spec §8.2: a domain constant replaced only through DI, never from the environment.
+@pytest.mark.parametrize("env_name", ["GATEWAY_FAILURE_MODE", "gateway_failure_mode"])
+def test_mode_is_not_a_setting(monkeypatch: pytest.MonkeyPatch, env_name: str) -> None:
+    """Spec §8.2: a domain constant replaced only through DI, never from the environment."""
+    monkeypatch.setenv(env_name, GatewayFailureMode.TRANSIENT)
     for model in (ApiSettings, WorkerSettings):
-        assert not any("gateway" in name for name in model.model_fields)
+        prefix = str(model.model_config.get("env_prefix", ""))
+        for name, info in model.model_fields.items():
+            names = [prefix + name, info.alias, info.validation_alias, info.serialization_alias]
+            assert not any("gateway" in str(n).lower() for n in names if n is not None)
+        settings = model()
+        assert not settings.model_extra
+        assert not hasattr(settings, "gateway_failure_mode")
+    assert EmulatedGateway().mode is GatewayFailureMode.DECLINED
+
+
+def test_port_result_excludes_technical_failure() -> None:
+    assert set(get_args(GatewayOutcome.__value__)) == {
+        ProcessOutcome.SUCCEEDED,
+        ProcessOutcome.DECLINED,
+    }
 
 
 def test_mode_accepts_enum_value_and_rejects_unknown() -> None:
@@ -246,12 +279,16 @@ async def test_wait_is_asynchronous() -> None:
 async def test_cancellation_during_pause_propagates_without_outcome(
     stream: io.StringIO,
 ) -> None:
+    entered = asyncio.Event()
+
     async def forever(_seconds: float) -> None:
+        entered.set()
         await asyncio.Event().wait()
 
     gw = EmulatedGateway(sleep=forever, randbelow=fixed(0))
     task = asyncio.create_task(gw.charge(request(simulate_decline=False)))
-    await asyncio.sleep(0)
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    assert not task.done()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
