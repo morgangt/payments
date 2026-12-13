@@ -5,17 +5,18 @@ networks are internal, who is attached to which network, which secrets and mount
 gets, the hardening of every container, restart and stop policies, start order and
 healthchecks. Everything is an allowlist derived from the committed files: top-level keys,
 service keys, build options, network and secret specs, mounts (named volumes and read-only
-binds of the ``tools/`` files listed below), tmpfs paths, profiles. A key nobody uses today is
-a violation, whatever it would do.
+binds of the ``tools/`` files listed below, each at its own target), tmpfs paths, profiles. A
+key nobody uses today is a violation, whatever it would do.
 
 Three rule sets: ``local`` (``compose.yaml``), ``test`` (``compose.test.yaml``) and ``dev``
 (``compose.yaml`` with the ``compose.dev.yaml`` overlay, spec §8.5). ``dev`` is ``local`` with
 exactly the deviations the overlay is for and nothing more: PostgreSQL (5432) and the RabbitMQ
 management UI (15672) published on 127.0.0.1 through the non-internal ``dev-host`` network,
 which only those two join; read-only binds of ``src/`` (and ``migrations/``, ``tests/``,
-``mock/``, ``tools/`` where the overlay mounts them); a writable root filesystem for migrate,
-api, consumer and qa. Everything else — secrets, hardening, the API forwarder, egress — is held
-to the ``local`` rules. Note that ``dev-host``, like ``edge``, has a route out of Docker.
+``mock/``, ``tools/`` where the overlay mounts them, each over its image copy only); a
+writable root filesystem for api, consumer and qa, as §8.5 lists them. Everything else —
+secrets, hardening, the API forwarder, egress — is held to the ``local`` rules. Note that
+``dev-host``, like ``edge``, has a route out of Docker.
 
 The model is either the raw YAML of the compose files (unit tests) or the resolved JSON of
 ``docker compose config --format json`` (``tools/stack_check.sh``); both short and long
@@ -34,6 +35,7 @@ prints one line per violation and exits 1 if there is any.
 from __future__ import annotations
 
 import json
+import posixpath
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -130,7 +132,8 @@ DEV_PORTS: Final[Mapping[str, list[tuple[str, int]]]] = {
     "postgres": [(LOOPBACK, 5432)],
     "rabbitmq": [(LOOPBACK, 15672)],
 }
-DEV_WRITABLE_ROOT: Final = frozenset({"migrate", "api", "consumer", "qa"})
+# §8.5 names api, consumer and qa; migrate runs once and keeps its read-only root.
+DEV_WRITABLE_ROOT: Final = frozenset({"api", "consumer", "qa"})
 
 # Named volumes per service.
 VOLUMES: Final[Mapping[str, frozenset[str]]] = {
@@ -139,44 +142,60 @@ VOLUMES: Final[Mapping[str, frozenset[str]]] = {
     "webhook-mock": frozenset({"mock-data"}),
 }
 
-_POSTGRES_BINDS: Final[Mapping[str, bool]] = {
-    "tools/init-db.sh": False,
-    "tools/init-db.sql": False,
-    "tools/pg_hba.conf": False,
+
+@dataclass(frozen=True, slots=True)
+class Bind:
+    """Where an allowed bind source goes in the container, and whether it may be writable."""
+
+    target: str
+    writable: bool = False
+
+
+_POSTGRES_BINDS: Final[Mapping[str, Bind]] = {
+    "tools/init-db.sh": Bind("/docker-entrypoint-initdb.d/10-init-db.sh"),
+    "tools/init-db.sql": Bind("/etc/postgresql/init-db.sql"),
+    "tools/pg_hba.conf": Bind("/etc/postgresql/pg_hba.conf"),
 }
-_RABBIT_BINDS: Final[Mapping[str, bool]] = {
-    "tools/rabbitmq-entrypoint.sh": False,
-    "tools/rabbitmq.conf": False,
+_RABBIT_BINDS: Final[Mapping[str, Bind]] = {
+    "tools/rabbitmq-entrypoint.sh": Bind("/usr/local/bin/payments-rabbitmq-entrypoint"),
+    "tools/rabbitmq.conf": Bind("/etc/rabbitmq/conf.d/90-payments.conf"),
 }
-# Bind mounts per service: project-relative source -> may be writable.
-_LOCAL_BINDS: Final[Mapping[str, Mapping[str, bool]]] = {
+_RABBIT_DEFINITIONS: Final = "/etc/rabbitmq/payments/definitions.json"
+_ARTIFACTS: Final[Mapping[str, Bind]] = {"artifacts": Bind("/app/artifacts", writable=True)}
+# Bind mounts per service: project-relative source -> its target and whether it may be writable.
+_LOCAL_BINDS: Final[Mapping[str, Mapping[str, Bind]]] = {
     "postgres": _POSTGRES_BINDS,
-    "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions.json": False},
-    PUBLISHER: {"tools/nginx-api-proxy.conf": False},
-    "qa": {"artifacts": True},
+    "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions.json": Bind(_RABBIT_DEFINITIONS)},
+    PUBLISHER: {"tools/nginx-api-proxy.conf": Bind("/etc/payments/nginx.conf")},
+    "qa": _ARTIFACTS,
 }
-BINDS: Final[Mapping[Stack, Mapping[str, Mapping[str, bool]]]] = {
+_APP_SRC: Final = Bind("/app/src")
+BINDS: Final[Mapping[Stack, Mapping[str, Mapping[str, Bind]]]] = {
     "local": _LOCAL_BINDS,
-    # The overlay mounts the code read-only over the image copies.
+    # The overlay mounts the code read-only over the image copies, and nowhere else.
     "dev": {
         **_LOCAL_BINDS,
-        "migrate": {"src": False, "migrations": False},
-        "api": {"src": False},
-        "consumer": {"src": False},
+        "migrate": {"src": _APP_SRC, "migrations": Bind("/app/migrations")},
+        "api": {"src": _APP_SRC},
+        "consumer": {"src": _APP_SRC},
         "qa": {
-            **_LOCAL_BINDS["qa"],
-            "src": False,
-            "tests": False,
-            "mock": False,
-            "tools": False,
+            **_ARTIFACTS,
+            "src": _APP_SRC,
+            "tests": Bind("/app/tests"),
+            "mock": Bind("/app/mock"),
+            "tools": Bind("/app/tools"),
         },
     },
     "test": {
         "postgres": _POSTGRES_BINDS,
-        "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions-test.json": False},
-        "qa": {"artifacts": True},
+        "rabbitmq": {
+            **_RABBIT_BINDS,
+            "tools/rabbitmq-definitions-test.json": Bind(_RABBIT_DEFINITIONS),
+        },
+        "qa": _ARTIFACTS,
     },
 }
+BOOTSTRAP_TARGET: Final = "/secrets"
 
 # service -> {dependency: condition}
 DEPENDS_ON: Final[Mapping[str, Mapping[str, str]]] = {
@@ -281,6 +300,7 @@ class Mount:
     kind: str  # bind | volume | tmpfs | anonymous | other
     source: str
     read_only: bool
+    target: str = ""  # normalised; "" when the entry names none
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -330,16 +350,23 @@ def mounts(service: Mapping[str, Any]) -> list[Mount]:
                 kind = "anonymous"
             elif kind not in {"bind", "volume", "tmpfs"}:
                 kind = "other"
-            result.append(Mount(kind, source, bool(entry.get("read_only"))))
+            target = _target(entry.get("target"))
+            result.append(Mount(kind, source, bool(entry.get("read_only")), target))
             continue
         parts = str(entry).split(":")
         if len(parts) == 1:
-            result.append(Mount("anonymous", "", False))
+            result.append(Mount("anonymous", "", False, _target(parts[0])))
             continue
         source, mode = parts[0], parts[2] if len(parts) > 2 else ""
         kind = "bind" if source.startswith((".", "/", "~", "$")) or not source else "volume"
-        result.append(Mount(kind, source, "ro" in mode.split(",")))
+        result.append(Mount(kind, source, "ro" in mode.split(","), _target(parts[1])))
     return result
+
+
+def _target(value: Any) -> str:
+    """The mount point as the container sees it: ``/app/src/`` and ``/app//src`` are
+    ``/app/src``; a missing one stays empty."""
+    return posixpath.normpath(str(value)) if value else ""
 
 
 def _relative(source: str, root: str | None) -> str | None:
@@ -576,9 +603,16 @@ def _mounts(
             problems.append(f"{name}: {mount.kind} mounts are not allowed")
             continue
         relative = _relative(mount.source, root)
-        if relative is None or relative not in allowed_binds:
+        allowed = None if relative is None else allowed_binds.get(relative)
+        if allowed is None:
             problems.append(f"{name}: bind mount of {mount.source!r} is not allowed")
-        elif not mount.read_only and not allowed_binds[relative]:
+        elif mount.target != allowed.target:
+            # Over /run/secrets, the entrypoint or another file it would hide what is there.
+            problems.append(
+                f"{name}: bind mount of {relative} must go to {allowed.target}, "
+                f"got {mount.target!r}"
+            )
+        elif not mount.read_only and not allowed.writable:
             problems.append(f"{name}: bind mount of {relative} must be read-only")
     return problems
 
@@ -717,8 +751,11 @@ def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[s
             len(binds) != 1
             or binds[0].kind != "bind"
             or _relative(binds[0].source, root) != expected
+            or binds[0].target != BOOTSTRAP_TARGET
         ):
-            problems.append(f"{name}: the only mount must be the bind of ./{expected}")
+            problems.append(
+                f"{name}: the only mount must be the bind of ./{expected} at {BOOTSTRAP_TARGET}"
+            )
     return problems
 
 
