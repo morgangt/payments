@@ -21,10 +21,11 @@ from payments.domain.constants import AppEnv, WebhookUrlPolicy, url_policy_for
 from payments.observability import register_secret
 
 _SECRET_FORMAT = re.compile(r"[0-9a-fA-F]{64}")
-_FORBIDDEN_DB_USERS = frozenset({"postgres", "migrator", "payments_test"})
+# The superusers of the image (postgres) and of the stacks (POSTGRES_USER payments_admin).
+_FORBIDDEN_DB_USERS = frozenset({"postgres", "payments_admin", "migrator", "payments_test"})
 # The schema owner must not be the superuser, the test role or one of the runtime roles.
 _FORBIDDEN_MIGRATOR_USERS = frozenset(
-    {"postgres", "payments_test", "payments_api", "payments_worker"}
+    {"postgres", "payments_admin", "payments_test", "payments_api", "payments_worker"}
 )
 
 

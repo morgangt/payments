@@ -947,7 +947,7 @@ def test_diag_settings_refuse_other_secrets(secret: str) -> None:
         DiagSettings(diag_db_user="diag_it_1f2e", diag_db_password_secret=secret)
 
 
-@pytest.mark.parametrize("user", ["postgres", "migrator", "payments_test"])
+@pytest.mark.parametrize("user", ["postgres", "payments_admin", "migrator", "payments_test"])
 def test_diag_settings_refuse_owner_and_superuser(user: str) -> None:
     with pytest.raises((ConfigError, ValidationError), match="DIAG_DB_USER must not be"):
         DiagSettings(diag_db_user=user)
