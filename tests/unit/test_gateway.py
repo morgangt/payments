@@ -22,7 +22,7 @@ from payments.adapters.gateway import (
 )
 from payments.adapters.urlpolicy import UrlPolicy
 from payments.application.create_payment import CreatePayment, PaymentInput
-from payments.application.ports import GatewayOutcome, GatewayRequest, PaymentGateway
+from payments.application.ports import GatewayOutcome, GatewayRequest
 from payments.domain.constants import (
     GATEWAY_DECLINE_DRAW_RANGE,
     GATEWAY_FAILURE_MODE,
@@ -44,33 +44,13 @@ from payments.domain.transitions import PaymentState, ProcessOutcome, decide_pro
 from payments.observability import JsonFormatter
 from payments.settings import ApiSettings, WorkerSettings
 from tests.fakes import FakeRepository
+from tests.gateway_support import MODES, FakeClock, fixed, gateway, outcome_or_error
 
 pytestmark = pytest.mark.unit
 
-MODES = list(GatewayFailureMode)
 PAYMENT_ID = UUID("3689ca50-7e13-44c9-85d8-42779f371ac0")
 # Distinctive digits so a leak into the log is easy to spot.
 AMOUNT = Decimal("987654.32")
-
-
-class FakeClock:
-    """Monotonic clock advanced only by the emulator's sleep; records every pause."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-        self.sleeps: list[float] = []
-
-    async def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-
-def fixed(offset: int) -> Any:
-    def randbelow(n: int) -> int:
-        assert n == DELAY_CHOICES
-        return offset
-
-    return randbelow
 
 
 def request(
@@ -82,20 +62,6 @@ def request(
     payment_id: UUID = PAYMENT_ID,
 ) -> GatewayRequest:
     return GatewayRequest(payment_id, attempt, amount, currency, simulate_decline)
-
-
-def gateway(
-    mode: GatewayFailureMode, clock: FakeClock | None = None, offset: int = 0
-) -> EmulatedGateway:
-    return EmulatedGateway(mode=mode, sleep=(clock or FakeClock()).sleep, randbelow=fixed(offset))
-
-
-async def outcome_or_error(gw: PaymentGateway, req: GatewayRequest) -> ProcessOutcome:
-    """What the ``payment.process`` stage feeds into ``decide_process``."""
-    try:
-        return await gw.charge(req)
-    except GatewayUnavailableBeforeExecution:
-        return ProcessOutcome.TRANSIENT_ERROR
 
 
 @pytest.fixture

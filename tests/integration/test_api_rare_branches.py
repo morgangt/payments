@@ -259,13 +259,18 @@ async def test_every_timestamp_column_is_timestamptz(admin: Any) -> None:
     rows = await admin.fetch(
         """
         SELECT table_name, column_name, data_type FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name IN ('payments', 'outbox')
+        WHERE table_schema = 'public'
             AND (data_type LIKE 'timestamp%' OR data_type LIKE 'time %' OR data_type = 'date')
         """
     )
 
-    assert rows  # created_at, processed_at, available_at, ...
-    assert {row["data_type"] for row in rows} == {"timestamp with time zone"}
+    # Every table of the schema, so a table added later is covered without editing this test.
+    assert {row["table_name"] for row in rows} >= {"payments", "outbox"}
+    assert [
+        f"{row['table_name']}.{row['column_name']}: {row['data_type']}"
+        for row in rows
+        if row["data_type"] != "timestamp with time zone"
+    ] == []
 
 
 # --- OPS-11 -------------------------------------------------------------------------------

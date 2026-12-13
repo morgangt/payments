@@ -20,7 +20,7 @@ from payments.domain.constants import (
     GatewayFailureMode,
 )
 from payments.domain.transitions import ProcessOutcome
-from tests.unit.test_gateway import MODES, FakeClock, gateway, outcome_or_error
+from tests.gateway_support import MODES, FakeClock, gateway, outcome_or_error
 
 pytestmark = pytest.mark.property
 
