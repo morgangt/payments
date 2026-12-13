@@ -1406,10 +1406,28 @@ def test_inputs_hash_follows_the_exec_bit_and_symlinks(tmp_path: Path) -> None:
     (root / "src" / "link.py").symlink_to("missing.py")  # dangling: the target name counts
     assert _hash(root) not in (None, clean, linked)
     (root / "src" / "link.py").unlink()
-    (root / "src" / "linked").symlink_to(tmp_path, target_is_directory=True)  # not walked
-    assert _hash(root) not in (None, clean)
-    (root / "src" / "linked").unlink()
     assert _hash(root) == clean
+
+
+def test_inputs_hash_follows_the_content_behind_a_link(tmp_path: Path) -> None:
+    root = _project(tmp_path / "project")
+    outside = tmp_path / "shared.py"
+    outside.write_text("A = 1\n", encoding="utf-8")
+    (root / "src" / "shared.py").symlink_to(outside)
+    linked = _hash(root)
+    assert linked is not None
+    outside.write_text("A = 2\n", encoding="utf-8")  # same link, other code
+    assert _hash(root) not in (None, linked)
+    outside.unlink()
+    assert _hash(root) not in (None, linked)  # now dangling
+
+
+@pytest.mark.parametrize("where", ["src/linked", "mock"])
+def test_inputs_hash_refuses_a_link_to_a_directory(tmp_path: Path, where: str) -> None:
+    root = _project(tmp_path / "project")
+    (tmp_path / "elsewhere").mkdir()
+    (root / where).symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    assert _hash(root) is None  # its files could change unnoticed
 
 
 def test_inputs_hash_of_an_input_that_is_a_file_or_a_link(tmp_path: Path) -> None:
@@ -1419,7 +1437,7 @@ def test_inputs_hash_of_an_input_that_is_a_file_or_a_link(tmp_path: Path) -> Non
     as_file = _hash(root)
     assert as_file not in (None, clean)
     (root / "mock").unlink()
-    (root / "mock").symlink_to(root / "src", target_is_directory=True)
+    (root / "mock").symlink_to(root / "tools" / "run.sh")
     assert _hash(root) not in (None, clean, as_file)
 
 

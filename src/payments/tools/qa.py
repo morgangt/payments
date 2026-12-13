@@ -600,9 +600,11 @@ def inputs_hash(root: Path, artifacts: Path) -> str | None:
 
     Covers ``INPUT_DIRS`` and the top-level ``INPUT_GLOBS`` files: for each file in sorted
     order its relative path, whether it is executable (or a symlink, then its target) and the
-    SHA-256 of its bytes. Caches (``__pycache__``, ``.venv``, ...) and the run directory are left
-    out. It needs no git, so it also works in the qa image, which is built without ``.git``.
-    ``None`` when a file or directory cannot be read.
+    SHA-256 of its bytes. A symlink to a file counts with the file's bytes, wherever the file
+    is; a dangling one with its target only. Caches (``__pycache__``, ``.venv``, ...) and the run
+    directory are left out. It needs no git, so it also works in the qa image, which is built
+    without ``.git``. ``None`` when a file or directory cannot be read, and for a symlink to a
+    directory, which is not walked: its files could change unnoticed.
     """
     digest = hashlib.sha256()
     try:
@@ -610,7 +612,11 @@ def inputs_hash(root: Path, artifacts: Path) -> str | None:
         for path in files:
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
-                kind, content = b"l", os.fsencode(path.readlink())
+                target = os.fsencode(path.readlink())
+                if path.exists():  # a link to a directory fails to read: IsADirectoryError
+                    kind, content = b"l" + target + b"\0", path.read_bytes()
+                else:
+                    kind, content = b"L", target
             else:
                 kind = b"x" if info.st_mode & 0o111 else b"-"
                 content = path.read_bytes()
@@ -629,8 +635,8 @@ def _hash_or_refuse(root: Path, artifacts: Path) -> str:
     inputs = inputs_hash(root, artifacts)
     if inputs is None:
         raise UsageError(
-            "cannot hash the project inputs (an unreadable file?), so a continued run could"
-            " not be told apart from changed code"
+            "cannot hash the project inputs (an unreadable file, a link to a directory?), so a"
+            " continued run could not be told apart from changed code"
         )
     return inputs
 
