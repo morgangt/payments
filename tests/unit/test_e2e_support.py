@@ -6,6 +6,8 @@ rely on honest without it.
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import json
 import math
 import socket
@@ -29,11 +31,12 @@ from tests.e2e import conftest as e2e_conftest
 from tests.e2e import stack as e2e
 from tests.e2e.summary import (
     FILE_NAME,
+    SEC10_PARTS,
     Summary,
     burst_section,
     latency_stats,
     percentile,
-    sec10_section,
+    sec10_part,
     summary_path,
     unsettled_section,
 )
@@ -883,15 +886,76 @@ def test_a_failed_burst_writes_a_summary_qa_accepts(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("internet", [True, False])
-def test_the_sec10_section_is_one_qa_accepts(tmp_path: Path, internet: bool) -> None:
+def _run_sec10_part(summary: Summary, part: str, *, fails: bool) -> None:
+    with contextlib.suppress(AssertionError), sec10_part(summary, part):
+        assert not fails
+
+
+@pytest.mark.parametrize(
+    ("ran", "expected"),
+    [
+        ({"hermetic": False}, {"hermetic": "passed", "internet": None}),
+        ({"hermetic": True}, {"hermetic": "failed", "internet": None}),
+        ({"internet": False}, {"hermetic": None, "internet": "passed"}),  # -k on that part only
+        ({"internet": True}, {"hermetic": None, "internet": "failed"}),
+        ({"hermetic": False, "internet": True}, {"hermetic": "passed", "internet": "failed"}),
+        ({"hermetic": True, "internet": False}, {"hermetic": "failed", "internet": "passed"}),
+    ],
+)
+def test_the_sec10_section_holds_the_outcome_of_each_part_that_ran(
+    tmp_path: Path, ran: dict[str, bool], expected: dict[str, str | None]
+) -> None:
     summary = Summary(tmp_path / FILE_NAME, project="e2e-0123abcd")
     summary.data["mode"] = "host"
-    summary.record("sec10", sec10_section(internet=internet))
+    for part, fails in ran.items():
+        _run_sec10_part(summary, part, fails=fails)
 
     data = _written(summary)
     assert _summary_problems(data) == []
-    assert data["scenarios"]["sec10"] == {"case": "SEC-10", "sec10_internet": internet}
+    assert data["scenarios"] == {"sec10": {"case": "SEC-10", **expected}}
+
+
+def test_a_sec10_part_that_is_interrupted_is_failed(tmp_path: Path) -> None:
+    summary = Summary(tmp_path / FILE_NAME, project="")
+    with pytest.raises(KeyboardInterrupt), sec10_part(summary, "internet"):
+        raise KeyboardInterrupt
+    assert summary.data["scenarios"]["sec10"]["internet"] == "failed"
+
+
+def test_an_unknown_sec10_part_is_refused(tmp_path: Path) -> None:
+    summary = Summary(tmp_path / FILE_NAME, project="")
+    with pytest.raises(ValueError, match="unknown SEC-10 part"), sec10_part(summary, "public"):
+        pass
+    assert summary.data["scenarios"] == {}
+
+
+def _sec10_tests() -> dict[str, ast.FunctionDef]:
+    tree = ast.parse((ROOT / "tests/e2e/test_egress.py").read_text(encoding="utf-8"))
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and any("SEC-10" in ast.unparse(decorator) for decorator in node.decorator_list)
+    }
+
+
+def test_each_sec10_test_records_its_own_part_around_its_whole_body() -> None:
+    parts: dict[str, str] = {}
+    for name, node in _sec10_tests().items():
+        assert "summary" in [arg.arg for arg in node.args.args], name
+        assert len(node.body) == 1, name
+        (statement,) = node.body
+        assert isinstance(statement, ast.With), name
+        (item,) = statement.items
+        call = item.context_expr
+        assert isinstance(call, ast.Call), name
+        assert ast.unparse(call.func) == "sec10_part", name
+        assert ast.unparse(call.args[0]) == "summary", name
+        part = call.args[1]
+        assert isinstance(part, ast.Constant), name
+        assert isinstance(part.value, str), name
+        parts[name] = part.value
+    assert sorted(parts.values()) == sorted(SEC10_PARTS), parts
 
 
 def test_a_burst_without_deliveries_has_no_latency_section() -> None:
