@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from payments.settings import ApiSettings, ConfigError, WorkerSettings, read_secret
+from payments.settings import (
+    ApiSettings,
+    ConfigError,
+    MigratorSettings,
+    WorkerSettings,
+    read_secret,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -228,3 +234,68 @@ def test_invalid_values_do_not_echo_input(
     with pytest.raises(ValidationError) as exc:
         ApiSettings(secrets_dir=secrets_dir)
     assert "SECRETVALUE" not in str(exc.value)
+
+
+MIGRATOR_PASSWORD = "f" * 64
+
+
+@pytest.fixture
+def migrator_secrets(tmp_path: Path) -> Path:
+    (tmp_path / "db_migrator_password").write_text(MIGRATOR_PASSWORD + "\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_migrator_connects_as_schema_owner(migrator_secrets: Path) -> None:
+    settings = MigratorSettings(secrets_dir=migrator_secrets)
+    assert settings.db_user == "migrator"
+    assert (settings.db_host, settings.db_port, settings.db_name) == ("postgres", 5432, "payments")
+    password = settings.load_db_password()
+    assert password.get_secret_value() == MIGRATOR_PASSWORD
+    url = settings.database_url(settings.db_user, password)
+    assert MIGRATOR_PASSWORD not in str(url)
+    assert MIGRATOR_PASSWORD not in repr(settings)
+    assert url.username == "migrator"
+
+
+def test_migrator_needs_only_its_own_secret(
+    migrator_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No webhook configuration is validated for migrations, even in production.
+    monkeypatch.setenv("APP_ENV", "production")
+    assert MigratorSettings(secrets_dir=migrator_secrets).load_db_password()
+
+
+@pytest.mark.case("SEC-09")
+@pytest.mark.parametrize("content", [None, "", "f" * 63, "z" * 64])
+def test_migrator_secret_missing_or_malformed(tmp_path: Path, content: str | None) -> None:
+    if content is not None:
+        (tmp_path / "db_migrator_password").write_text(content, encoding="utf-8")
+    settings = MigratorSettings(secrets_dir=tmp_path)
+    with pytest.raises(ConfigError, match="db_migrator_password"):
+        settings.load_db_password()
+
+
+@pytest.mark.parametrize("user", ["postgres", "payments_api", "payments_worker", "payments_test"])
+def test_migrator_rejects_superuser_runtime_and_test_roles(
+    migrator_secrets: Path, monkeypatch: pytest.MonkeyPatch, user: str
+) -> None:
+    monkeypatch.setenv("DB_USER", user)
+    with pytest.raises(ConfigError, match="schema owner"):
+        MigratorSettings(secrets_dir=migrator_secrets)
+
+
+def test_migrator_role_can_be_renamed(
+    migrator_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DB_USER", "payments_owner")
+    assert MigratorSettings(secrets_dir=migrator_secrets).db_user == "payments_owner"
+
+
+@pytest.mark.parametrize("settings_cls", [ApiSettings, WorkerSettings])
+def test_runtime_settings_still_reject_migrator(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch, settings_cls: type
+) -> None:
+    """The migrator's own validator does not leak into the runtime settings."""
+    monkeypatch.setenv("DB_USER", "migrator")
+    with pytest.raises(ConfigError, match="service's own role"):
+        settings_cls(secrets_dir=secrets_dir)
