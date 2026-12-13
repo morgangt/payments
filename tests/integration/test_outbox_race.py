@@ -34,19 +34,28 @@ from tests.integration.worker_process import Stack, WebhookMock, eventually
 pytestmark = [pytest.mark.integration, pytest.mark.concurrency, pytest.mark.timeout(120)]
 
 
-async def lock_waiters(stack: Stack, count: int, seconds: float = 4.0) -> None:
-    """``count`` sessions of the stack's database wait on a row lock.
+async def publisher_waits_for_t2(stack: Stack, seconds: float = 4.0) -> None:
+    """The Publisher's ``mark_published`` UPDATE waits on a lock held by the open T2.
 
-    Bounded below the worker role's ``lock_timeout`` (5 s): past it the UPDATE would fail.
+    Only that session counts: the waiter is an ``UPDATE outbox`` setting ``published_at`` and every
+    session blocking it is idle in a transaction, which is T2 parked at its barrier. Bounded
+    below the worker role's ``lock_timeout`` (5 s): past it the UPDATE would fail.
     """
     deadline = time.monotonic() + seconds
-
-    query = (
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
-    )
-    while (found := await stack.fetchval(query)) < count:
-        assert time.monotonic() < deadline, f"{found} of {count} sessions wait on a lock"
+    query = r"""
+        SELECT count(*) FROM pg_stat_activity AS waiter
+        WHERE waiter.datname = current_database()
+          AND waiter.wait_event_type = 'Lock'
+          AND waiter.query ~ '^UPDATE outbox SET .*\mpublished_at\s*='
+          AND cardinality(pg_blocking_pids(waiter.pid)) > 0
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_stat_activity AS blocker
+              WHERE blocker.pid = ANY (pg_blocking_pids(waiter.pid))
+                AND blocker.state <> 'idle in transaction'
+          )
+    """
+    while (found := await stack.fetchval(query)) != 1:
+        assert time.monotonic() < deadline, f"{found} Publisher UPDATEs wait for T2"
         await asyncio.sleep(0.02)
 
 
@@ -77,7 +86,7 @@ async def test_handled_before_published_creates_nothing_twice_and_loses_nothing(
             # UPDATE of the same task row runs into that lock and waits.
             t2 = await barriers.hit(Point.T2_BEFORE_COMMIT, child.process, attempt=1)
             await confirmed.release()
-            await lock_waiters(stack, 1)
+            await publisher_waits_for_t2(stack)
             row = await first_task()
             assert (row["handled_at"], row["published_at"]) == (None, None)
             await t2.release()
@@ -101,6 +110,9 @@ async def test_handled_before_published_creates_nothing_twice_and_loses_nothing(
     assert len(await stack.tasks(payment_id, "webhook.send")) == 1
     assert len(await stack.tasks(payment_id)) == 2
     assert [e for e in child.logs if e["level"] in {"WARNING", "ERROR"}] == []
+    # A deadlock would end one of the transactions with an error, logged by the worker: the
+    # check of the log above is the real guard. pg_stat_database is a cumulative statistic
+    # flushed with a delay, so the counter below can only confirm it, never catch a miss.
     deadlocks = "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()"
     assert await stack.fetchval(deadlocks) == 0
     view = await webhook.event(done["event_id"])

@@ -329,6 +329,10 @@ async def test_restart_during_the_retry_delay_keeps_counter_deadline_and_event(
             return await stack.payment(payment_id)
 
         await eventually(payment, lambda row: row["webhook_attempts"] == 2)
+        # The scenario assumes the stop completes inside the 4 s delay: the poll above sees
+        # T3 of attempt 2 within 0.1 s, and a SIGTERM with nothing in flight takes well under
+        # a second. If a very slow machine ever missed it, the check of ``ahead`` below
+        # fails with its own message; it can't pass by accident.
         # SIGTERM: the handler in flight commits and acknowledges before the process exits.
         code, _ = await child.stop()
     assert code == 0

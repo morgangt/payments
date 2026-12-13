@@ -223,6 +223,21 @@ def test_coverage_measures_everything() -> None:
         assert not path.exists() or "coverage:" not in path.read_text(encoding="utf-8")
 
 
+_IMPORT_CALLS = frozenset({"import_module", "__import__"})
+
+
+def _imported_by_call(node: ast.Call) -> list[str]:
+    """``importlib.import_module("x")`` / ``import_module("x")`` / ``__import__("x")``."""
+    func = node.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    if name not in _IMPORT_CALLS or not node.args:
+        return []
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        return [first.value]
+    return []
+
+
 def imports_from_tests(tree: ast.Module) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -230,6 +245,8 @@ def imports_from_tests(tree: ast.Module) -> list[tuple[int, str]]:
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             modules = [node.module or ""]
+        elif isinstance(node, ast.Call):
+            modules = _imported_by_call(node)
         else:
             continue
         found += [(node.lineno, name) for name in modules if name.split(".")[0] == "tests"]
@@ -255,9 +272,19 @@ def test_runtime_has_no_test_barriers() -> None:
 
     assert found == []
     assert len(files) > 30
-    assert imports_from_tests(ast.parse("from tests.barriers import Point\nimport tests")) == [
+    sample = (
+        "from tests.barriers import Point\n"
+        "import tests\n"
+        "importlib.import_module('tests.barriers')\n"
+        "__import__('tests')\n"
+        "import_module('testsuite')\n"
+        "importlib.import_module(name)\n"
+    )
+    assert imports_from_tests(ast.parse(sample)) == [
         (1, "tests.barriers"),
         (2, "tests"),
+        (3, "tests.barriers"),
+        (4, "tests"),
     ]
 
 
