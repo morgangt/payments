@@ -33,6 +33,7 @@ from payments.db.outbox import (
     default_jitter_ms,
     verify_task,
 )
+from payments.db.repo import transient_state
 from payments.domain.constants import PUBLISH_BACKOFF_JITTER_MS, TaskKind
 from payments.domain.messages import AnyEnvelope, build_envelope
 
@@ -215,8 +216,19 @@ def _wrapped(orig: BaseException, *, invalidated: bool = False) -> sa_exc.DBAPIE
         ("23505", StorageErrorCode.INTEGRITY),
         ("23514", StorageErrorCode.INTEGRITY),
         ("42501", StorageErrorCode.ERROR),
-        ("40001", StorageErrorCode.ERROR),
         ("XX000", StorageErrorCode.ERROR),
+        # The rest of the shared transient list (payments.db.repo.transient_state).
+        ("40001", StorageErrorCode.TRANSIENT),
+        ("40P01", StorageErrorCode.TRANSIENT),
+        ("40003", StorageErrorCode.TRANSIENT),
+        ("57000", StorageErrorCode.TRANSIENT),
+        ("25P04", StorageErrorCode.TRANSIENT),
+        ("58000", StorageErrorCode.TRANSIENT),
+        ("25006", StorageErrorCode.TRANSIENT),
+        ("57P04", StorageErrorCode.CONNECTION),
+        # Not in it: they repeat.
+        ("40002", StorageErrorCode.ERROR),
+        ("58P01", StorageErrorCode.ERROR),
     ],
 )
 def test_sqlstate_is_classified(sqlstate: str, code: StorageErrorCode) -> None:
@@ -424,3 +436,12 @@ async def test_corrupt_row_is_an_error_when_found_then_a_warning(
     assert fields == {"outbox_id": OUTBOX_ID, "payment_id": PAYMENT_ID, "publish_attempts": 8}
     assert "attacker" not in caplog.text
     assert engine.rows == []  # invalid_task recorded with the backoff
+
+
+@given(st.text(alphabet="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=5, max_size=5))
+def test_publisher_codes_follow_the_shared_transient_list(sqlstate: str) -> None:
+    # Only the log category is the Publisher's own; what is transient is the API's and the
+    # worker's list.
+    code = classify_db_error(_wrapped(_DriverError(sqlstate)))
+    transient = transient_state(sqlstate) is not None
+    assert (code not in {StorageErrorCode.INTEGRITY, StorageErrorCode.ERROR}) is transient
