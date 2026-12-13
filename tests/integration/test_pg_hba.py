@@ -11,7 +11,8 @@ administrator only over loopback inside the container.
 login roles in it), so it can also make the administrator a member. That must not admit the
 administrator from the network: pg_hba.conf rejects it before the group's line. What else
 the ADMIN OPTION allows (handing the group to any role, a predefined one included; making it a
-login role with a password; renaming it) the pins of ``tools/stack_check.sh`` catch, and they
+login role with a password; giving it CREATEDB or CREATEROLE; lifting its connection limit;
+dropping INHERIT; VALID UNTIL; renaming it) the pins of ``tools/stack_check.sh`` catch, and they
 run here with its very SQL.
 """
 
@@ -293,27 +294,89 @@ async def test_the_group_handed_to_a_predefined_role_shows_up_in_the_pin(
             "ALTER ROLE payments_it PASSWORD 'from-the-tester'",
             "ALTER ROLE payments_it PASSWORD NULL",
         ),
+        ("ALTER ROLE payments_it CREATEDB", "ALTER ROLE payments_it NOCREATEDB"),
+        ("ALTER ROLE payments_it CREATEROLE", "ALTER ROLE payments_it NOCREATEROLE"),
+        (
+            "ALTER ROLE payments_it CONNECTION LIMIT 1000",
+            "ALTER ROLE payments_it CONNECTION LIMIT -1",
+        ),
+        ("ALTER ROLE payments_it NOINHERIT", "ALTER ROLE payments_it INHERIT"),
+        (
+            "ALTER ROLE payments_it VALID UNTIL '2100-01-01 00:00:00+00'",
+            "ALTER ROLE payments_it VALID UNTIL 'infinity'",
+        ),
         ("ALTER ROLE payments_it RENAME TO payments_it_renamed", None),
     ],
-    ids=["login-password", "login", "password", "rename"],
+    ids=[
+        "login-password",
+        "login",
+        "password",
+        "createdb",
+        "createrole",
+        "connection-limit",
+        "noinherit",
+        "valid-until",
+        "rename",
+    ],
 )
 async def test_the_tester_may_alter_the_group_and_the_pin_catches_it(
     cluster: Cluster, change: str, undo: str | None
 ) -> None:
-    """ADMIN OPTION on payments_it lets payments_test change the group itself."""
-    group = stack_check_value("IT_GROUP_SQL")
-    assert cluster.admin_sql(group) == "f|t"
+    """ADMIN OPTION on payments_it lets payments_test change the group itself; every such
+    change shows up in the role pin of the test stack."""
+    assert _roles(cluster) == _TEST_ROLES
     tester = await cluster.tester()
     try:
         await tester.execute(change)
         try:
-            changed = cluster.admin_sql(group)
+            changed = _roles(cluster)
         finally:
             await tester.execute(undo or "ALTER ROLE payments_it_renamed RENAME TO payments_it")
+            if "VALID UNTIL" in change:  # 'infinity' is not "none": back to NULL as init-db.sh
+                cluster.admin_sql(
+                    "UPDATE pg_authid SET rolvaliduntil = NULL WHERE rolname = 'payments_it'"
+                )
     finally:
         await tester.close()
-    assert changed != "f|t"
-    assert cluster.admin_sql(group) == "f|t"
+    assert changed != _TEST_ROLES
+    assert _roles(cluster) == _TEST_ROLES
+
+
+@pytest.mark.parametrize(
+    ("attribute", "undo"),
+    [("SUPERUSER", "NOSUPERUSER"), ("REPLICATION", "NOREPLICATION"), ("BYPASSRLS", "NOBYPASSRLS")],
+)
+async def test_the_attributes_only_a_superuser_grants_are_pinned_as_well(
+    cluster: Cluster, attribute: str, undo: str
+) -> None:
+    """Out of payments_test's reach, but a change by hand still fails the pin."""
+    for role in ("payments_it", "payments_api"):
+        cluster.admin_sql(f"ALTER ROLE {role} {attribute}")
+        try:
+            changed = _roles(cluster)
+        finally:
+            cluster.admin_sql(f"ALTER ROLE {role} {undo}")
+        assert changed != _TEST_ROLES
+    assert _roles(cluster) == _TEST_ROLES
+
+
+async def test_the_tester_cannot_grant_what_only_a_superuser_grants(cluster: Cluster) -> None:
+    tester = await cluster.tester()
+    try:
+        for attribute in ("SUPERUSER", "REPLICATION", "BYPASSRLS"):
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                await tester.execute(f"ALTER ROLE payments_it {attribute}")
+    finally:
+        await tester.close()
+    assert _roles(cluster) == _TEST_ROLES
+
+
+_TEST_ROLES: Final = stack_check_value("TEST_ROLES")
+
+
+def _roles(cluster: Cluster) -> str:
+    """``ROLES_SQL`` of tools/stack_check.sh: every attribute of every role."""
+    return cluster.admin_sql(stack_check_value("ROLES_SQL"))
 
 
 async def test_role_settings_match_the_pin_of_the_test_stack(cluster: Cluster) -> None:

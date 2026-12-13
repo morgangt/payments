@@ -453,6 +453,22 @@ async def test_the_settings_pin_of_stack_check_matches_the_init_script(cluster: 
     ]
 
 
+async def test_the_role_pin_of_stack_check_matches_the_local_stack(cluster: Cluster) -> None:
+    """``ROLES_SQL`` and ``LOCAL_ROLES`` of tools/stack_check.sh: every attribute of every role
+    of a cluster with ``DB_DIAG_ROLE=true``, as ``psql -At`` prints them."""
+    admin = await cluster.admin()
+    try:
+        rows = await admin.fetch(stack_check_value("ROLES_SQL"))
+    finally:
+        await admin.close()
+
+    def text(value: object) -> str:
+        return ("t" if value else "f") if isinstance(value, bool) else str(value)
+
+    printed = "\n".join("|".join(text(value) for value in row.values()) for row in rows)
+    assert printed == stack_check_value("LOCAL_ROLES")
+
+
 async def test_the_same_settings_applied_in_another_order_pass_the_pin(cluster: Cluster) -> None:
     """The role may drop its defaults and set them again; the stored order changes, the pin
     of stack_check.sh (sorted) does not. Its RESET ALL leaves temp_file_limit in place."""

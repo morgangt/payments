@@ -87,6 +87,8 @@ psql_admin --single-transaction --file=- --dbname=postgres \
 SET log_statement = 'none';
 SET log_min_error_statement = 'panic';
 SET log_min_duration_statement = -1;
+SET log_min_duration_sample = -1;
+SET log_transaction_sample_rate = 0;
 
 \getenv pw_migrator PW_MIGRATOR
 \getenv pw_api PW_API
