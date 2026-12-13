@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -48,7 +49,15 @@ MODULE: Final = Threshold(lines=Fraction(90), branches=Fraction(85))
 MODULE_MIN_STATEMENTS: Final = 20
 _FULL_TIER: Final = tier_rank("P1")
 _CONFIG_KEYS: Final = frozenset({"package", "critical", "pending_critical", "required_cases"})
-_COUNT_FIELDS: Final = ("num_statements", "covered_lines", "num_branches", "covered_branches")
+_COUNT_FIELDS: Final = (
+    "num_statements",
+    "covered_lines",
+    "num_branches",
+    "covered_branches",
+    "excluded_lines",
+)
+# coverage.py's default exclusion pragma plus its partial-branch pragma.
+_PRAGMA_RE: Final = re.compile(r"#\s*pragma[:\s]?\s*no\s*(?:cover|branch)", re.IGNORECASE)
 
 
 class GateError(Exception):
@@ -69,6 +78,7 @@ class Counts:
     covered_lines: int
     num_branches: int
     covered_branches: int
+    excluded_lines: int = 0
 
     def __add__(self, other: Counts) -> Counts:
         return Counts(
@@ -76,6 +86,7 @@ class Counts:
             self.covered_lines + other.covered_lines,
             self.num_branches + other.num_branches,
             self.covered_branches + other.covered_branches,
+            self.excluded_lines + other.excluded_lines,
         )
 
 
@@ -267,12 +278,25 @@ def evaluate(
     for path in critical:
         if not (root / path).is_file():
             result.problems.append(f"critical module is missing: {path}")
-        elif path not in package_files:
+            continue
+        if _PRAGMA_RE.search((root / path).read_text(encoding="utf-8", errors="replace")):
+            result.problems.append(f"critical module uses a coverage pragma: {path}")
+        if path not in package_files:
             result.problems.append(f"critical module is not in the coverage report: {path}")
         elif package_files[path].num_statements == 0:
             result.problems.append(f"critical module has no statements: {path}")
         else:
+            if package_files[path].excluded_lines:
+                result.problems.append(f"critical module has excluded lines: {path}")
             result.checks.extend(_checks("critical", path, package_files[path], CRITICAL))
+
+    # A module that was never imported is absent from the report unless coverage was told
+    # about the source tree; without this check it would silently not count at all.
+    package_dir = root / config.package
+    for module in sorted(package_dir.rglob("*.py")):
+        name = module.relative_to(root).as_posix()
+        if name not in package_files and name not in critical:
+            result.problems.append(f"not measured: {name}")
 
     if tier_rank(tier) >= _FULL_TIER and package_files:
         total = sum(package_files.values(), Counts(0, 0, 0, 0))
@@ -295,7 +319,7 @@ def evaluate(
                     continue
                 result.required_cases[case_id] = count
                 if count == 0:
-                    result.problems.append(f"required case {case_id} has no tests")
+                    result.problems.append(f"required case {case_id} has no passed tests")
     return result
 
 

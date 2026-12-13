@@ -333,7 +333,8 @@ def test_file_without_branch_counters_is_rejected(tmp_path: Path, key: str) -> N
 
 @pytest.mark.case("QA-04")
 @pytest.mark.parametrize(
-    "key", ["num_statements", "covered_lines", "num_branches", "covered_branches"]
+    "key",
+    ["num_statements", "covered_lines", "num_branches", "covered_branches", "excluded_lines"],
 )
 @pytest.mark.parametrize("value", [None, -1, 1.0, "1", True])
 def test_invalid_counters_are_rejected(tmp_path: Path, key: str, value: object) -> None:
@@ -484,6 +485,68 @@ def test_files_outside_package_are_ignored(root: Path) -> None:
     assert {check.target for check in result.checks} == {MONEY, SIGNING, OTHER, "src/payments"}
 
 
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize("tier", ["P0", "P1"])
+def test_unimported_module_is_not_silently_skipped(root: Path, tier: str) -> None:
+    _touch(root, OTHER, "src/payments/worker/orphan.py", "src/payments/__init__.py")
+    files = _files({"src/payments/__init__.py": Counts(0, 0, 0, 0)})
+    result = _evaluate(root, files, tier)
+    assert result.problems == ["not measured: src/payments/worker/orphan.py"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_unmeasured_critical_module_is_reported_once(root: Path) -> None:
+    files = _files()
+    del files[MONEY]
+    result = _evaluate(root, files, "P0")
+    assert result.problems == [f"critical module is not in the coverage report: {MONEY}"]
+
+
+@pytest.mark.case("QA-04")
+def test_excluded_lines_in_critical_module_fail(root: Path) -> None:
+    result = _evaluate(root, _files({MONEY: Counts(50, 50, 20, 20, 1)}), "P0")
+    assert result.problems == [f"critical module has excluded lines: {MONEY}"]
+    assert _statuses(result, "critical", MONEY) == {"lines": "pass", "branches": "pass"}
+    assert not result.passed
+
+
+def test_excluded_lines_elsewhere_are_allowed(root: Path) -> None:
+    assert _evaluate(root, _files({APP: Counts(30, 30, 4, 4, 3)}), "P1").passed
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize(
+    "line",
+    [
+        "x = 1  # pragma: " + "no cover",
+        "if x:  #pragma:" + "no branch",
+        "x = 1  # PRAGMA " + "NO COVER",
+        "x = 1  # pragma " + "nocover",
+    ],
+)
+def test_coverage_pragma_in_critical_module_fails(root: Path, line: str) -> None:
+    (root / SIGNING).write_text(f"x = 0\n{line}\n", encoding="utf-8")
+    result = _evaluate(root, _files(), "P0")
+    assert result.problems == [f"critical module uses a coverage pragma: {SIGNING}"]
+    assert not result.passed
+
+
+def test_pragma_like_text_without_comment_is_fine(root: Path) -> None:
+    (root / SIGNING).write_text('NOTE = "pragma: no cover"\n', encoding="utf-8")
+    assert _evaluate(root, _files(), "P0").passed
+
+
+def test_counts_add_excluded_lines() -> None:
+    assert Counts(1, 1, 2, 2, 3) + Counts(4, 3, 2, 1, 1) == Counts(5, 4, 4, 3, 4)
+
+
+def test_parse_coverage_reads_excluded_lines(tmp_path: Path) -> None:
+    report = _report({MONEY: _full()})
+    report["files"][MONEY]["summary"]["excluded_lines"] = 2
+    assert parse_coverage(report, tmp_path)[MONEY].excluded_lines == 2
+
+
 # --- whole package and other modules (P1) -------------------------------------------------
 
 
@@ -577,7 +640,7 @@ def test_modules_below_twenty_statements_are_not_checked_alone(root: Path) -> No
 @pytest.mark.case("QA-04")
 def test_required_case_without_tests_fails(root: Path) -> None:
     result = _evaluate(root, _files(), "P0", cases={"QA-03": 1, "QA-04": 0})
-    assert result.problems == ["required case QA-04 has no tests"]
+    assert result.problems == ["required case QA-04 has no passed tests"]
     assert result.required_cases == {"QA-03": 1, "QA-04": 0}
     assert not result.passed
 
@@ -680,7 +743,12 @@ def _cli_inputs(root: Path, files: dict[str, Counts], cases: dict[str, int] | No
     cases_json = artifacts / "cases.json"
     if cases is not None:
         rows = [
-            {"id": key, "tier": "P1", "tests": ["t"] * n, "status": "pass"}
+            {
+                "id": key,
+                "tier": "P1",
+                "tests": [{"nodeid": f"t::{i}", "outcome": "passed"} for i in range(n)],
+                "status": "pass",
+            }
             for key, n in cases.items()
         ]
         cases_json.write_text(json.dumps({"cases": rows}), encoding="utf-8")
@@ -785,6 +853,19 @@ def test_module_entry_point(
         runpy.run_module("payments.tools.coverage_gate", run_name="__main__")
     assert exit_info.value.code == 0
     assert "PASSED" in capsys.readouterr().out
+
+
+def test_repository_coverage_settings_measure_the_whole_package() -> None:
+    with (REPO_ROOT / "pyproject.toml").open("rb") as stream:
+        coverage = tomllib.load(stream)["tool"]["coverage"]
+    run = coverage["run"]
+    assert run["source"] == ["src/payments"]
+    assert run["branch"] is True
+    assert run["parallel"] is True
+    assert "omit" not in run
+    assert "include" not in run
+    assert "omit" not in coverage["report"]
+    assert coverage["report"]["skip_empty"] is False
 
 
 def test_repository_config_parses_as_toml() -> None:
