@@ -311,3 +311,62 @@ async def test_gateway_request_holds_no_client_text() -> None:
         "simulate_decline",
     }
     assert isinstance(request.payment_id, UUID)
+
+
+# --- exact entries (§8.4: the operator correlates a payment by these ids) -----------------
+
+
+def stage_entries(buffer: io.StringIO) -> list[dict[str, Any]]:
+    """This stage's entries without the fields that change on every run."""
+    found = []
+    for entry in actions(buffer):
+        if entry.pop("logger") != "payments.application.process_payment":
+            continue
+        del entry["ts"], entry["service"]
+        found.append(entry)
+    return found
+
+
+def ids(row: OutboxRecord) -> dict[str, Any]:
+    return {
+        "request_id": str(row.request_id),
+        "payment_id": str(row.payment_id),
+        "message_id": str(row.message_id),
+        "attempt": row.attempt,
+    }
+
+
+async def test_final_outcome_is_logged_with_every_id(stream: io.StringIO) -> None:
+    worker = make_worker()
+    row = worker.storage.add_payment()
+    await worker.run(row)
+    payment = worker.storage.payments[row.payment_id]
+    assert stage_entries(stream) == [
+        {
+            "level": "INFO",
+            "action": "payment.succeeded",
+            "status": "succeeded",
+            "event_id": str(payment.event_id),
+        }
+        | ids(row)
+    ]
+
+
+async def test_retry_and_exhaustion_are_logged_with_every_id(stream: io.StringIO) -> None:
+    worker = make_worker(mode=GatewayFailureMode.TRANSIENT)
+    row = worker.storage.add_payment(simulate_decline=True)
+    await worker.drain()
+    payment = worker.storage.payments[row.payment_id]
+    first, second, third = worker.storage.rows(row.payment_id, TaskKind.PAYMENT_PROCESS)
+    retry = {"level": "WARNING", "action": "payment.retry_scheduled"}
+    assert stage_entries(stream) == [
+        retry | {"delay_seconds": 2} | ids(first),
+        retry | {"delay_seconds": 4} | ids(second),
+        {
+            "level": "ERROR",
+            "action": "payment.exhausted",
+            "reason": "processing_exhausted",
+            "event_id": str(payment.event_id),
+        }
+        | ids(third),
+    ]

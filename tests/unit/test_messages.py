@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from uuid import uuid7
 
 import pytest
 
+from payments.domain import messages as messages_module
 from payments.domain.constants import MAX_ENVELOPE_BYTES, QuarantineReason, TaskKind
+from payments.domain.jsonparse import JsonValue
 from payments.domain.messages import (
     EnvelopeRejected,
     InvalidMessageEnvelope,
@@ -152,3 +155,20 @@ def test_invalid_message_envelope_carries_only_hash() -> None:
     }
     assert envelope.amqp_message_id == "sha256:" + body_sha256(raw)
     assert len(envelope.body_sha256) == 64
+
+
+def test_envelope_of_exactly_the_size_limit_is_read() -> None:
+    raw = _raw()
+    padded = raw + b" " * (MAX_ENVELOPE_BYTES - len(raw))
+    assert len(padded) == MAX_ENVELOPE_BYTES
+    assert parse_work_envelope(padded) == parse_work_envelope(raw)
+
+
+@pytest.mark.parametrize("reason", list(QuarantineReason))
+def test_rejection_is_described_by_its_reason(reason: QuarantineReason) -> None:
+    assert str(EnvelopeRejected(reason)) == reason.value
+
+
+def test_integral_numbers_become_int_at_any_depth() -> None:
+    value: JsonValue = {"a": [Decimal(1), [Decimal("2.5"), Decimal(3)]], "b": Decimal(4)}
+    assert messages_module._plain(value) == {"a": [1, [Decimal("2.5"), 3]], "b": 4}

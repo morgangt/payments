@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from datetime import UTC, datetime
 from uuid import UUID
@@ -81,7 +82,7 @@ def test_event_bodies_contain_only_contract_fields(
 
 
 def test_pending_payment_has_no_event() -> None:
-    with pytest.raises(ValueError, match="final outcome"):
+    with pytest.raises(ValueError, match=r"^event requires a final outcome$"):
         event_body(_event(PaymentStatus.PENDING, None))
 
 
@@ -155,7 +156,7 @@ def test_timestamp_window_is_inclusive(skew: int, accepted: bool) -> None:
 
 @pytest.mark.parametrize("text", ["", "0f1e", "zz" * 32, B2["secret"] + "00", " " + B2["secret"]])
 def test_secret_must_be_64_hex(text: str) -> None:
-    with pytest.raises(ValueError, match="64 hex"):
+    with pytest.raises(ValueError, match=r"^webhook secret must be 64 hex characters$"):
         decode_secret(text)
 
 
@@ -166,8 +167,13 @@ def test_secret_trailing_newline_is_trimmed() -> None:
 
 
 def test_negative_timestamp_cannot_be_signed() -> None:
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match=r"^timestamp must be non-negative$"):
         sign(SECRET, -1, BODY)
+
+
+def test_epoch_itself_can_be_signed() -> None:
+    expected = hmac.new(SECRET, b"0." + BODY, hashlib.sha256).hexdigest()
+    assert sign(SECRET, 0, BODY) == "v1=" + expected
 
 
 @pytest.mark.case("WH-01")

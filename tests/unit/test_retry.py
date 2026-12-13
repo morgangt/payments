@@ -16,7 +16,7 @@ def test_stage_schedule_is_2_then_4_then_dlq() -> None:
 
 
 def test_stage_attempt_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="starts at 1"):
+    with pytest.raises(ValueError, match=r"^attempt starts at 1$"):
         stage_retry_delay(0)
 
 
@@ -31,7 +31,14 @@ def test_publish_backoff_is_capped(attempts: int, expected: int) -> None:
 
 
 @pytest.mark.case("OB-10")
-@pytest.mark.parametrize(("attempts", "jitter"), [(0, 0), (1, -1), (1, 251)])
-def test_publish_backoff_rejects_bad_input(attempts: int, jitter: int) -> None:
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize(
+    ("attempts", "jitter", "message"),
+    [
+        (0, 0, "publish_attempts starts at 1"),
+        (1, -1, "jitter out of range"),
+        (1, 251, "jitter out of range"),
+    ],
+)
+def test_publish_backoff_rejects_bad_input(attempts: int, jitter: int, message: str) -> None:
+    with pytest.raises(ValueError, match=f"^{message}$"):
         publish_backoff_seconds(attempts, jitter)

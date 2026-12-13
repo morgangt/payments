@@ -892,3 +892,252 @@ async def test_logs_never_carry_the_body(rig: Rig, stream: io.StringIO) -> None:
         assert fragment not in text
     ids = {entry["message_id"] for entry in entries(stream) if "message_id" in entry}
     assert ids == {"sha256:" + sha(secret)}
+
+
+# --- exact entries (§8.4: an operator finds the pause and its cause by action and reason) --
+
+
+def logged(buffer: io.StringIO) -> list[dict[str, Any]]:
+    """The subscriber's entries without the fields that change on every run.
+
+    ``frames`` is reduced to its presence: ``exc=True`` must add it, its lines may move.
+    """
+    found = []
+    for entry in entries(buffer):
+        if not entry.pop("logger").endswith("subscriber"):
+            continue
+        del entry["ts"], entry["service"]
+        if "frames" in entry:
+            entry["frames"] = True
+        found.append(entry)
+    return found
+
+
+def resumed() -> dict[str, Any]:
+    return {"level": "INFO", "action": "subscriber.resumed"}
+
+
+def paused(reason: str) -> dict[str, Any]:
+    return {
+        "level": "WARNING",
+        "action": "subscriber.paused",
+        "reason": reason,
+        "delay_seconds": 1.0,
+    }
+
+
+async def test_failed_ack_is_logged_and_pauses_as_ack_failed(rig: Rig, stream: io.StringIO) -> None:
+    message = raw(b"{not json")
+    delivery = rig.delivery(message)
+    delivery.ack_error = ConnectionError("channel closed")
+    async with rig.supervised():
+        await rig.subscriber.deliver(delivery)
+        await rig.resumed()
+    key = "sha256:" + sha(message.body)
+    assert logged(stream) == [
+        {
+            "level": "INFO",
+            "action": "subscriber.quarantine_published",
+            "message_id": key,
+            "reason": "invalid_envelope",
+        },
+        {
+            "level": "ERROR",
+            "action": "subscriber.ack_failed",
+            "message_id": key,
+            "error_code": "ConnectionError",
+        },
+        paused("ack_failed"),
+        resumed(),
+    ]
+
+
+async def test_unexpected_quarantine_error_is_logged_and_pauses_unconfirmed(
+    rig: Rig, stream: io.StringIO
+) -> None:
+    message = raw(b"{not json")
+    rig.quarantine.errors = [RuntimeError("channel bug")]
+    async with rig.supervised():
+        await rig.deliver(message)
+        await rig.resumed()
+    assert logged(stream) == [
+        {
+            "level": "ERROR",
+            "action": "subscriber.quarantine_error",
+            "error_code": "RuntimeError",
+            "error_type": "RuntimeError",
+            "frames": True,
+        },
+        {
+            "level": "ERROR",
+            "action": "subscriber.quarantine_unconfirmed",
+            "message_id": "sha256:" + sha(message.body),
+            "reason": "invalid_envelope",
+            "error_code": "RuntimeError",
+        },
+        paused("quarantine_unconfirmed"),
+        resumed(),
+    ]
+
+
+async def test_refused_quarantine_is_logged_by_code_only(rig: Rig, stream: io.StringIO) -> None:
+    message = raw(b"{not json")
+    rig.quarantine.errors = [PublishFailed(PublishErrorCode.NACKED)]
+    async with rig.supervised():
+        await rig.deliver(message)
+        await rig.resumed()
+    assert logged(stream) == [
+        {
+            "level": "ERROR",
+            "action": "subscriber.quarantine_unconfirmed",
+            "message_id": "sha256:" + sha(message.body),
+            "reason": "invalid_envelope",
+            "error_code": PublishErrorCode.NACKED.value,
+        },
+        paused("quarantine_unconfirmed"),
+        resumed(),
+    ]
+
+
+async def test_handler_error_is_logged_and_pauses_as_handler_error(
+    rig: Rig, stream: io.StringIO
+) -> None:
+    source = uuid7()
+    rig.handler = scripted(TaskOutcome.handler_error(sha(b"x"), source))
+    async with rig.supervised():
+        await rig.deliver(raw(b"x"))
+        await rig.resumed()
+    assert logged(stream) == [
+        {
+            "level": "ERROR",
+            "action": "subscriber.handler_error",
+            "message_id": str(source),
+            "count": 1,
+            "reason": "handler_error",
+        },
+        paused("handler_error"),
+        resumed(),
+    ]
+
+
+async def test_handler_crash_is_logged_by_body_hash(rig: Rig, stream: io.StringIO) -> None:
+    async def crash(_message: IncomingMessage) -> TaskOutcome:
+        raise RuntimeError("bug")
+
+    rig.handler = crash
+    async with rig.supervised():
+        await rig.deliver(raw(b"x"))
+        await rig.resumed()
+    key = "sha256:" + sha(b"x")
+    assert logged(stream) == [
+        {
+            "level": "ERROR",
+            "action": "subscriber.handler_crashed",
+            "message_id": key,
+            "error_type": "RuntimeError",
+            "frames": True,
+        },
+        {
+            "level": "ERROR",
+            "action": "subscriber.handler_error",
+            "message_id": key,
+            "count": 1,
+            "reason": "handler_error",
+        },
+        paused("handler_error"),
+        resumed(),
+    ]
+
+
+async def test_failed_stop_is_logged_exactly(rig: Rig, stream: io.StringIO) -> None:
+    rig.consumption.stop_error = ConnectionError("channel gone")
+    rig.handler = scripted(TaskOutcome.retry(uuid7()))
+    async with rig.supervised():
+        await rig.deliver(raw(b"x"))
+        await rig.resumed()
+    assert logged(stream) == [
+        {
+            "level": "ERROR",
+            "action": "subscriber.stop_failed",
+            "error_code": "ConnectionError",
+            "error_type": "ConnectionError",
+            "frames": True,
+        },
+        paused("storage_unavailable"),
+        resumed(),
+    ]
+
+
+async def test_second_settlement_names_the_refused_action(stream: io.StringIO) -> None:
+    settlement = Settlement(FakeDelivery(raw(b"x"), []))
+    await settlement.release()
+    await settlement.ack()
+    await settlement.release()
+    assert logged(stream) == [
+        {"level": "ERROR", "action": "subscriber.already_settled", "reason": "ack"},
+        {"level": "ERROR", "action": "subscriber.already_settled", "reason": "release"},
+    ]
+
+
+@pytest.mark.parametrize("threshold", [-1, 0])
+def test_threshold_below_one_is_refused_exactly(rig: Rig, threshold: int) -> None:
+    with pytest.raises(ValueError, match=r"^threshold must be at least 1$"):
+        Subscriber(rig.worker.handle, rig.quarantine, rig.probe, threshold=threshold)
+
+
+async def test_threshold_of_one_quarantines_the_first_handler_error(rig: Rig) -> None:
+    subscriber = Subscriber(
+        scripted(TaskOutcome.handler_error(sha(b"x"), uuid7())),
+        rig.quarantine,
+        rig.probe,
+        threshold=1,
+    )
+    delivery = rig.delivery(raw(b"x"))
+    await subscriber.deliver(delivery)
+    assert len(rig.quarantine.published) == 1
+    assert (delivery.acks, delivery.releases) == (1, 0)
+    assert not subscriber.paused
+
+
+async def test_merged_pause_is_logged_with_the_reason_that_needs_the_probe(
+    rig: Rig, stream: io.StringIO
+) -> None:
+    gates = {b"a": asyncio.Event(), b"b": asyncio.Event()}
+
+    async def handle(message: IncomingMessage) -> TaskOutcome:
+        await gates[message.body].wait()
+        if message.body == b"b":
+            return TaskOutcome.retry(uuid7())
+        return TaskOutcome.handler_error(sha(message.body), uuid7())
+
+    rig.handler = handle
+    a = asyncio.create_task(rig.deliver(raw(b"a")))
+    b = asyncio.create_task(rig.deliver(raw(b"b")))
+    await until(lambda: len(rig.handled) == 2)
+    gates[b"a"].set()
+    await a
+    gates[b"b"].set()
+    await b
+    async with rig.supervised():
+        await rig.resumed()
+    assert [e for e in logged(stream) if e["action"] == "subscriber.paused"] == [
+        paused("storage_unavailable")
+    ]
+
+
+async def test_failed_resubscribe_is_logged_exactly(rig: Rig, stream: io.StringIO) -> None:
+    rig.consumption.start_errors = [ConnectionError()]
+    rig.handler = scripted(TaskOutcome.handler_error(sha(b"x"), uuid7()))
+    async with rig.supervised():
+        await rig.deliver(raw(b"x"))
+        await rig.resumed()
+    assert [e for e in logged(stream) if e["action"] != "subscriber.handler_error"] == [
+        paused("handler_error"),
+        {
+            "level": "ERROR",
+            "action": "subscriber.resubscribe_failed",
+            "error_code": "ConnectionError",
+            "delay_seconds": 2.0,
+        },
+        resumed(),
+    ]
