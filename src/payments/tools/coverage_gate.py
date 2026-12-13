@@ -193,9 +193,12 @@ def _patches_flag(node: ast.AST) -> bool:
     ``sys.modules`` (a substitute ``typing``): an assignment, ``|=``, or ``update``,
     ``setdefault`` and the like.
 
-    Still out of reach: ``exec``/``eval``, ``importlib`` and aliases of a namespace obtained
-    otherwise (``d = typing.__dict__``). Such code only gets in on purpose; code review keeps
-    it out.
+    Still out of reach, among others: ``exec``/``eval`` and ``importlib``; dunder calls such as
+    ``typing.__setattr__(...)``, ``typing.__dict__.__setitem__(...)`` or
+    ``object.__setattr__(typing, ...)``; ``operator.setitem(sys.modules, ...)``; reaching
+    ``sys.modules`` as ``getattr(sys, "modules")`` or through an alias (``m = sys.modules``);
+    and aliases of a namespace obtained otherwise (``d = typing.__dict__``). Such code only gets
+    in on purpose; code review keeps it out.
     """
     name: ast.expr | None = None
     match node:
