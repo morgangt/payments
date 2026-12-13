@@ -118,9 +118,11 @@ The exit code is 0 when every step passed (or a suite had no tests yet: the case
 gates catch missing tests), 1 when any step failed, 2 on bad usage, 130 when interrupted.
 ``qa-summary.json`` is stricter: an invocation is ``passed`` only if every step passed (a suite
 without tests or a skipped command is not a pass), and the run is ``passed`` only if the latest
-coverage gate, run after the last suite, passed both the case report and the thresholds, and no
-invocation failed or was interrupted. Output of the steps is passed through as is; the runner
-itself prints commands, statuses and paths, never the environment.
+coverage gate, run after the last suite, passed both the case report and the thresholds, from
+tier P1 (the tier of that gate) the latest mutation gate before it passed too (§9.5: skipping
+``mutation`` exits 0 but is no pass), and no invocation failed or was interrupted. Output of
+the steps is passed through as is; the runner itself prints commands, statuses and paths, never
+the environment.
 """
 
 from __future__ import annotations
@@ -605,9 +607,14 @@ def gate_steps(
     ]
 
 
+def needs_mutation(tier: object) -> bool:
+    """Whether ``tier`` requires the mutation gate (test plan §9.5: from P1; unknown: yes)."""
+    return tier not in TIERS or tier_rank(str(tier)) >= 1
+
+
 def plan_all(tier: str, skip: Sequence[str]) -> list[str]:
     """Commands of ``qa all`` in CI order; ``mutation`` only where the tier requires it."""
-    commands = [name for name in COMMANDS if name != "mutation" or tier_rank(tier) >= 1]
+    commands = [name for name in COMMANDS if name != "mutation" or needs_mutation(tier)]
     return [name for name in commands if name not in skip]
 
 
@@ -856,19 +863,27 @@ def load_summary(run: Run) -> dict[str, Any]:
 
 
 def _gate_passed(invocations: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether the latest coverage gate passed and no suite ran after it."""
+    """Whether the latest coverage gate passed and no suite ran after it.
+
+    From tier P1 (the tier of that coverage gate) the latest mutation gate, run before it, must
+    have passed as well: ``mutation`` skipped or never run leaves no pass (test plan §9.5).
+    """
     passed = False
     cases_passed = False
+    mutation_passed = False
     for invocation in invocations:
         steps = invocation.get("steps")
         for step in steps if isinstance(steps, list) else []:
             command, name, status = step.get("command"), step.get("step"), step.get("status")
             if command in (*SUITES, "mutation") and status != SKIPPED:
                 passed = False  # results changed after the last gate
+                if command == "mutation":  # the gate is its last step
+                    mutation_passed = name == "gate" and status == PASSED
             elif command == "coverage-gate" and name == "cases-report":
                 cases_passed = status == PASSED
             elif command == "coverage-gate" and name == "coverage-gate":
-                passed = cases_passed and status == PASSED
+                mutation_ok = mutation_passed or not needs_mutation(invocation.get("tier"))
+                passed = cases_passed and status == PASSED and mutation_ok
     return passed
 
 

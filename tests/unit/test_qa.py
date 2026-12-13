@@ -2017,10 +2017,10 @@ def test_changed_inputs_stop_a_continued_run_outside_git(
 def test_summary_passes_only_with_a_fresh_gate(root: Path, env: dict[str, str]) -> None:
     _qa(root, env, FakeExecute(), "unit")
     assert (_summary(root)["passed"], _summary(root)["gate_passed"]) == (False, False)
-    _qa(root, env, FakeExecute(), "coverage-gate", "--tier", "P1")
+    _qa(root, env, FakeExecute(), "coverage-gate", "--tier", "P0")
     summary = _summary(root)
     assert (summary["passed"], summary["gate_passed"]) == (True, True)
-    assert summary["invocations"][-1]["tier"] == "P1"
+    assert summary["invocations"][-1]["tier"] == "P0"
     _qa(root, env, FakeExecute(), "test")  # results changed after the gate
     assert _summary(root)["passed"] is False
     _qa(root, env, FakeExecute(), "coverage-gate")
@@ -2050,6 +2050,60 @@ def test_skipped_commands_exit_zero_but_are_not_a_pass(root: Path, env: dict[str
 
 def test_gate_verdict_ignores_malformed_invocations() -> None:
     assert qa._gate_passed([{"command": "unit"}, {"steps": "x"}]) is False
+
+
+@pytest.mark.parametrize("tier", ["P1", "P2"])
+def test_from_p1_the_summary_needs_the_mutation_gate(
+    root: Path, env: dict[str, str], tier: str
+) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    _qa(root, env, FakeExecute(), "unit")
+    assert _qa(root, env, FakeExecute(), "coverage-gate", "--tier", tier) == 0
+    assert (_summary(root)["gate_passed"], _summary(root)["passed"]) == (False, False)
+    assert _qa(root, env, FakeExecute(), "mutation") == 0
+    assert _summary(root)["passed"] is False  # the coverage gate has to follow it
+    assert _qa(root, env, FakeExecute(), "coverage-gate", "--tier", tier) == 0
+    assert (_summary(root)["gate_passed"], _summary(root)["passed"]) == (True, True)
+    assert _report(root)["passed"] is True
+
+
+def test_skipping_mutation_from_p1_exits_zero_but_is_not_a_pass(
+    root: Path, env: dict[str, str]
+) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    assert _qa(root, env, FakeExecute(), "all", "--tier", "P1", "--skip", "mutation") == 0
+    summary = _summary(root)
+    assert (summary["gate_passed"], summary["passed"]) == (False, False)
+    report = _report(root)
+    assert (report["result"], report["passed"], report["complete"]) == ("in progress", False, False)
+    assert {item["name"]: item["status"] for item in report["reports"]}["mutation"] == "missing"
+
+
+def _gate_run(tier: object) -> dict[str, Any]:
+    steps = [("cases-report", PASSED), ("coverage-gate", PASSED)]
+    return {
+        "tier": tier,
+        "steps": [{"command": "coverage-gate", "step": n, "status": s} for n, s in steps],
+    }
+
+
+def _mutation_run(*steps: tuple[str, str]) -> dict[str, Any]:
+    return {"steps": [{"command": "mutation", "step": n, "status": s} for n, s in steps]}
+
+
+def test_the_latest_mutation_gate_is_what_counts() -> None:
+    passed = _mutation_run(("prepare", PASSED), ("gate", PASSED))
+    assert qa._gate_passed([passed, _gate_run("P1")]) is True
+    assert qa._gate_passed([_gate_run("P0")]) is True  # P0 does not need it
+    assert qa._gate_passed([_gate_run(None)]) is False  # an unknown tier needs it too
+    assert qa._gate_passed([passed, _mutation_run(("-", SKIPPED)), _gate_run("P1")]) is True
+    for again in (
+        _mutation_run(("prepare", FAILED), ("gate", BLOCKED)),
+        _mutation_run(("mutmut", FAILED)),  # not configured
+        _mutation_run(("prepare", PASSED), ("named", INTERRUPTED)),
+    ):
+        assert qa._gate_passed([passed, again, _gate_run("P1")]) is False
+        assert qa._gate_passed([passed, again, _gate_run("P0")]) is True
 
 
 # --- pytest arguments that would change a suite ---------------------------------------------
