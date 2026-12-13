@@ -16,7 +16,10 @@ SIGTERM/SIGINT handlers are installed and bounded by :data:`START_TIMEOUT_SECOND
    and the outbox store, plus the factory of the dedicated LISTEN connection; nothing connects
    yet, both sides retry a database that is down;
 2. the handler: emulator, webhook transport with the URL policy of the settings and the
-   decoded signing key, :class:`~payments.application.process_task.ProcessTask`;
+   decoded signing key, :class:`~payments.application.process_task.ProcessTask`; both come
+   from factories, so a test child can run this entry point with another sender or an
+   emulator in ``transient`` mode (the mode is a domain constant, replaced only through
+   dependency injection, spec §6.2, §8.2);
 3. RabbitMQ: a publishing connection of its own, the topology declared on a short-lived
    channel (a mismatch stops the start, §5.1) and again after every reconnect, the
    Publisher's confirmed channel and the quarantine channel on it; then the FastStream broker
@@ -57,7 +60,7 @@ from payments.adapters.gateway import EmulatedGateway
 from payments.adapters.http_transport import WebhookTransport
 from payments.adapters.rabbit import ConfirmedPublisher, TopologyError
 from payments.adapters.signing import decode_secret
-from payments.application.ports import WebhookSender
+from payments.application.ports import PaymentGateway, WebhookSender
 from payments.application.process_payment import ProcessPaymentStage
 from payments.application.process_task import ProcessTask
 from payments.application.send_webhook import SendWebhookStage
@@ -92,6 +95,7 @@ PUBLISHER_SILENCE_MARGIN_SECONDS: Final = 1.0
 log = get_logger("payments.worker.main")
 
 type SenderFactory = Callable[[WorkerSettings], WebhookSender]
+type GatewayFactory = Callable[[], PaymentGateway]
 
 
 def publisher_max_silence(settings: WorkerSettings) -> float:
@@ -160,6 +164,7 @@ async def _wire(
     settings: WorkerSettings,
     secrets: WorkerSecrets,
     sender: SenderFactory,
+    gateway: GatewayFactory,
 ) -> None:
     engine = worker_engine(settings, secrets.db_password)
     supervisor.on_close("database", engine.dispose)
@@ -171,7 +176,7 @@ async def _wire(
     signing_key = decode_secret(secrets.webhook_key.get_secret_value())
     handle = ProcessTask(
         storage,
-        ProcessPaymentStage(storage, EmulatedGateway()),
+        ProcessPaymentStage(storage, gateway()),
         SendWebhookStage(storage, sender(settings), signing_key),
     )
 
@@ -218,10 +223,11 @@ async def build(
     secrets: WorkerSecrets,
     *,
     sender: SenderFactory = webhook_sender,
+    gateway: GatewayFactory = EmulatedGateway,
 ) -> None:
     """Open the connections and register components and closers; see the module docstring."""
     async with asyncio.timeout(START_TIMEOUT_SECONDS):
-        await _wire(supervisor, settings, secrets, sender)
+        await _wire(supervisor, settings, secrets, sender, gateway)
 
 
 def _config_error(error: Exception) -> None:
@@ -230,7 +236,9 @@ def _config_error(error: Exception) -> None:
     log.error("worker.config_error", error_code=type(error).__name__)
 
 
-def main(*, sender: SenderFactory = webhook_sender) -> int:
+def main(
+    *, sender: SenderFactory = webhook_sender, gateway: GatewayFactory = EmulatedGateway
+) -> int:
     """Entry point. Returns only on a configuration error; otherwise the process ends in
     :func:`~payments.worker.shutdown.run_worker` with the supervisor's exit code."""
     configure_logging(SERVICE)
@@ -243,7 +251,9 @@ def main(*, sender: SenderFactory = webhook_sender) -> int:
     configure_logging(SERVICE, settings.log_level)
     return run_worker(
         Supervisor(settings.shutdown_seconds),
-        functools.partial(build, settings=settings, secrets=secrets, sender=sender),
+        functools.partial(
+            build, settings=settings, secrets=secrets, sender=sender, gateway=gateway
+        ),
     )
 
 

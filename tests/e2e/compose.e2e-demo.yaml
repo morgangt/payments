@@ -1,0 +1,21 @@
+# Overlay of the E2E suite on top of compose.yaml (OPS-03, OPS-10, SEC-10): a stand-in for the
+# local stack reads throwaway secrets from a temporary directory of the test ($E2E_SECRETS_DIR),
+# never the developer's .secrets/. Nothing else changes.
+
+secrets:
+  api_key:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/api_key
+  webhook_key:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/webhook_key
+  db_admin_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_admin_password
+  db_migrator_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_migrator_password
+  db_api_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_api_password
+  db_worker_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_worker_password
+  db_diag_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_diag_password
+  amqp_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/amqp_password

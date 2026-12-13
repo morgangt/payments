@@ -284,6 +284,8 @@ def test_non_string_keys_are_refused() -> None:
         ("Text", "text is not allowed, only case IDs and status words"),
         ("ops-12", "text is not allowed, only case IDs and status words"),
         ("OPS-123", "text is not allowed, only case IDs and status words"),
+        ("OPS-\uff11\uff12", "text is not allowed, only case IDs and status words"),  # fullwidth
+        ("OPS-\u0661\u0662", "text is not allowed, only case IDs and status words"),  # Arabic
         ("a" * 33, "text is not allowed, only case IDs and status words"),
         (
             "words",
@@ -339,6 +341,11 @@ def test_scenario_values(value: object, reason: str | None) -> None:
         ({"host": {"machine": "x" * 17}}, "$.host.machine: unexpected value"),
         ({"finished_at": "2026-12-13 11:00"}, "$.finished_at: unexpected value"),
         ({"started_at": 5}, "$.started_at: unexpected value"),
+        (
+            {"started_at": "\u0662\u0660\u0662\u0666-12-13T11:00:00Z"},
+            "$.started_at: unexpected value",
+        ),
+        ({"finished_at": "2026-12-13T11:00:00+\uff10\uff10:00"}, "$.finished_at: unexpected value"),
     ],
 )
 def test_e2e_summary_structure(data: object, problem: str) -> None:
@@ -370,7 +377,8 @@ _ALLOWED_STRING = re.compile(
     r"|\$|<field \d+>"  # problem paths
     r"|(?:e2e-[0-9a-f]{8}(?:-[a-z]+)?)?"  # project
     r"|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})"  # time
-    r"|[A-Za-z][A-Za-z0-9_]{0,15}"  # machine
+    r"|[A-Za-z][A-Za-z0-9_]{0,15}",  # machine
+    re.ASCII,  # ``\d`` is 0-9 only
 )
 _TOP_KEYS = st.sampled_from(["project", "mode", "started_at", "finished_at", "host", "scenarios"])
 
@@ -395,6 +403,18 @@ def test_only_allowlisted_strings_come_out(
         parts = re.split(r"\.|\[\d+\]", path)
         assert all(_ALLOWED_STRING.fullmatch(part) for part in parts if part), problem
     json.dumps(kept, allow_nan=False)  # no NaN or infinity survives
+
+
+def test_the_accepted_residual_risk_is_as_documented() -> None:
+    """Identifiers spelled out on purpose pass (module docstring); keep the list honest."""
+    spelled_out = {
+        "k_0a1b2c3_d4e5f6a": 1,  # hex split by underscores
+        "n_411_111_111": 1,  # digits in short groups
+        "card": [4111, 1111, 1111, 1111],  # a card number as a list of integers
+        "x7qz_k2vm": 1,  # a random token in a name
+    }
+    data = {"scenarios": {"s": spelled_out}}
+    assert check_e2e_summary(data) == (data, [])
 
 
 def _write_e2e(artifacts: Path, content: bytes | str) -> Path:
@@ -472,29 +492,74 @@ def test_e2e_section_is_not_followed_through_a_link_or_into_a_directory(tmp_path
     assert e2e_section(artifacts)["problems"] == ["$: not a regular file"]
 
 
+def test_e2e_section_open_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_e2e(tmp_path, "{}")
+
+    def denied(path: object, *args: Any, **kwargs: Any) -> Any:
+        raise PermissionError(path)
+
+    monkeypatch.setattr(run_report.os, "open", denied)
+    assert e2e_section(tmp_path)["problems"] == ["$: PermissionError"]
+
+
 def test_e2e_section_read_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_e2e(tmp_path, "{}")
 
-    def denied(path: Path, *args: Any, **kwargs: Any) -> Any:
-        raise PermissionError(path)
+    fstat = os.fstat
+    calls: list[int] = []
 
-    monkeypatch.setattr(Path, "open", denied)
-    assert e2e_section(tmp_path)["problems"] == ["$: PermissionError"]
+    def broken(descriptor: int) -> os.stat_result:
+        calls.append(descriptor)
+        if len(calls) == 1:  # only the summary's descriptor; pytest's capture uses fstat too
+            raise OSError(5, "I/O error")
+        return fstat(descriptor)
+
+    monkeypatch.setattr(run_report.os, "fstat", broken)
+    assert e2e_section(tmp_path)["problems"] == ["$: OSError"]
+
+
+def test_e2e_section_error_while_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_e2e(tmp_path, "{}")
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(run_report.os, "fdopen", broken)
+    assert e2e_section(tmp_path)["problems"] == ["$: OSError"]
 
 
 def test_e2e_section_that_grew_after_the_size_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_e2e(tmp_path, " " * (1 << 20) + "{}")
-    lstat = Path.lstat
+    fstat = os.fstat
 
-    def small(path: Path) -> os.stat_result:
-        info = list(lstat(path))
+    def small(descriptor: int) -> os.stat_result:
+        info = list(fstat(descriptor))
         info[6] = 2  # st_size as it was a moment ago
         return os.stat_result(info)
 
-    monkeypatch.setattr(Path, "lstat", small)
+    monkeypatch.setattr(run_report.os, "fstat", small)
     assert e2e_section(tmp_path)["problems"] == ["$: larger than 1 MiB"]
+
+
+def test_e2e_section_replaced_by_a_link_after_a_look_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever the file looked like a moment ago, a link in its place is not followed."""
+    target = tmp_path / "elsewhere.json"
+    target.write_text('{"mode": "qa"}', encoding="utf-8")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / E2E_SUMMARY).symlink_to(target)
+    regular = target.lstat()
+    monkeypatch.setattr(Path, "lstat", lambda path: regular)  # the look before the swap
+    assert e2e_section(artifacts)["problems"] == ["$: not a regular file"]
+
+
+def test_e2e_section_does_not_block_on_a_fifo(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / E2E_SUMMARY)  # nobody writes: a blocking open would hang here
+    assert e2e_section(tmp_path)["problems"] == ["$: not a regular file"]
 
 
 def test_e2e_problems_are_capped(tmp_path: Path) -> None:
@@ -561,6 +626,24 @@ def test_links_and_special_files_are_listed_but_not_read(tmp_path: Path) -> None
         {"path": "dir", "type": "symlink", "bytes": None, "sha256": None},
         {"path": "fifo", "type": "other", "bytes": None, "sha256": None},
         {"path": "key", "type": "symlink", "bytes": None, "sha256": None},
+    ]
+
+
+def test_files_replaced_after_the_look_are_not_followed_nor_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FIFO or a link that took a file's place after ``lstat`` is not read: no hang, no leak."""
+    target = tmp_path / "elsewhere"
+    target.write_text("s3cr3t", encoding="utf-8")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    os.mkfifo(artifacts / "fifo")  # nobody writes: a blocking open would hang here
+    (artifacts / "key").symlink_to(target)
+    regular = target.lstat()
+    monkeypatch.setattr(Path, "lstat", lambda path: regular)  # the look before the swap
+    assert list_artifacts(artifacts) == [
+        {"path": "fifo", "type": "file", "bytes": None, "sha256": None, "error": "NotRegularFile"},
+        {"path": "key", "type": "file", "bytes": None, "sha256": None, "error": "NotRegularFile"},
     ]
 
 
@@ -853,6 +936,23 @@ def test_write_leaves_both_files_and_never_lists_itself(tmp_path: Path) -> None:
     assert [item["path"] for item in second["artifacts"]] == ["cases.json"]
 
 
+def test_write_reports_the_e2e_section_it_is_given(tmp_path: Path) -> None:
+    """The caller's checked section is reported as is; the file is not read a second time."""
+    _write_e2e(tmp_path, json.dumps(GOOD_E2E))  # changed after the caller checked it
+    checked = {"status": "rejected", "path": E2E_SUMMARY, "problems": ["$: not JSON"]}
+    checked["summary"] = None
+    report = write(
+        artifacts=tmp_path,
+        manifest=_manifest(),
+        qa_summary=_qa_summary(),
+        finished_at=FINISHED,
+        e2e=checked,
+    )
+    assert report["e2e"] == checked
+    assert (report["result"], report["passed"]) == ("failed", False)
+    assert "  - $: not JSON\n" in (tmp_path / SUMMARY_MD).read_text(encoding="utf-8")
+
+
 # --- review follow-ups: names, real E2E summaries, manifest values, file names --------------
 
 HEX_SECRET = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -875,7 +975,7 @@ E2E_HOST_SETTLED: dict[str, Any] = {
                 "p50_seconds": 1.234,
                 "p95_seconds": 3.456,
             },
-            "created_to_last_delivery_seconds": 12.3,
+            "settle_span_seconds": 12.3,
             "dead_letter_rows": 0,
             "deadline_seconds": 300,
             "delivered": 50,
@@ -951,7 +1051,7 @@ def test_names_that_could_carry_data_are_refused(name: str) -> None:
     [
         "p50_seconds",
         "p999",
-        "created_to_last_delivery_seconds",
+        "settle_span_seconds",
         "succeeded/delivered",
         "dead_letter",
     ],

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import signal
-import socket
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
@@ -15,36 +13,24 @@ import httpx
 import pytest
 
 from tests.integration import pg
-from tests.integration.support import API_KEY, AUTH, new_key, post
+from tests.integration.support import (
+    API_KEY,
+    AUTH,
+    free_port,
+    new_key,
+    post,
+    stop_process,
+    wait_live,
+)
 
 pytestmark = pytest.mark.integration
 
-START_DEADLINE_SECONDS = 20.0
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind((pg.HOST, 0))
-        port: int = sock.getsockname()[1]
-        return port
-
-
-async def _wait_live(base_url: str, process: asyncio.subprocess.Process) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + START_DEADLINE_SECONDS
-    async with httpx.AsyncClient(base_url=base_url) as c:
-        while True:
-            assert process.returncode is None, "the API process exited during start"
-            with contextlib.suppress(httpx.TransportError):  # not listening yet
-                if (await c.get("/health/live", headers=AUTH)).status_code == 200:
-                    return
-            assert loop.time() < deadline, "the API did not start"
-            await asyncio.sleep(0.1)
+STOP_DEADLINE_SECONDS = 15.0
 
 
 @pytest.fixture
 async def api_process(pg_server: pg.PgServer) -> AsyncIterator[tuple[str, Any]]:
-    port = _free_port()
+    port = free_port(pg.HOST)
     env = {**pg_server.env(), "API_HOST": pg.HOST, "API_PORT": str(port), "LOG_LEVEL": "INFO"}
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -56,12 +42,10 @@ async def api_process(pg_server: pg.PgServer) -> AsyncIterator[tuple[str, Any]]:
         cwd=pg.ROOT,
     )
     try:
-        await _wait_live(f"http://{pg.HOST}:{port}", process)
+        await wait_live(f"http://{pg.HOST}:{port}", process)
         yield f"http://{pg.HOST}:{port}", process
     finally:
-        if process.returncode is None:
-            process.send_signal(signal.SIGTERM)
-        await asyncio.wait_for(process.wait(), 15)
+        await stop_process(process, STOP_DEADLINE_SECONDS)
 
 
 @pytest.mark.case("API-12")
@@ -82,7 +66,7 @@ async def test_process_serves_and_logs_json_only(
     assert "server" not in created.headers
 
     process.send_signal(signal.SIGTERM)
-    out, err = await asyncio.wait_for(process.communicate(), 15)
+    out, err = await asyncio.wait_for(process.communicate(), STOP_DEADLINE_SECONDS)
     # Uvicorn shuts down gracefully, then re-raises the captured SIGTERM on exit.
     assert process.returncode == -signal.SIGTERM
     # log_config=None: no plain-text uvicorn lines, every line on stdout is a JSON object.
