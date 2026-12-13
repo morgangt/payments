@@ -73,7 +73,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 xfail_strict = true
-addopts = ["-ra", "--strict-markers", "--strict-config", "-p", "no:cacheprovider"]
+# Tests that need Docker or a running stack are opt-in: `pytest -m integration`.
+addopts = [
+    "-ra", "--strict-markers", "--strict-config", "-p", "no:cacheprovider",
+    "-m", "not integration and not concurrency and not fault and not e2e",
+]
 markers = [
     "case(id): links the test to a scenario ID from the test plan matrix",
     "unit: pure tests without infrastructure",
