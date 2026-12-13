@@ -57,7 +57,7 @@ from payments.application.ports import (
 from payments.db.listen import CHANNEL
 from payments.db.models import outbox, payments
 from payments.db.outbox import InvalidTask, verify_task
-from payments.db.repo import classify
+from payments.db.repo import classify, transient_state
 from payments.db.session import WORKER_COMMAND_TIMEOUT_SECONDS, database_engine
 from payments.domain.constants import (
     FailureCode,
@@ -129,28 +129,18 @@ _PAYMENT_COLUMNS: Final = (
 # subscriber would pause, probe, resume and fetch the same message forever, and the poison rule
 # would never quarantine it. Everything else is a StorageConflict or a StorageError.
 #
-# With a SQLSTATE, the transient set of :func:`payments.db.repo.classify` (connection, pool,
-# lock and statement timeouts, deadlock, serialization failure, shutdown, resources,
-# authentication, an object in use, a read-only transaction after failover, an I/O error, a
-# prepared statement made stale by DDL) is extended by every other transaction rollback (40:
-# 40002, 40003 completion unknown), operator intervention (57), the idle and transaction
-# timeouts and a system error. Internal errors (XX) and missing files (58P01, 58P02) are not
-# here: they repeat.
+# With a SQLSTATE, the transient set is the one of :func:`payments.db.repo.classify` (one list
+# with the API, where it means 503): connection, pool, lock, statement, idle and transaction
+# timeouts, every transaction rollback (40, 40003 completion unknown included), operator
+# intervention and shutdown (57), resources, authentication, an object in use, a read-only
+# transaction after failover, a system or I/O error, a prepared statement made stale by DDL.
+# Internal errors (XX) and missing files (58P01, 58P02) are not there: they repeat.
 #
 # One internal error is known to pass: after a migration changed a type, a pooled connection
 # may fail once with XX000 "cache lookup failed for type" (SQLAlchemy then clears its caches,
 # as it does for the stale statement above). Telling it apart from a real internal error would
 # mean reading the server message, so it stays a StorageError: one HANDLER_ERROR for each
 # message in flight at the moment of the migration, far below the poison threshold of §6.1.
-_TRANSIENT_PREFIXES: Final = (
-    ("40", "transaction_rollback"),
-    ("57", "operator_intervention"),
-)
-_TRANSIENT_CODES: Final = {
-    "25P03": "idle_in_transaction_timeout",
-    "25P04": "transaction_timeout",
-    "58000": "system_error",
-}
 # 23 integrity constraint violation (CHECK, UNIQUE, FK, NOT NULL), 22 data exception.
 _CONFLICT_CLASSES: Final = ("23", "22")
 
@@ -211,12 +201,8 @@ def _transient(exc: BaseException) -> str | None:
     transient, code = classify(exc)
     if transient:
         return code
-    if state in _TRANSIENT_CODES:
-        return _TRANSIENT_CODES[state]
-    for prefix, name in _TRANSIENT_PREFIXES:
-        if state.startswith(prefix):
-            return name
-    return None
+    # The SQLSTATE may sit deeper in the chain than ``classify`` looks; the list is the same.
+    return transient_state(state)
 
 
 def _permanent_code(exc: BaseException) -> str:

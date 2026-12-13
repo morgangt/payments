@@ -65,6 +65,43 @@ def test_transient_failures(error: BaseException, code: str) -> None:
     assert classify(error) == (True, code)
 
 
+# The classes the worker has always retried (§6.1 step 6) are outages for the API too: 503
+# with Retry-After (§3.5), not a 500. One list serves both, see transient_state.
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        # 40: the server rolled the transaction back; 40003 leaves its outcome unknown.
+        (_dbapi(sa_exc.OperationalError, "40000"), "transaction_rollback"),
+        (asyncpg.exceptions.TransactionRollbackError("x"), "transaction_rollback"),
+        (_dbapi(sa_exc.OperationalError, "40002"), "transaction_rollback"),
+        (
+            asyncpg.exceptions.TransactionIntegrityConstraintViolationError("x"),
+            "transaction_rollback",
+        ),
+        (_dbapi(sa_exc.OperationalError, "40003"), "transaction_rollback"),
+        (asyncpg.exceptions.StatementCompletionUnknownError("x"), "transaction_rollback"),
+        # 57: operator intervention; 57P0x keeps its own name.
+        (_dbapi(sa_exc.OperationalError, "57000"), "operator_intervention"),
+        (asyncpg.exceptions.OperatorInterventionError("x"), "operator_intervention"),
+        (asyncpg.exceptions.DatabaseDroppedError("x"), "server_shutdown"),
+        (asyncpg.exceptions.IdleSessionTimeoutError("x"), "server_shutdown"),
+        # 25P03, 25P04: the idle and transaction timeouts end the session or the transaction.
+        (_dbapi(sa_exc.OperationalError, "25P03"), "idle_in_transaction_timeout"),
+        (
+            asyncpg.exceptions.IdleInTransactionSessionTimeoutError("x"),
+            "idle_in_transaction_timeout",
+        ),
+        (_dbapi(sa_exc.InternalError, "25P04"), "transaction_timeout"),
+        (asyncpg.exceptions.TransactionTimeoutError("x"), "transaction_timeout"),
+        # 58000: a system error of the server, like the I/O error 58030.
+        (_dbapi(sa_exc.OperationalError, "58000"), "system_error"),
+        (asyncpg.exceptions.PostgresSystemError("x"), "system_error"),
+    ],
+)
+def test_classes_the_worker_retries_are_transient(error: BaseException, code: str) -> None:
+    assert classify(error) == (True, code)
+
+
 @pytest.mark.parametrize(
     ("error", "code"),
     [
@@ -77,6 +114,10 @@ def test_transient_failures(error: BaseException, code: str) -> None:
         (_dbapi(sa_exc.DataError, "22001"), "DataError:22001"),
         (_dbapi(sa_exc.InterfaceError, None), "InterfaceError"),
         (_dbapi(sa_exc.DBAPIError, "XX000"), "DBAPIError:XX000"),
+        # Missing or duplicate files of the server repeat on every attempt, unlike 58000.
+        (_dbapi(sa_exc.OperationalError, "58P01"), "OperationalError:58P01"),
+        (asyncpg.exceptions.UndefinedFileError("x"), "UndefinedFileError:58P01"),
+        (_dbapi(sa_exc.OperationalError, "58P02"), "OperationalError:58P02"),
         (sa_exc.NoResultFound(), "NoResultFound"),
         (sa_exc.CompileError("x"), "CompileError"),
         (sa_exc.ArgumentError("x"), "ArgumentError"),
