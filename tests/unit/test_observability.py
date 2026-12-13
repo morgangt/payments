@@ -250,6 +250,9 @@ def test_faststream_broker_logs_through_json(capsys: pytest.CaptureFixture[str])
         broker = RabbitBroker(logger=broker_logger())
         # What broker.start() does; TestRabbitBroker would replace the logger with a mock.
         broker.config.logger._setup(broker.context)
+        # The access lines FastStream writes for every consumed message stay out of the log.
+        broker.config.logger.log("Received", logging.INFO)
+        broker.config.logger.log("Processed", logging.INFO)
         # What FastStream's LoggingMiddleware writes for an unhandled handler error.
         error = ValueError("Key (idempotency_key)=(client-secret-key) already exists")
         broker.config.logger.log(f"ValueError: {error}", logging.ERROR, exc_info=error)
@@ -260,6 +263,28 @@ def test_faststream_broker_logs_through_json(capsys: pytest.CaptureFixture[str])
         assert entry["action"] == "thirdparty.log"
         assert entry["logger"] == "payments.broker"
         assert entry["error_type"] == "ValueError"
+        assert entry["level"] == "ERROR"
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        logging.raiseExceptions = old_raise
+
+
+def test_broker_logger_is_held_at_warning_even_when_the_service_debugs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from payments.observability import BROKER_LOGGER_NAME, broker_logger
+
+    root = logging.getLogger()
+    old_handlers, old_level, old_raise = root.handlers[:], root.level, logging.raiseExceptions
+    try:
+        configure_logging("worker", "DEBUG")
+        logger = broker_logger()
+        assert logger is logging.getLogger(BROKER_LOGGER_NAME)
+        logger.info("Received")
+        logger.warning("Consumer is paused")
+        [entry] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert (entry["logger"], entry["level"]) == (BROKER_LOGGER_NAME, "WARNING")
     finally:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)

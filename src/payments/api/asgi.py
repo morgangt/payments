@@ -5,7 +5,8 @@ but does not connect: the API starts and answers ``/health/live`` while PostgreS
 and ``/health/ready`` reports 503 until it is back (spec §3.5). The lifespan disposes the
 pool on shutdown.
 
-Run it with ``payments-api`` (``python -m payments.api``), which starts uvicorn with
+Run it with ``payments-api`` (``python -m payments.api``), which reads the configuration
+once, builds the app with :func:`build_or_exit` and hands it to uvicorn with
 ``log_config=None`` so uvicorn does not install its plain-text handlers over the JSON log
 (spec §7.3). The uvicorn CLI cannot switch its log config off; if it is used anyway
 (``uvicorn --factory payments.api.asgi:create``), :func:`create` reconfigures logging after
@@ -79,10 +80,14 @@ def load_settings() -> ApiSettings:
     return settings
 
 
-def create() -> SecurityMiddleware:
-    """Uvicorn factory: configuration comes from the environment and ``/run/secrets``."""
-    settings = load_settings()
+def build_or_exit(settings: ApiSettings) -> SecurityMiddleware:
+    """:func:`build_app`; a bad secret is one JSON line and exit code 1, like bad settings."""
     try:
         return build_app(settings)
     except Exception as error:  # noqa: BLE001 - e.g. a missing or malformed secret
         _abort(error)
+
+
+def create() -> SecurityMiddleware:
+    """Uvicorn factory: configuration comes from the environment and ``/run/secrets``."""
+    return build_or_exit(load_settings())

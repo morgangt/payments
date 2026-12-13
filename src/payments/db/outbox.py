@@ -80,6 +80,8 @@ class StorageErrorCode(StrEnum):
     POOL_TIMEOUT = "db_pool_timeout"
     LOCK_TIMEOUT = "db_lock_timeout"
     STATEMENT_TIMEOUT = "db_statement_timeout"
+    RESOURCES = "db_resources"
+    AUTH = "db_auth"
     INTEGRITY = "db_integrity"
     ERROR = "db_error"
 
@@ -212,8 +214,12 @@ _LOCK_NOT_AVAILABLE: Final = "55P03"
 _QUERY_CANCELED: Final = "57014"
 _INTEGRITY_CLASS: Final = "23"
 # 08 connection exception, 57P0x operator intervention (shutdown, terminated backend),
-# 25P03 idle_in_transaction_session_timeout, 53 insufficient resources.
-_CONNECTION_STATES: Final = ("08", "57P01", "57P02", "57P03", "25P03", "53")
+# 25P03 idle_in_transaction_session_timeout.
+_CONNECTION_STATES: Final = ("08", "57P01", "57P02", "57P03", "25P03")
+# 53 insufficient resources (too many connections, out of memory or disk) and 28 invalid
+# authorization (wrong password, role without LOGIN): an operator looks at different things.
+_RESOURCE_CLASS: Final = "53"
+_AUTH_CLASS: Final = "28"
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -238,6 +244,10 @@ def classify_db_error(exc: BaseException) -> StorageErrorCode:
         return StorageErrorCode.STATEMENT_TIMEOUT
     if state is not None and state.startswith(_CONNECTION_STATES):
         return StorageErrorCode.CONNECTION
+    if state is not None and state.startswith(_RESOURCE_CLASS):
+        return StorageErrorCode.RESOURCES
+    if state is not None and state.startswith(_AUTH_CLASS):
+        return StorageErrorCode.AUTH
     if state is not None and state.startswith(_INTEGRITY_CLASS):
         return StorageErrorCode.INTEGRITY
     if isinstance(exc, sa_exc.DBAPIError) and exc.connection_invalidated:
@@ -288,8 +298,10 @@ class OutboxStore:
             async with self._engine.begin() as connection:
                 return await work(connection)
         except _DB_ERRORS as exc:
-            # ``from None``: the SQLAlchemy message carries the statement and the server text.
-            raise OutboxStorageError(classify_db_error(exc)) from None
+            code = classify_db_error(exc)
+        # Raised outside ``except``: neither ``__cause__`` nor ``__context__`` keeps the
+        # SQLAlchemy error, whose message carries the statement and the server text.
+        raise OutboxStorageError(code)
 
     async def claim_next(self) -> ClaimedTask | None:
         """Lease the next due row, or ``None`` when there is nothing to publish now.

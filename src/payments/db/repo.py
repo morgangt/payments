@@ -17,6 +17,12 @@ Anything a retry cannot fix (a constraint violation after validation, a missing 
 schema that does not match the code) becomes :class:`StorageError`: a 500, logged at ERROR.
 Neither exception carries text: SQL, parameters and the DSN never leave this module, and the
 log gets only a safe error code.
+
+A missing table or column (42P01, 42703) on a request path is such a 500, not the 503 that
+§3.5 gives to "migration state does not fit": it means the code runs against a schema it was
+not written for. That state is reported by :meth:`PgPaymentRepository.ready`, which checks
+``alembic_version`` and answers 503, so ``/health/ready`` takes the API out of traffic until
+the schema and the code agree again.
 """
 
 from __future__ import annotations
@@ -57,6 +63,9 @@ _TRANSIENT_CODES: Final = {
     "40001": "serialization_failure",
     "40P01": "deadlock",
     "3D000": "database_missing",  # a deployment outage, also seen by /health/ready
+    "55006": "object_in_use",
+    "25006": "read_only_transaction",  # a standby after failover
+    "58030": "io_error",
 }
 _TRANSIENT_PREFIXES: Final = (
     ("08", "connection_failed"),
@@ -111,11 +120,24 @@ def _sqlstate(error: BaseException) -> str | None:
     return None
 
 
+def _stale_statement(error: BaseException) -> bool:
+    """A prepared statement that DDL of another process (a migration) made invalid (0A000).
+
+    Told apart from other 0A000 errors by the driver's exception type. SQLAlchemy clears its
+    statement caches on this error, so the next attempt prepares the statement again.
+    """
+    orig = getattr(error, "orig", None)
+    links = (error, orig, getattr(orig, "__cause__", None), error.__cause__)
+    return any(isinstance(link, asyncpg.InvalidCachedStatementError) for link in links)
+
+
 def _transient(error: BaseException) -> str | None:
     if isinstance(error, sa_exc.TimeoutError):
         return "pool_timeout"
     if isinstance(error, TimeoutError):
         return "client_timeout"
+    if _stale_statement(error):
+        return "stale_statement"
     code = _sqlstate(error)
     if code is not None:
         if code in _TRANSIENT_CODES:
@@ -185,7 +207,7 @@ class PgPaymentRepository:
 
     @staticmethod
     @asynccontextmanager
-    async def _guard(operation: str) -> AsyncIterator[None]:
+    async def _guard(operation: str, *, probe: bool = False) -> AsyncIterator[None]:
         try:
             yield
         except _DB_ERRORS as error:
@@ -194,6 +216,11 @@ class PgPaymentRepository:
             if transient:
                 log.warning("db.unavailable", component=operation, error_code=code)
                 raise StorageUnavailable from None
+            if probe:
+                # Readiness is polled every few seconds and answers 503 anyway; before the
+                # first migration this is the expected state. One line per probe, no frames.
+                log.warning("db.failed", component=operation, error_code=code)
+                raise StorageError from None
             # Type and frames only (never the message): enough to find the bug.
             log.error("db.failed", exc=True, component=operation, error_code=code)  # noqa: TRY400
             raise StorageError from None
@@ -221,7 +248,7 @@ class PgPaymentRepository:
         """Database answers within the bound and ``alembic_version`` holds our revision."""
         try:
             async with (
-                self._guard("ready"),
+                self._guard("ready", probe=True),
                 asyncio.timeout(self._ready_timeout),
                 self._engine.connect() as conn,
             ):

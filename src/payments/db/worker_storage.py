@@ -16,13 +16,14 @@ exception type, never by message text, on top of :func:`payments.db.repo.classif
 
 * :class:`~payments.application.ports.StorageUnavailable` — connection loss, pool timeout,
   lock/statement/idle timeouts, deadlock (40P01), serialization failure (40001), shutdown,
-  resource exhaustion, authentication, and *any* failure of COMMIT (its outcome is unknown);
+  resource exhaustion, authentication, a prepared statement made stale by a migration, and
+  *any* failure of COMMIT (its outcome is unknown);
 * :class:`~payments.application.ports.StorageConflict` — a conditional UPDATE matched no row,
-  a constraint or data error, or a write the adapter refused before sending it (a bug, never
-  a race under the row locks);
+  a constraint or data error (a query argument the driver cannot encode included), or a write
+  the adapter refused before sending it (a bug, never a race under the row locks);
 * :class:`~payments.application.ports.StorageError` — anything that would fail again the same
-  way: a missing privilege, a query argument the driver cannot encode, an internal error (a
-  code or deployment bug, left to the poison rule of §6.1).
+  way: a missing privilege, a client-side misuse of the driver, an internal error (a code or
+  deployment bug, left to the poison rule of §6.1).
 
 Each carries only a safe code and is raised outside the ``except`` block, so neither the
 message nor the exception chain holds SQL, parameters, server text or the DSN. The worker role
@@ -40,7 +41,6 @@ from uuid import UUID
 
 import asyncpg
 import sqlalchemy as sa
-from asyncpg.exceptions._base import DataError as ClientDataError
 from pydantic import SecretStr
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -131,21 +131,25 @@ _PAYMENT_COLUMNS: Final = (
 #
 # With a SQLSTATE, the transient set of :func:`payments.db.repo.classify` (connection, pool,
 # lock and statement timeouts, deadlock, serialization failure, shutdown, resources,
-# authentication) is extended by every other transaction rollback (40: 40002, 40003 completion
-# unknown), operator intervention (57), an object in use, a read-only transaction (a standby
-# after failover), the idle and transaction timeouts and an I/O error. Internal errors (XX) and
-# missing files (58P01, 58P02) are not here: they repeat.
+# authentication, an object in use, a read-only transaction after failover, an I/O error, a
+# prepared statement made stale by DDL) is extended by every other transaction rollback (40:
+# 40002, 40003 completion unknown), operator intervention (57), the idle and transaction
+# timeouts and a system error. Internal errors (XX) and missing files (58P01, 58P02) are not
+# here: they repeat.
+#
+# One internal error is known to pass: after a migration changed a type, a pooled connection
+# may fail once with XX000 "cache lookup failed for type" (SQLAlchemy then clears its caches,
+# as it does for the stale statement above). Telling it apart from a real internal error would
+# mean reading the server message, so it stays a StorageError: one HANDLER_ERROR for each
+# message in flight at the moment of the migration, far below the poison threshold of §6.1.
 _TRANSIENT_PREFIXES: Final = (
     ("40", "transaction_rollback"),
     ("57", "operator_intervention"),
 )
 _TRANSIENT_CODES: Final = {
-    "55006": "object_in_use",
-    "25006": "read_only_transaction",
     "25P03": "idle_in_transaction_timeout",
     "25P04": "transaction_timeout",
     "58000": "system_error",
-    "58030": "io_error",
 }
 # 23 integrity constraint violation (CHECK, UNIQUE, FK, NOT NULL), 22 data exception.
 _CONFLICT_CLASSES: Final = ("23", "22")
@@ -159,16 +163,14 @@ _DB_ERRORS: Final = (
     TimeoutError,
 )
 # Without a SQLSTATE only these prove the link itself failed; any other client-side error
-# (asyncpg's InterfaceError family included) is a misuse of the driver and repeats.
+# (asyncpg's InterfaceError family included) is a misuse of the driver and repeats. A query
+# argument the driver cannot encode is asyncpg's DataError (22000): a conflict, see below.
 _LINK_ERRORS: Final = (sa_exc.DisconnectionError, sa_exc.PendingRollbackError)
 _LINK_CAUSES: Final = (
     OSError,
     asyncpg.ConnectionDoesNotExistError,
     asyncpg.ConnectionFailureError,
 )
-# A query argument the driver cannot encode (out of range, wrong type). It subclasses
-# asyncpg's InterfaceError but is a bug in the caller, never a connection problem.
-_ARGUMENT_ERROR: Final = ClientDataError
 
 type StorageFailure = StorageUnavailable | StorageConflict | StorageError
 
@@ -203,12 +205,9 @@ def _link_failure(exc: BaseException, chain: tuple[BaseException, ...]) -> str |
 
 
 def _transient(exc: BaseException) -> str | None:
-    chain = _chain(exc)
-    if any(isinstance(link, _ARGUMENT_ERROR) for link in chain):
-        return None
     state = _sqlstate(exc)
     if state is None:
-        return _link_failure(exc, chain)
+        return _link_failure(exc, _chain(exc))
     transient, code = classify(exc)
     if transient:
         return code
@@ -221,8 +220,6 @@ def _transient(exc: BaseException) -> str | None:
 
 
 def _permanent_code(exc: BaseException) -> str:
-    if any(isinstance(link, _ARGUMENT_ERROR) for link in _chain(exc)):
-        return "invalid_query_argument"
     name = type(exc).__name__
     state = _sqlstate(exc)
     return name if state is None else f"{name}:{state}"
@@ -272,11 +269,17 @@ async def _execute(connection: AsyncConnection, statement: sa.Executable) -> sa.
 
 
 async def _discard(connection: AsyncConnection) -> None:
-    """Drop a connection whose state is unknown; the server rolls its transaction back."""
-    with suppress(*_DB_ERRORS):
-        await connection.invalidate()
-    with suppress(*_DB_ERRORS):
-        await connection.close()
+    """Drop a connection whose state is unknown; the server rolls its transaction back.
+
+    ``close`` runs even when ``invalidate`` is cancelled: the connection goes back to the
+    pool, which resets or drops it, instead of waiting for the garbage collector.
+    """
+    try:
+        with suppress(*_DB_ERRORS):
+            await connection.invalidate()
+    finally:
+        with suppress(*_DB_ERRORS):
+            await connection.close()
 
 
 async def _release(connection: AsyncConnection) -> None:
@@ -289,6 +292,10 @@ async def _rollback(connection: AsyncConnection) -> None:
         await connection.rollback()
     except _DB_ERRORS:
         await _discard(connection)
+    except BaseException:
+        # Cancelled mid-rollback: the link's state is unknown.
+        await _discard(connection)
+        raise
     else:
         await _release(connection)
 
@@ -600,6 +607,9 @@ class _TransactionScope:
             await connection.begin()
         except _DB_ERRORS as exc:
             error = translate_error(exc)
+        except BaseException:
+            await _discard(connection)
+            raise
         else:
             self._tx = PgWorkerTransaction(connection)
             return self._tx
@@ -654,6 +664,10 @@ async def _connect(engine: AsyncEngine) -> AsyncConnection:
             return await connection.execution_options(isolation_level=ISOLATION_LEVEL)
         except _DB_ERRORS as exc:
             error = translate_error(exc)
+        except BaseException:
+            # Cancelled while pinning the level: hand the connection back, do not leak it.
+            await _discard(connection)
+            raise
         await _discard(connection)
     _report(error)
     raise error

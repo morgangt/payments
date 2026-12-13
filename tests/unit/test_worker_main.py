@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
 import os
@@ -28,11 +29,12 @@ import pytest
 from pydantic import BaseModel, SecretStr, ValidationError, model_validator
 
 from payments.adapters import rabbit
+from payments.adapters.gateway import EmulatedGateway
 from payments.adapters.http_transport import WebhookTransport
 from payments.adapters.rabbit import TopologyMismatch
 from payments.application.ports import WebhookSender
 from payments.db import listen
-from payments.domain.constants import AppEnv, WebhookUrlPolicy
+from payments.domain.constants import AppEnv, GatewayFailureMode, WebhookUrlPolicy
 from payments.observability import JsonFormatter, configure_logging
 from payments.settings import WorkerSecrets, WorkerSettings
 from payments.tools.health import check_worker
@@ -368,6 +370,17 @@ def test_production_sender_has_the_allowlist() -> None:
     assert sender._policy.allowed_urls == frozenset({url})
 
 
+@pytest.mark.parametrize("entry", [main.main, main.build])
+def test_production_entry_uses_the_emulator_with_its_constant_mode(entry: Any) -> None:
+    """Only a test passes another gateway; the process itself never does (spec §6.2, §8.2)."""
+    defaults = {
+        name: parameter.default for name, parameter in inspect.signature(entry).parameters.items()
+    }
+    assert defaults["gateway"] is EmulatedGateway
+    assert defaults["sender"] is main.webhook_sender
+    assert EmulatedGateway().mode is GatewayFailureMode.DECLINED
+
+
 # --- start and stop ----------------------------------------------------------------------
 
 
@@ -580,12 +593,16 @@ def test_main_hands_the_build_to_the_entry_helper(
     def sender(settings: WorkerSettings) -> WebhookSender:
         return main.webhook_sender(settings)
 
-    main.main(sender=sender)
+    def gateway() -> EmulatedGateway:
+        return EmulatedGateway(mode=GatewayFailureMode.TRANSIENT)
+
+    main.main(sender=sender, gateway=gateway)
 
     assert captured["supervisor"].shutdown_seconds == 7.0
     build = captured["build"]
     assert build.func is main.build
     assert build.keywords["sender"] is sender
+    assert build.keywords["gateway"] is gateway
     assert build.keywords["settings"].shutdown_seconds == 7.0
     loaded: WorkerSecrets = build.keywords["secrets"]
     assert loaded.webhook_key.get_secret_value() == WEBHOOK_KEY
