@@ -24,6 +24,9 @@ SEC-10, in two parts:
   attempted — any HTTP answer will do, the body is a dummy payment signed with a throwaway key —
   and ``localtest.me``, which public DNS resolves to 127.0.0.1, is refused.
 
+Each part records how it ended (``hermetic``, ``internet``: ``passed``, ``failed`` or ``null``
+when it did not run) in the ``sec10`` section of the E2E summary.
+
 The internet part also needs DNS that answers containers quickly: the webhook deadline of 5 s
 covers the lookup, the connection and the answer together, and the test says so when a lookup
 is too slow. A host whose first upstream nameserver does not answer containers (every lookup then
@@ -49,7 +52,7 @@ import pytest
 from tests.e2e import client as api
 from tests.e2e import isolation
 from tests.e2e import stack as e2e
-from tests.e2e.summary import Summary, sec10_section
+from tests.e2e.summary import Summary, sec10_part
 from tests.e2e.target import read_secret
 
 pytestmark = pytest.mark.e2e
@@ -287,54 +290,56 @@ def test_only_the_proxy_publishes_and_only_the_consumer_is_on_egress_internal_by
 def test_any_public_refuses_names_resolving_to_loopback_or_private_addresses(
     local: LocalStack, summary: Summary
 ) -> None:
-    summary.record("sec10", sec10_section(internet=e2e.internet_enabled()))
-    lookup = json.loads(local.python("consumer", RESOLVE, *PINNED_HOSTS, "localhost"))
-    assert {name: lookup["answers"][name] for name in PINNED_HOSTS} == {
-        name: [address] for name, address in PINNED_HOSTS.items()
-    }
-    localhost = lookup["answers"]["localhost"]
-    assert localhost and all(ipaddress.ip_address(a).is_loopback for a in localhost), localhost
+    with sec10_part(summary, "hermetic"):
+        lookup = json.loads(local.python("consumer", RESOLVE, *PINNED_HOSTS, "localhost"))
+        assert {name: lookup["answers"][name] for name in PINNED_HOSTS} == {
+            name: [address] for name, address in PINNED_HOSTS.items()
+        }
+        localhost = lookup["answers"]["localhost"]
+        assert localhost and all(ipaddress.ip_address(a).is_loopback for a in localhost), localhost
 
-    ids = local.create(REFUSED_URLS)
-    rows = local.wait_attempted(list(ids.values()))
+        ids = local.create(REFUSED_URLS)
+        rows = local.wait_attempted(list(ids.values()))
 
-    for name in REFUSED_URLS:
-        row = rows[ids[name]]
-        assert row["last_webhook_error"] == "destination_forbidden", (name, row)
-        assert row["webhook_status"] in ("retry", "dead_letter"), (name, row)
+        for name in REFUSED_URLS:
+            row = rows[ids[name]]
+            assert row["last_webhook_error"] == "destination_forbidden", (name, row)
+            assert row["webhook_status"] in ("retry", "dead_letter"), (name, row)
 
 
 @pytest.mark.e2e_internet
 @pytest.mark.case("SEC-10")
 def test_any_public_delivers_over_public_dns_and_refuses_public_names_of_loopback(
-    local: LocalStack,
+    local: LocalStack, summary: Summary
 ) -> None:
-    lookup = json.loads(local.python("consumer", RESOLVE, "example.com", "localtest.me"))
-    answers = lookup["answers"]
-    public = answers["example.com"]
-    assert isinstance(public, list) and public, (
-        f"the consumer cannot resolve example.com over egress ({public}): this part of SEC-10"
-        " needs DNS and HTTPS to the internet from the Docker host"
-    )
-    assert all(ipaddress.ip_address(address).is_global for address in public), public
-    loopback = answers["localtest.me"]
-    assert isinstance(loopback, list) and loopback, f"localtest.me did not resolve: {loopback}"
-    assert all(ipaddress.ip_address(address).is_loopback for address in loopback), loopback
-    assert lookup["seconds"] < LOOKUP_BUDGET_SECONDS, (
-        f"a DNS lookup in the consumer took {lookup['seconds']} s: the webhook deadline is 5 s for"
-        " lookup, connection and answer together, so no delivery over real DNS can succeed on"
-        " this Docker host. Usually the first nameserver in a container's /etc/resolv.conf does"
-        " not answer; name working ones for this stand with E2E_DNS (see the module docstring)"
-    )
+    with sec10_part(summary, "internet"):
+        lookup = json.loads(local.python("consumer", RESOLVE, "example.com", "localtest.me"))
+        answers = lookup["answers"]
+        public = answers["example.com"]
+        assert isinstance(public, list) and public, (
+            f"the consumer cannot resolve example.com over egress ({public}): this part of SEC-10"
+            " needs DNS and HTTPS to the internet from the Docker host"
+        )
+        assert all(ipaddress.ip_address(address).is_global for address in public), public
+        loopback = answers["localtest.me"]
+        assert isinstance(loopback, list) and loopback, f"localtest.me did not resolve: {loopback}"
+        assert all(ipaddress.ip_address(address).is_loopback for address in loopback), loopback
+        assert lookup["seconds"] < LOOKUP_BUDGET_SECONDS, (
+            f"a DNS lookup in the consumer took {lookup['seconds']} s: the webhook deadline is"
+            " 5 s for lookup, connection and answer together, so no delivery over real DNS can"
+            " succeed on this Docker host. Usually the first nameserver in a container's"
+            " /etc/resolv.conf does not answer; name working ones for this stand with E2E_DNS"
+            " (see the module docstring)"
+        )
 
-    ids = local.create({"public": PUBLIC_URL, "public_dns_loopback": PUBLIC_DNS_LOOPBACK_URL})
-    rows = local.wait_attempted(list(ids.values()))
+        ids = local.create({"public": PUBLIC_URL, "public_dns_loopback": PUBLIC_DNS_LOOPBACK_URL})
+        rows = local.wait_attempted(list(ids.values()))
 
-    public_row = rows[ids["public"]]
-    assert public_row["last_webhook_error"] in HTTP_ANSWERS, (
-        f"example.com was not reached ({public_row['last_webhook_error']}): the consumer has no"
-        f" working route to the internet; row {public_row}"
-    )
-    row = rows[ids["public_dns_loopback"]]
-    assert row["last_webhook_error"] == "destination_forbidden", row
-    assert row["webhook_status"] in ("retry", "dead_letter"), row
+        public_row = rows[ids["public"]]
+        assert public_row["last_webhook_error"] in HTTP_ANSWERS, (
+            f"example.com was not reached ({public_row['last_webhook_error']}): the consumer has"
+            f" no working route to the internet; row {public_row}"
+        )
+        row = rows[ids["public_dns_loopback"]]
+        assert row["last_webhook_error"] == "destination_forbidden", row
+        assert row["webhook_status"] in ("retry", "dead_letter"), row
