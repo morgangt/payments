@@ -11,16 +11,13 @@ from typing import Final
 
 import uvicorn
 
-from payments.api.asgi import SERVICE
-from payments.observability import configure_logging
-from payments.settings import ApiSettings
+from payments.api.asgi import load_settings
 
 FACTORY: Final = "payments.api.asgi:create"
 
 
 def main() -> None:
-    configure_logging(SERVICE)
-    settings = ApiSettings()
+    settings = load_settings()
     uvicorn.run(
         FACTORY,
         factory=True,

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Final
+from typing import Final, NoReturn
 
 from fastapi import FastAPI
 
@@ -61,10 +61,28 @@ def build_app(settings: ApiSettings) -> SecurityMiddleware:
     return create_app(deps, secrets.api_key.get_secret_value().encode(), lifespan)
 
 
+def _abort(error: BaseException) -> NoReturn:
+    # One JSON line with the error class instead of a plain-text traceback (spec §7.3); the
+    # message is not logged, a validation error could quote the offending value.
+    log.error("api.config_error", error_code=type(error).__name__)
+    raise SystemExit(1) from None
+
+
+def load_settings() -> ApiSettings:
+    """Read the settings with logging already in JSON; a bad configuration exits with 1."""
+    configure_logging(SERVICE)
+    try:
+        settings = ApiSettings()
+    except Exception as error:  # noqa: BLE001 - every start failure is reported the same way
+        _abort(error)
+    configure_logging(SERVICE, settings.log_level)
+    return settings
+
+
 def create() -> SecurityMiddleware:
     """Uvicorn factory: configuration comes from the environment and ``/run/secrets``."""
-    # Before the settings are read, so that a configuration error is logged as JSON too.
-    configure_logging(SERVICE)
-    settings = ApiSettings()
-    configure_logging(SERVICE, settings.log_level)
-    return build_app(settings)
+    settings = load_settings()
+    try:
+        return build_app(settings)
+    except Exception as error:  # noqa: BLE001 - e.g. a missing or malformed secret
+        _abort(error)

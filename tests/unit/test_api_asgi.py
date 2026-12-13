@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import secrets
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -133,16 +136,57 @@ def test_factory_reads_the_environment_and_logs_json(
 
 
 @pytest.mark.usefixtures("restore_logging")
-def test_factory_configures_logging_before_a_config_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_factory_exits_with_one_json_line_on_a_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
     logging.getLogger().handlers.clear()
 
-    with pytest.raises(ConfigError):
+    with pytest.raises(SystemExit) as exc:
         asgi.create()
 
+    assert exc.value.code == 1
+    assert exc.value.__suppress_context__ is True
     assert [type(h.formatter) for h in logging.getLogger().handlers] == [JsonFormatter]
+    [line] = capsys.readouterr().out.splitlines()
+    entry = json.loads(line)
+    assert (entry["action"], entry["error_code"]) == ("api.config_error", "ConfigError")
+
+
+@pytest.mark.usefixtures("restore_logging")
+def test_invalid_settings_exit_before_uvicorn(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("uvicorn started"))
+    monkeypatch.setenv("DB_PORT", "not-a-port")
+
+    with pytest.raises(SystemExit) as exc:
+        entry.main()
+
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("env", "error_code"),
+    [({"DB_PORT": "70000"}, "ValidationError"), ({}, "ConfigError")],
+    ids=["bad_db_port", "missing_secret"],
+)
+def test_process_start_failure_is_json_without_traceback(
+    tmp_path: Path, env: dict[str, str], error_code: str
+) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "payments.api"],
+        env={"PATH": os.environ.get("PATH", ""), "SECRETS_DIR": str(tmp_path), **env},
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr == b""
+    lines = result.stdout.decode().splitlines()
+    entries = [json.loads(line) for line in lines]
+    assert [(e["action"], e["error_code"]) for e in entries] == [("api.config_error", error_code)]
+    assert "Traceback" not in result.stdout.decode()
+    assert "70000" not in result.stdout.decode()
 
 
 @pytest.mark.usefixtures("restore_logging")
@@ -168,11 +212,12 @@ def test_main_runs_uvicorn_without_its_log_config(monkeypatch: pytest.MonkeyPatc
     }
 
 
-def test_main_defaults_bind_inside_the_container(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_bind_is_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The container opts in with API_HOST=0.0.0.0; a bare start never listens on every interface.
     for name in ("API_HOST", "API_PORT"):
         monkeypatch.delenv(name, raising=False)
     settings = ApiSettings()
-    assert (settings.api_host, settings.api_port) == ("0.0.0.0", 8000)
+    assert (settings.api_host, settings.api_port) == ("127.0.0.1", 8000)
 
 
 def test_factory_path_is_importable() -> None:

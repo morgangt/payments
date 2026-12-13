@@ -10,5 +10,6 @@
   `migrator` и удаляет контейнер в конце.
 - `payments-api` (или `python -m payments.api`) — запуск API: uvicorn с `log_config=None`,
   поэтому в stdout только JSON-логи. Адрес задают `API_HOST`/`API_PORT` (по умолчанию
-  `0.0.0.0:8000` внутри контейнера), остальное — переменные `DB_*`, `APP_ENV` и секреты в
-  `SECRETS_DIR`.
+  `127.0.0.1:8000`; в контейнере нужен `API_HOST=0.0.0.0`), остальное — переменные `DB_*`,
+  `APP_ENV` и секреты в `SECRETS_DIR`. Ошибка конфигурации — одна JSON-строка
+  `api.config_error` и код выхода 1.
