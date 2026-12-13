@@ -19,18 +19,24 @@ mutmut's whole test selection against each named mutant instead and lists every 
 fails, which is how ``detected_by`` is chosen.
 
 mutmut itself is configured in ``pyproject.toml`` (``[tool.mutmut]``). ``prepare`` refuses to
-start when that configuration drifts from what the plan requires: ``only_mutate`` must be the
-``critical`` list of ``coverage-gate.toml``, the tests must be selected with the ``qa unit``
-markers (whole test modules may be left out, by name, and the report lists them), nothing may
-be excluded from mutation (options or a ``pragma: no mutate`` in a critical module) and mutmut
-may not keep its cache outside the work copy. Thresholds are fixed here: lowering one is a
-code change, not a configuration tweak.
+start when that configuration drifts from what the plan requires: only the settings in
+``ALLOWED_MUTMUT_KEYS`` may appear (anything else could exclude code, reclassify results or
+move the cache out of the work copy), ``only_mutate`` must be the ``critical`` list of
+``coverage-gate.toml``, the tests must be ``-m <qa unit markers> tests`` with nothing but
+``--ignore=tests/...py`` to leave whole modules out (the report lists the selection),
+``also_copy`` must hold every file of the copy the tests read, and no critical module may carry
+a ``pragma: no mutate``. Functions mutmut 3 skips by itself (decorated ones such as
+``@property``, methods of a ``Protocol``) are listed under ``not_mutated`` in the report, so
+that code without mutants is visible. Thresholds are fixed here: lowering one is a code change,
+not a configuration tweak.
 
 Every run starts from scratch (§9.5): ``prepare`` copies the project into
 ``<work>/project`` (code, tests and configuration, no caches), and mutmut runs there, so its
 mutants and its cache live in ``<work>/project/mutants`` inside the run's artifacts and are
-never reused by another run. Named mutants get their own copies in ``<work>/named/<id>``.
-pytest processes started here never write to the run's case results or coverage data.
+never reused by another run. Named mutants get their own copies in ``<work>/named/<id>``,
+removed once the baseline passed and the mutant was killed (the pytest logs stay in
+``<work>/named/<id>.out``). pytest processes started here never write to the run's case
+results or coverage data; ``gate --cases`` records QA-05 from the gate's own verdict instead.
 
 Usage::
 
@@ -38,7 +44,8 @@ Usage::
         --markers "unit or property or contract"
     (cd artifacts/mutation/project && python -m mutmut run)
     python -m payments.tools.mutation_gate gate --root . --work artifacts/mutation \\
-        --markers "unit or property or contract" --out artifacts/mutation-gate.json
+        --markers "unit or property or contract" --out artifacts/mutation.json \\
+        --cases artifacts/cases
     python -m payments.tools.mutation_gate named --root . --work /tmp/named \\
         --markers "unit or property or contract" --full
 """
@@ -46,6 +53,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -60,6 +68,7 @@ from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
+from payments.tools.cases_report import DEFAULT_RUN_ID, ReportError, validate_run_id
 from payments.tools.coverage_gate import GateError
 from payments.tools.coverage_gate import load_config as load_coverage_config
 from payments.tools.mutation_outcomes import OUTCOMES_ENV
@@ -71,7 +80,19 @@ BASELINE: Final = "baseline"
 PLUGIN: Final = "payments.tools.mutation_outcomes"
 # What a copy of the project holds: everything the tests import, collect or read.
 COPY_DIRS: Final = ("src", "tests", "mock", "tools", "migrations", "contracts", "docs")
-COPY_GLOBS: Final = ("*.toml", "*.ini", "*.cfg", "*.lock", ".python-version")
+COPY_GLOBS: Final = (
+    *("*.toml", "*.ini", "*.cfg", "*.lock", ".python-version"),
+    # Read by the stack, README and policy tests (compose files, image build, ignore files).
+    *("compose*.yaml", "Dockerfile", ".dockerignore", ".gitignore", ".env.example", "README.md"),
+)
+# What mutmut copies into its mutants directory by itself; everything else the copy holds must
+# be in ``[tool.mutmut] also_copy``, or the tests that read it fail in mutmut's clean run.
+MUTMUT_COPIES: Final = frozenset({"src", "tests", "pyproject.toml", "uv.lock"})
+# Set for a pytest process that runs mutmut's test selection; only then does the hygiene test
+# accept its ``--ignore`` options, and only exactly those of ``[tool.mutmut]``.
+SELECTION_ENV: Final = "MUTATION_GATE_SELECTION"
+CASE_ID: Final = "QA-05"
+CASES_FILE: Final = "mutation-gate.json"
 _SKIP_NAMES: Final = frozenset(
     {"__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".hypothesis", MUTANTS_DIR}
 )
@@ -99,24 +120,27 @@ STATUS_BY_EXIT_CODE: Final[Mapping[int | None, str]] = {
     -11: "segfault",
     -9: "segfault",
 }
-# mutmut options that would take code out of mutation, change how a result is counted or
-# move the mutants (and the cache) out of the run's work copy.
-_FORBIDDEN_MUTMUT_KEYS: Final = (
-    "do_not_mutate",
-    "do_not_mutate_patterns",
-    "disable_mutation_types",
-    "mutate_only_covered_lines",
-    "type_check_command",
-    "mutants_dir",
-    "paths_to_mutate",
-    "tests_dir",
-    "pytest_add_cli_args",
+# The only mutmut settings the gate accepts. Any other one may take code out of mutation,
+# change how a result is counted or move the mutants (and the cache) out of the work copy.
+ALLOWED_MUTMUT_KEYS: Final = frozenset(
+    {
+        "source_paths",
+        "only_mutate",
+        "pytest_add_cli_args_test_selection",
+        "also_copy",
+        "use_git_change_detection",
+        "process_isolation",
+    }
 )
+# Functions mutmut never mutates whatever their decorators (mutmut.mutation.file_mutation).
+_NEVER_MUTATED: Final = frozenset({"__getattribute__", "__setattr__", "__new__"})
+_PLAIN_DECORATORS: Final = frozenset({"staticmethod", "classmethod"})
 _NO_MUTATE_RE: Final = re.compile(r"#\s*pragma:?\s*no\s+mutate", re.IGNORECASE)
 _NAMED_KEYS: Final = frozenset({"id", "title", "file", "original", "mutated", "detected_by"})
 _ID_RE: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # Variables never passed to a pytest started here: a coverage process of the outer run (the
-# copies must not show up in the run's coverage), pytest options and the case recorder's suite.
+# copies must not show up in the run's coverage), pytest options, the case recorder's suite
+# and the selection flag, which :func:`run_tests` sets itself when the arguments need it.
 _DROPPED_ENV: Final = (
     "COVERAGE_PROCESS_START",
     "COVERAGE_PROCESS_CONFIG",
@@ -126,6 +150,7 @@ _DROPPED_ENV: Final = (
     "QA_SUITE",
     "QA_RUN_ID",
     "PYTHONPATH",
+    SELECTION_ENV,
 )
 PYTEST_TIMEOUT: Final = 1800.0
 TEST_TIMEOUT: Final = 120  # seconds per test (pytest-timeout); a mutant may make a test hang
@@ -230,40 +255,60 @@ def load_named(path: Path) -> tuple[NamedMutant, ...]:
 def selection_problems(args: Sequence[str], markers: str) -> list[str]:
     """Why mutmut's test selection is not the ``markers`` suite; empty when it is.
 
-    Besides one ``-m markers`` it may only name test paths and leave whole test modules out
-    with ``--ignore=tests/....py``: anything else (``-k``, ``--deselect``, another ``-m``, an
-    option file) could drop tests without showing up in the report.
+    It must be ``-m markers`` once, the single path ``tests`` and nothing else but
+    ``--ignore=tests/....py`` to leave whole test modules out: anything else (``-k``,
+    ``--deselect``, another path, an option file) could drop tests without showing up.
     """
     problems: list[str] = []
     found: list[str] = []
+    paths: list[str] = []
     rest = iter(args)
     for arg in rest:
         if arg == "-m":
             found.append(next(rest, ""))
         elif arg.startswith("--ignore="):
             path = PurePosixPath(arg.removeprefix("--ignore="))
-            if path.parts[:1] != ("tests",) or ".." in path.parts or path.suffix != ".py":
+            if (
+                len(path.parts) < 2
+                or path.parts[0] != "tests"
+                or ".." in path.parts
+                or path.suffix != ".py"
+            ):
                 problems.append(f"{arg!r} may only leave out a test module under tests/")
-        elif arg.startswith(("-", "@")) or not (arg == "tests" or arg.startswith("tests/")):
-            problems.append(f"{arg!r} is not allowed; only test paths and --ignore=tests/...")
+        elif arg.startswith(("-", "@")):
+            problems.append(f"{arg!r} is not allowed; only tests and --ignore=tests/...py")
+        else:
+            paths.append(arg)
     if found != [markers]:
         problems.append(f"it must select -m {markers!r} exactly once")
+    if paths != ["tests"]:
+        problems.append(f"it must name the single path 'tests', not {paths!r}")
     return [f"[tool.mutmut] pytest_add_cli_args_test_selection: {p}" for p in problems]
 
 
+def ignored_modules(args: Sequence[str]) -> list[str]:
+    """The test modules ``--ignore=`` leaves out of a selection, as given."""
+    return [arg.removeprefix("--ignore=") for arg in args if arg.startswith("--ignore=")]
+
+
 def check_mutmut_config(
-    pyproject: Mapping[str, Any], critical: Sequence[str], markers: str
+    pyproject: Mapping[str, Any],
+    critical: Sequence[str],
+    markers: str,
+    copied: Iterable[str] = (),
 ) -> list[str]:
-    """Why ``[tool.mutmut]`` does not match the plan (§9.5); empty when it does."""
+    """Why ``[tool.mutmut]`` does not match the plan (§9.5); empty when it does.
+
+    ``copied`` are the top-level entries of the gate's copy of the project: mutmut must copy
+    each of them into its own mutants directory too.
+    """
     tool = pyproject.get("tool")
     table = tool.get("mutmut") if isinstance(tool, dict) else None
     if not isinstance(table, dict):
         return ["pyproject.toml has no [tool.mutmut] table"]
     problems = [
-        f"[tool.mutmut] {key} is not allowed: it would exclude code, reclassify results or"
-        " move the cache out of the run"
-        for key in _FORBIDDEN_MUTMUT_KEYS
-        if key in table
+        f"[tool.mutmut] {key} is not allowed: only {', '.join(sorted(ALLOWED_MUTMUT_KEYS))}"
+        for key in sorted(set(table) - ALLOWED_MUTMUT_KEYS)
     ]
     if table.get("source_paths") != ["src"]:
         problems.append('[tool.mutmut] source_paths must be ["src"]')
@@ -272,12 +317,76 @@ def check_mutmut_config(
         problems.append(
             "[tool.mutmut] only_mutate must list exactly the critical modules of coverage-gate.toml"
         )
+    if table.get("use_git_change_detection", False) is not False:
+        problems.append("[tool.mutmut] use_git_change_detection must be false")
     selection = table.get("pytest_add_cli_args_test_selection")
     if not isinstance(selection, list) or not all(isinstance(arg, str) for arg in selection):
         problems.append("[tool.mutmut] pytest_add_cli_args_test_selection must be a list")
     else:
         problems.extend(selection_problems(selection, markers))
+    also = table.get("also_copy", [])
+    if not isinstance(also, list) or not all(isinstance(entry, str) for entry in also):
+        problems.append("[tool.mutmut] also_copy must be a list of paths")
+    else:
+        listed = {entry.rstrip("/") for entry in also}
+        missing = sorted(set(copied) - MUTMUT_COPIES - listed)
+        if missing:
+            problems.append(
+                f"[tool.mutmut] also_copy misses {', '.join(missing)}: the tests read them"
+            )
     return problems
+
+
+@dataclass(frozen=True, slots=True)
+class Unmutated:
+    """A function of a critical module that mutmut leaves alone: no mutant, no score."""
+
+    path: str
+    function: str
+    line: int
+    reason: str
+
+
+def _base_name(base: ast.expr) -> str:
+    if isinstance(base, ast.Subscript):
+        base = base.value
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return base.id if isinstance(base, ast.Name) else ""
+
+
+def _skip_reason(node: ast.FunctionDef | ast.AsyncFunctionDef, protocol: bool) -> str | None:
+    if protocol:
+        return "method of a Protocol class"
+    if node.name in _NEVER_MUTATED:
+        return f"mutmut never mutates {node.name}"
+    decorators = node.decorator_list
+    plain = (
+        len(decorators) == 1
+        and isinstance(decorators[0], ast.Name)
+        and decorators[0].id in _PLAIN_DECORATORS
+    )
+    if decorators and not plain:
+        return "decorated: " + ", ".join(f"@{ast.unparse(d)}" for d in decorators)
+    return None
+
+
+def unmutated_functions(path: str, source: str) -> list[Unmutated]:
+    """Functions and methods of ``source`` that mutmut 3 skips (decorated ones above all)."""
+    found: list[Unmutated] = []
+
+    def visit(body: Sequence[ast.stmt], prefix: str, protocol: bool) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                is_protocol = any(_base_name(base) == "Protocol" for base in node.bases)
+                visit(node.body, f"{prefix}{node.name}.", is_protocol)
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                reason = _skip_reason(node, protocol)
+                if reason is not None:
+                    found.append(Unmutated(path, prefix + node.name, node.lineno, reason))
+
+    visit(ast.parse(source).body, "", False)
+    return found
 
 
 def find_snippet(source: str, snippet: str) -> int:
@@ -311,6 +420,7 @@ class Setup:
     critical: tuple[str, ...]
     named: tuple[NamedMutant, ...]
     test_selection: tuple[str, ...]
+    unmutated: tuple[Unmutated, ...] = ()
 
 
 def load_setup(root: Path, markers: str, config: Path, coverage_config: Path) -> Setup:
@@ -320,11 +430,13 @@ def load_setup(root: Path, markers: str, config: Path, coverage_config: Path) ->
     except GateError as exc:
         raise MutationError(str(exc)) from None
     pyproject = _load_toml(root / "pyproject.toml")
-    problems = check_mutmut_config(pyproject, critical, markers)
+    problems = check_mutmut_config(pyproject, critical, markers, copied_entries(root))
+    unmutated: list[Unmutated] = []
     for module in critical:
         try:
             source = (root / module).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            unmutated.extend(unmutated_functions(module, source))
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
             problems.append(f"critical module {module}: cannot read ({exc.__class__.__name__})")
             continue
         if _NO_MUTATE_RE.search(source):
@@ -342,10 +454,18 @@ def load_setup(root: Path, markers: str, config: Path, coverage_config: Path) ->
     if problems:
         raise MutationError("; ".join(problems))
     selection = pyproject["tool"]["mutmut"]["pytest_add_cli_args_test_selection"]
-    return Setup(critical, named, tuple(selection))
+    return Setup(critical, named, tuple(selection), tuple(unmutated))
 
 
 # --- copies of the project ------------------------------------------------------------------
+
+
+def copied_entries(root: Path) -> list[str]:
+    """Top-level names of ``root`` that :func:`copy_project` copies."""
+    names = {name for name in COPY_DIRS if (root / name).is_dir()}
+    for pattern in COPY_GLOBS:
+        names.update(path.name for path in root.glob(pattern) if path.is_file())
+    return sorted(names)
 
 
 def copy_project(root: Path, target: Path) -> None:
@@ -365,13 +485,11 @@ def copy_project(root: Path, target: Path) -> None:
         here = Path(directory)
         return {name for name in names if name in _SKIP_NAMES or here / name == target}
 
-    for name in COPY_DIRS:
+    for name in copied_entries(root):
         if (root / name).is_dir():
             shutil.copytree(root / name, target / name, symlinks=True, ignore=ignore)
-    for pattern in COPY_GLOBS:
-        for path in root.glob(pattern):
-            if path.is_file():
-                shutil.copy2(path, target / path.name)
+        else:
+            shutil.copy2(root / name, target / name)
 
 
 def child_env(base: Mapping[str, str], project: Path, scratch: Path) -> dict[str, str]:
@@ -432,6 +550,8 @@ def run_tests(
     outcomes_file = scratch / "outcomes.json"
     env = child_env(base_env, project, scratch)
     env[OUTCOMES_ENV] = str(outcomes_file)
+    if ignored_modules(args):
+        env[SELECTION_ENV] = "1"
     argv = (
         *(python, "-m", "pytest", "-p", PLUGIN, "-q", "-p", "no:cacheprovider"),
         *("--timeout", str(TEST_TIMEOUT), *args),
@@ -521,9 +641,15 @@ def run_named(
             f"the baseline run without mutants did not pass (exit code {baseline.exit_code})"
             f"{detail}; see {copies[BASELINE]}.out/pytest.log"
         )
-    return [
+    results = [
         _judge(mutant, lines[mutant.id], runs[mutant.id], full=full is not None) for mutant in named
     ]
+    # A passed baseline and a killed mutant need no copy any more; their logs stay in
+    # ``<copy>.out``. The copy of a surviving mutant is kept for inspection.
+    done = [BASELINE, *(result.id for result in results if result.killed)]
+    for name in done:
+        shutil.rmtree(copies[name], ignore_errors=True)
+    return results
 
 
 # --- mutmut results -------------------------------------------------------------------------
@@ -608,6 +734,7 @@ class Report:
     named: list[NamedResult]
     test_selection: tuple[str, ...] = ()
     problems: list[str] = field(default_factory=list)
+    not_mutated: list[Unmutated] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -623,6 +750,7 @@ def evaluate(
     mutants: Sequence[Mutant],
     named: Sequence[NamedResult],
     test_selection: Sequence[str] = (),
+    not_mutated: Sequence[Unmutated] = (),
 ) -> Report:
     score = score_of(mutants)
     files = {
@@ -653,6 +781,7 @@ def evaluate(
         list(named),
         tuple(test_selection),
         problems,
+        sorted(not_mutated, key=lambda u: (u.path, u.line)),
     )
 
 
@@ -670,6 +799,7 @@ def to_json(report: Report) -> dict[str, Any]:
         "named": [asdict(result) for result in report.named],
         "survivors": [asdict(mutant) for mutant in report.survivors],
         "test_selection": list(report.test_selection),
+        "not_mutated": [asdict(item) for item in report.not_mutated],
         "problems": report.problems,
     }
 
@@ -693,6 +823,10 @@ def render(report: Report) -> str:
     lines.extend(
         f"  {m.path}:{m.line if m.line is not None else '?'}  {m.status}  {m.name}"
         for m in report.survivors
+    )
+    lines.append(f"not mutated by mutmut ({len(report.not_mutated)}):")
+    lines.extend(
+        f"  {item.path}:{item.line}  {item.function}  {item.reason}" for item in report.not_mutated
     )
     lines.extend(f"problem: {problem}" for problem in report.problems)
     lines.append(f"mutation gate: {'PASSED' if report.passed else 'FAILED'}")
@@ -721,9 +855,38 @@ def _parser() -> argparse.ArgumentParser:
         if name != "prepare":
             sub.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 6))
             sub.add_argument("--out", type=Path, help="JSON report")
+        if name == "gate":
+            sub.add_argument(
+                "--cases", type=Path, help=f"case results directory: {CASE_ID} from the verdict"
+            )
         if name == "named":
             sub.add_argument("--full", action="store_true", help="run the whole suite")
     return parser
+
+
+def case_result(passed: bool, run_id: str) -> dict[str, Any]:
+    """QA-05 as a partial case file of ``cases_report``: the gate's verdict decides it."""
+    return {
+        "run_id": run_id,
+        "results": [
+            {
+                "nodeid": "payments.tools.mutation_gate::gate",
+                "cases": [CASE_ID],
+                "outcome": "passed" if passed else "failed",
+            }
+        ],
+    }
+
+
+def _record_case(cases: Path | None, passed: bool) -> None:
+    if cases is None:
+        return
+    try:
+        run_id = validate_run_id(os.environ.get("QA_RUN_ID", DEFAULT_RUN_ID))
+    except ReportError as exc:
+        print(f"mutation-gate: error: QA_RUN_ID: {exc}", file=sys.stderr)
+        return
+    _write(cases / CASES_FILE, case_result(passed, run_id))
 
 
 def _write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -754,12 +917,15 @@ def main(argv: Sequence[str] | None = None, *, runner: RunPytest = run_process) 
         mutants = read_mutmut_results(work / "project" / MUTANTS_DIR, setup.critical)
     except MutationError as exc:
         print(f"mutation-gate: error: {exc}", file=sys.stderr)
-        if getattr(args, "out", None) and args.command == "gate":
-            _write(args.out, {"version": REPORT_VERSION, "passed": False, "error": str(exc)})
+        if args.command == "gate":
+            if args.out:
+                _write(args.out, {"version": REPORT_VERSION, "passed": False, "error": str(exc)})
+            _record_case(args.cases, passed=False)
         return 1
-    report = evaluate(mutants, named, setup.test_selection)
+    report = evaluate(mutants, named, setup.test_selection, setup.unmutated)
     if args.out:
         _write(args.out, to_json(report))
+    _record_case(args.cases, report.passed)
     print(render(report))
     return 0 if report.passed else 1
 

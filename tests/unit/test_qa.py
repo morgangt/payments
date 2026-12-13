@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from _pytest.config import get_config
 
-from payments.tools import qa, run_report
+from payments.tools import mutation_gate, qa, run_report
 from payments.tools.qa import (
     BLOCKED,
     COMMANDS,
@@ -537,10 +537,15 @@ def test_mutation_runs_the_gate_when_configured(root: Path, env: dict[str, str])
     assert named.argv == (
         *(py, "-m", "pytest", "-m", "mutation"),
         f"--junitxml={artifacts}/junit/mutation.xml",
+        f"--basetemp={work}/named-tests",
     )
     assert mutmut.argv == (py, "-m", "mutmut", "run")
-    out = f"{artifacts}/mutation-gate.json"
-    assert gate.argv == (py, "-m", "payments.tools.mutation_gate", "gate", *common, "--out", out)
+    # The report run_report expects for tier P1, and QA-05 from the gate's own verdict.
+    assert ("mutation", "mutation.json", "P1") in run_report.REPORTS
+    assert gate.argv == (
+        *(py, "-m", "payments.tools.mutation_gate", "gate", *common),
+        *("--out", f"{artifacts}/mutation.json", "--cases", f"{artifacts}/cases"),
+    )
     # mutmut runs in the fresh copy; the steps start in the project root.
     assert mutmut.cwd == work / "project"
     assert {prepare.cwd, named.cwd, gate.cwd} == {root}
@@ -551,6 +556,12 @@ def test_mutation_runs_the_gate_when_configured(root: Path, env: dict[str, str])
         assert call.env["ARTIFACTS_DIR"] == str(work / "pytest")
         assert call.env["COVERAGE_FILE"] == str(work / ".coverage")
         assert "QA_SUITE" not in call.env
+    # Only mutmut's own runs may use the --ignore options of [tool.mutmut]; Hypothesis is
+    # derandomized there, so the clean run and every mutant see the same examples.
+    assert mutmut.env[mutation_gate.SELECTION_ENV] == "1"
+    assert mutmut.env["HYPOTHESIS_PROFILE"] == "ci"
+    for call in (prepare, named, gate):
+        assert mutation_gate.SELECTION_ENV not in call.env
     for call in fake.calls:
         assert not {"COVERAGE_PROCESS_START", "PYTEST_ADDOPTS"} & set(call.env)
 
@@ -580,17 +591,19 @@ def test_stale_mutation_outputs_are_removed(root: Path, env: dict[str, str]) -> 
     artifacts = root / "artifacts"
     assert _qa(root, env, FakeExecute(), "mutation") == 0
     stale = [
-        artifacts / "mutation-gate.json",
+        artifacts / "mutation.json",
+        artifacts / "cases" / "mutation-gate.json",
         artifacts / "junit" / "mutation.xml",
         artifacts / "cases" / "mutation-1.json",
     ]
     for path in stale:
         path.write_text("{}", encoding="utf-8")
     assert _qa(root, env, FakeExecute(code=_fail_on("prepare")), "mutation") == 1
-    assert not (artifacts / "mutation-gate.json").exists()
-    assert all(path.exists() for path in stale[1:])  # named did not run, nothing replaced
+    # The gate's report and its QA-05 result go with prepare, so a failed prepare leaves none.
+    assert not any(path.exists() for path in stale[:2])
+    assert all(path.exists() for path in stale[2:])  # named did not run, nothing replaced
     assert _qa(root, env, FakeExecute(), "mutation") == 0
-    assert not any(path.exists() for path in stale[1:])
+    assert not any(path.exists() for path in stale[2:])
 
 
 def test_mutation_config_missing_pyproject(tmp_path: Path) -> None:

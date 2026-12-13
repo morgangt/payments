@@ -6,6 +6,7 @@ mutmut results and on a small throwaway project.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -23,11 +24,14 @@ from hypothesis import strategies as st
 from mutmut.stats import status_by_exit_code
 
 from payments.tools import mutation_gate
+from payments.tools.cases_report import load_results
 from payments.tools.coverage_gate import load_config as load_coverage_config
 from payments.tools.mutation_gate import (
+    ALLOWED_MUTMUT_KEYS,
     BASELINE,
     KILLED,
     NOT_CHECKED,
+    SELECTION_ENV,
     STATUS_BY_EXIT_CODE,
     SUSPICIOUS,
     THRESHOLD,
@@ -37,12 +41,14 @@ from payments.tools.mutation_gate import (
     NamedResult,
     PytestRun,
     Score,
+    Unmutated,
     apply_mutant,
     check_mutmut_config,
     child_env,
     copy_project,
     evaluate,
     find_snippet,
+    ignored_modules,
     load_setup,
     main,
     parse_meta,
@@ -53,6 +59,7 @@ from payments.tools.mutation_gate import (
     run_tests,
     status_of,
     to_json,
+    unmutated_functions,
 )
 from payments.tools.mutation_outcomes import OUTCOMES_ENV
 from payments.tools.qa import SUITES
@@ -118,6 +125,7 @@ version = "0"
 source_paths = ["src"]
 only_mutate = ["{CALC}"]
 pytest_add_cli_args_test_selection = ["-m", "unit", "tests"]
+also_copy = ["coverage-gate.toml", "mutation-gate.toml"]
 
 [tool.pytest.ini_options]
 addopts = ["-p", "no:cacheprovider"]
@@ -340,7 +348,10 @@ def test_no_mutants_at_all_fail() -> None:
 @pytest.mark.case("QA-05")
 def test_report_format() -> None:
     selection = ("-m", MARKERS, "tests")
-    report = evaluate([_mutant(), _mutant("src/b.py", 5, "survived")], [_result()], selection)
+    skipped = [Unmutated("src/b.py", "C.p", 9, "decorated: @property")]
+    report = evaluate(
+        [_mutant(), _mutant("src/b.py", 5, "survived")], [_result()], selection, skipped
+    )
     data = to_json(report)
     assert json.loads(json.dumps(data)) == data
     assert data == {
@@ -369,9 +380,13 @@ def test_report_format() -> None:
             {"path": "src/b.py", "name": "src/b.py.x_f__mutmut_5", "line": 5, "status": "survived"}
         ],
         "test_selection": list(selection),
+        "not_mutated": [
+            {"path": "src/b.py", "function": "C.p", "line": 9, "reason": "decorated: @property"}
+        ],
         "problems": ["mutation score 50.00% (1/2) is below 85%"],
     }
     text = render(report)
+    assert "not mutated by mutmut (1):\n  src/b.py:9  C.p  decorated: @property" in text
     assert "src/b.py:5  survived  src/b.py.x_f__mutmut_5" in text
     assert "killed    m1  src/x.py:7  title" in text
     assert text.endswith("mutation gate: FAILED")
@@ -385,6 +400,62 @@ def test_render_marks_survivors_without_a_line() -> None:
 
 
 # --- configuration ----------------------------------------------------------------------------
+
+
+UNMUTATED_SOURCE = """
+from typing import Protocol
+
+
+def plain(x):
+    return x + 1
+
+
+class Port(Protocol):
+    def send(self, x): ...
+
+
+class Thing:
+    @property
+    def size(self):
+        return 1
+
+    @staticmethod
+    def make():
+        return Thing()
+
+    @classmethod
+    def build(cls):
+        return cls()
+
+    @functools.cache
+    @staticmethod
+    def cached():
+        return 2
+
+    def __new__(cls):
+        return super().__new__(cls)
+
+    async def run(self):
+        return 3
+"""
+
+
+def test_functions_mutmut_skips_are_listed() -> None:
+    found = unmutated_functions("src/t.py", UNMUTATED_SOURCE)
+    assert [(u.function, u.line, u.reason) for u in found] == [
+        ("Port.send", 10, "method of a Protocol class"),
+        ("Thing.size", 15, "decorated: @property"),
+        ("Thing.cached", 28, "decorated: @functools.cache, @staticmethod"),
+        ("Thing.__new__", 31, "mutmut never mutates __new__"),
+    ]
+    assert {u.path for u in found} == {"src/t.py"}
+
+
+def test_repository_lists_its_unmutated_properties() -> None:
+    setup = load_setup(REPO, MARKERS, REPO / "mutation-gate.toml", REPO / "coverage-gate.toml")
+    found = {(u.path, u.function) for u in setup.unmutated}
+    assert ("src/payments/domain/transitions.py", "PaymentState.is_final") in found
+    assert all(u.path in setup.critical for u in setup.unmutated)
 
 
 def test_named_mutant_is_parsed() -> None:
@@ -476,8 +547,15 @@ def test_matching_mutmut_configuration_has_no_problems() -> None:
         (_selection("-k", "not slow"), "'-k' is not allowed"),
         (_selection("--deselect=tests/a.py::t"), "is not allowed"),
         (_selection("@args.txt"), "'@args.txt' is not allowed"),
-        (_selection("src"), "'src' is not allowed"),
-        (_selection("tests_other"), "is not allowed"),
+        (_selection("src"), "single path 'tests'"),
+        (_selection("tests_other"), "single path 'tests'"),
+        (_selection("tests/unit"), "single path 'tests'"),
+        (_pyproject(pytest_add_cli_args_test_selection=["-m", MARKERS]), "single path 'tests'"),
+        (
+            _pyproject(pytest_add_cli_args_test_selection=["-m", MARKERS, "tests/unit"]),
+            "single path 'tests'",
+        ),
+        (_selection("--ignore=tests"), "only leave out a test module"),
         (_selection("--ignore=src/a.py"), "only leave out a test module"),
         (_selection("--ignore=tests/../src/a.py"), "only leave out a test module"),
         (_selection("--ignore=tests/unit"), "only leave out a test module"),
@@ -485,6 +563,11 @@ def test_matching_mutmut_configuration_has_no_problems() -> None:
         (_pyproject(mutants_dir="../m"), "mutants_dir is not allowed"),
         (_pyproject(type_check_command=["mypy"]), "type_check_command is not allowed"),
         (_pyproject(pytest_add_cli_args=["-k", "x"]), "pytest_add_cli_args is not allowed"),
+        # An allow-list: a setting nobody reviewed is refused too, whatever it does.
+        (_pyproject(max_stack_depth=2), "max_stack_depth is not allowed"),
+        (_pyproject(debug=True), "debug is not allowed"),
+        (_pyproject(use_git_change_detection=True), "use_git_change_detection must be false"),
+        (_pyproject(also_copy="docs/"), "also_copy must be a list"),
     ],
 )
 def test_mutmut_configuration_drift_is_reported(pyproject: dict[str, Any], message: str) -> None:
@@ -493,8 +576,64 @@ def test_mutmut_configuration_drift_is_reported(pyproject: dict[str, Any], messa
 
 
 def test_selection_may_leave_out_whole_test_modules() -> None:
-    selection = _selection("tests/unit", "--ignore=tests/unit/test_a.py")
+    selection = _selection("--ignore=tests/unit/test_a.py", "--ignore=tests/test_b.py")
     assert check_mutmut_config(selection, ["src/a.py", "src/b.py"], MARKERS) == []
+    args = selection["tool"]["mutmut"]["pytest_add_cli_args_test_selection"]
+    assert ignored_modules(args) == ["tests/unit/test_a.py", "tests/test_b.py"]
+
+
+def test_every_entry_of_the_copy_must_reach_mutmuts_copy() -> None:
+    copied = ["Dockerfile", "README.md", "compose.yaml", "docs", "pyproject.toml", "src", "tests"]
+    config = _pyproject(also_copy=["docs/", "compose.yaml"])
+    assert check_mutmut_config(config, ["src/a.py", "src/b.py"], MARKERS, copied) == [
+        "[tool.mutmut] also_copy misses Dockerfile, README.md: the tests read them"
+    ]
+    config = _pyproject(also_copy=["docs/", "compose.yaml", "Dockerfile", "README.md"])
+    assert check_mutmut_config(config, ["src/a.py", "src/b.py"], MARKERS, copied) == []
+
+
+def test_allowed_settings_are_the_ones_the_repository_uses() -> None:
+    with (REPO / "pyproject.toml").open("rb") as stream:
+        table = tomllib.load(stream)["tool"]["mutmut"]
+    assert set(table) == ALLOWED_MUTMUT_KEYS
+
+
+# Never part of a copy: version control, local environments and the run's own outputs. Tests
+# may name them (to skip them, mostly) but must not need them to pass.
+NOT_COPIED = frozenset({".git", ".venv", "artifacts"})
+
+
+def _string_constants(directory: Path) -> set[str]:
+    found: set[str] = set()
+    for path in directory.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                found.add(node.value)
+    return found
+
+
+def test_every_root_file_the_tests_name_is_copied_for_mutmut(tmp_path: Path) -> None:
+    """A test that reads ``ROOT / name`` fails in mutmut's copy unless ``name`` is copied.
+
+    Every top-level entry of the repository that some test names as a string (``"compose.yaml"``,
+    ``"docs/..."``) must be in the gate's copy and, through ``also_copy``, in mutmut's.
+    """
+    constants = _string_constants(REPO / "tests")
+    entries = {path.name for path in REPO.iterdir()} - mutation_gate._SKIP_NAMES
+    named = {
+        name
+        for name in entries
+        if name in constants or any(c.startswith(f"{name}/") for c in constants)
+    }
+    assert {"Dockerfile", "compose.yaml", ".dockerignore", "README.md"} <= named
+    copy_project(REPO, tmp_path / "copy")
+    copied = {path.name for path in (tmp_path / "copy").iterdir()}
+    assert named - NOT_COPIED <= copied, sorted(named - NOT_COPIED - copied)
+    with (REPO / "pyproject.toml").open("rb") as stream:
+        table = tomllib.load(stream)["tool"]["mutmut"]
+    in_mutmut = {entry.rstrip("/") for entry in table["also_copy"]} | mutation_gate.MUTMUT_COPIES
+    assert named - NOT_COPIED <= in_mutmut, sorted(named - NOT_COPIED - in_mutmut)
+    assert not NOT_COPIED & copied
 
 
 def test_repository_configuration_matches_the_plan() -> None:
@@ -657,6 +796,27 @@ def test_run_tests_builds_the_pytest_command(demo: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("args", "flagged"),
+    [
+        (["-m", "unit", "tests", "--ignore=tests/test_x.py"], True),
+        (["-m", "unit", "tests"], False),
+        (["tests/test_calc.py::test_add", "-m", "unit"], False),
+    ],
+)
+def test_only_runs_of_the_selection_may_ignore_modules(
+    demo: Path, args: list[str], flagged: bool
+) -> None:
+    seen: list[Mapping[str, str]] = []
+
+    def runner(argv: Sequence[str], cwd: Path, env: Mapping[str, str], log: Path) -> int:
+        seen.append(env)
+        return 0
+
+    run_tests(demo, args, python="py", base_env={SELECTION_ENV: "1"}, runner=runner)
+    assert (seen[0].get(SELECTION_ENV) == "1") is flagged
+
+
 def test_run_without_outcomes_has_none(demo: Path) -> None:
     def crash(argv: Sequence[str], cwd: Path, env: Mapping[str, str], log: Path) -> int:
         return 4
@@ -674,6 +834,10 @@ def test_named_mutants_are_killed_by_their_tests(demo: Path, tmp_path: Path) -> 
     ]
     runs = {cwd.name: argv for argv, cwd in fake.calls}
     assert set(runs) == {BASELINE, "plus-is-minus", "adult-at-19"}
+    # The copies did their job; their pytest logs stay next to where they were.
+    for name in runs:
+        assert not (tmp_path / "named" / name).exists()
+        assert (tmp_path / "named" / f"{name}.out" / "pytest.log").is_file()
     assert runs[BASELINE][-4:-2] == (
         "tests/test_calc.py::test_add",
         "tests/test_calc.py::test_adult_boundary",
@@ -691,12 +855,17 @@ def test_named_mutant_survives_when_a_listed_test_passes(demo: Path, tmp_path: P
     assert not results[0].killed
     assert results[0].problem == "not detected by tests/test_calc.py::test_unrelated"
     assert results[1].killed
+    # The surviving mutant's copy is kept for inspection, the others are gone.
+    assert (tmp_path / "named" / "plus-is-minus" / CALC).is_file()
+    assert not (tmp_path / "named" / "adult-at-19").exists()
+    assert not (tmp_path / "named" / BASELINE).exists()
 
 
 def test_baseline_must_pass(demo: Path, tmp_path: Path) -> None:
     named = mutation_gate.load_named(demo / "mutation-gate.toml")
     with pytest.raises(MutationError, match=r"baseline run without mutants did not pass \(exit"):
         run_named(demo, tmp_path, named, "unit", base_env={}, runner=FakePytest(baseline_code=1))
+    assert (tmp_path / "named" / BASELINE / CALC).is_file()  # kept to find out why
 
 
 def test_baseline_must_run_every_listed_test(demo: Path, tmp_path: Path) -> None:
@@ -805,6 +974,45 @@ def test_gate_fails_below_the_threshold(demo: Path) -> None:
     assert json.loads(out.read_text(encoding="utf-8"))["problems"] == [
         "mutation score 50.00% (1/2) is below 85%"
     ]
+
+
+def _case_file(directory: Path) -> tuple[str | None, dict[str, Any]]:
+    run_id, results = load_results(directory)
+    [result] = results.values()
+    return run_id, {"cases": sorted(result.cases), "outcome": result.outcome}
+
+
+@pytest.mark.case("QA-05")
+@pytest.mark.parametrize(
+    ("meta", "code", "outcome"), [({"k": 1}, 0, "passed"), ({"s": 0}, 1, "failed")]
+)
+def test_gate_records_qa05_from_its_verdict(
+    demo: Path, monkeypatch: pytest.MonkeyPatch, meta: dict[str, int], code: int, outcome: str
+) -> None:
+    """QA-05 needs the score and the named mutants, not only the named tests passing."""
+    monkeypatch.setenv("QA_RUN_ID", "run-7")
+    _meta(demo, meta)
+    cases = demo / "cases"
+    assert _main(demo, "gate", "--cases", str(cases)) == code
+    assert [path.name for path in cases.iterdir()] == ["mutation-gate.json"]
+    assert _case_file(cases) == ("run-7", {"cases": ["QA-05"], "outcome": outcome})
+
+
+def test_gate_error_records_qa05_as_failed(demo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("QA_RUN_ID", raising=False)
+    cases = demo / "cases"
+    assert _main(demo, "gate", "--cases", str(cases)) == 1  # no mutmut results
+    assert _case_file(cases) == ("local", {"cases": ["QA-05"], "outcome": "failed"})
+
+
+def test_gate_with_a_bad_run_id_records_nothing(
+    demo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("QA_RUN_ID", "../x")
+    _meta(demo, {"k": 1})
+    assert _main(demo, "gate", "--cases", str(demo / "cases")) == 0
+    assert not (demo / "cases").exists()
+    assert "QA_RUN_ID" in capsys.readouterr().err
 
 
 def test_gate_without_mutmut_results_is_an_error(

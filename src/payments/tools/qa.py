@@ -490,7 +490,8 @@ def mutation_steps(run: Run) -> list[Step]:
 
     mutmut and the gate run pytest in copies of the project; those runs get their own
     ``ARTIFACTS_DIR`` and coverage file, so they never add case results or coverage data to
-    the run (their failures are the point of mutation testing).
+    the run (their failures are the point of mutation testing). The gate records QA-05 from
+    its own verdict (score and named mutants) next to the ``named`` tests' results.
     """
     if not mutation_configured(run.root):
         reason = "mutation testing is not configured: add [tool.mutmut] (test plan §9.5)"
@@ -500,13 +501,21 @@ def mutation_steps(run: Run) -> list[Step]:
     gate = (py, "-m", "payments.tools.mutation_gate")
     common = ("--root", str(run.root), "--work", str(work), "--markers", SUITES["unit"].markers)
     scratch = {"ARTIFACTS_DIR": str(work / "pytest"), "COVERAGE_FILE": str(work / ".coverage")}
+    # mutmut runs the selection of [tool.mutmut] (with its --ignore options) and Hypothesis
+    # derandomized, so the stats, the clean run and every mutant see the same examples.
+    mutmut_env = scratch | {"MUTATION_GATE_SELECTION": "1", "HYPOTHESIS_PROFILE": "ci"}
     return [
-        Step("prepare", (*gate, "prepare", *common), clean=("mutation-gate.json",)),
+        Step(
+            "prepare",
+            (*gate, "prepare", *common),
+            clean=("mutation.json", "cases/mutation-gate.json"),
+        ),
         Step(
             "named",
             (
                 *(py, "-m", "pytest", "-m", "mutation"),
                 f"--junitxml={run.path('junit', 'mutation.xml')}",
+                f"--basetemp={work / 'named-tests'}",
             ),
             env={"QA_SUITE": "mutation"},
             outcomes={0: PASSED, EXIT_NO_TESTS: NO_TESTS},
@@ -516,13 +525,16 @@ def mutation_steps(run: Run) -> list[Step]:
         Step(
             "mutmut-run",
             (py, "-m", "mutmut", "run"),
-            env=scratch,
+            env=mutmut_env,
             needs=("prepare",),
             cwd=work / "project",
         ),
         Step(
             "gate",
-            (*gate, "gate", *common, "--out", run.path("mutation-gate.json")),
+            (
+                *(*gate, "gate", *common),
+                *("--out", run.path("mutation.json"), "--cases", run.path("cases")),
+            ),
             env=scratch,
             needs=("mutmut-run",),
         ),

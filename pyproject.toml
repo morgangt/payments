@@ -102,10 +102,14 @@ pytest_add_cli_args_test_selection = [
     "--ignore=tests/unit/test_mutation_gate.py",
     "--ignore=tests/contract/test_schemathesis.py",
 ]
-# Files the tests read relative to the project root (contracts, the mock, tools, ...).
+# Files the tests read relative to the project root (contracts, the mock, tools, the stack
+# files, ...): every top-level entry of the gate's copy except src/, tests/, pyproject.toml
+# and uv.lock, which mutmut copies by itself. The gate refuses to start when one is missing.
 also_copy = [
     "mock/", "contracts/", "tools/", "migrations/", "docs/",
     "coverage-gate.toml", "mutation-gate.toml", "mypy.ini", "ruff.toml",
+    "compose.yaml", "compose.dev.yaml", "compose.test.yaml", "compose.bootstrap.yaml",
+    "Dockerfile", ".dockerignore", ".gitignore", ".env.example", "README.md",
 ]
 # Each run starts from scratch, so there is no previous result to invalidate.
 use_git_change_detection = false
