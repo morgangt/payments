@@ -52,11 +52,8 @@ async def post(
     headers: dict[str, str] | list[tuple[str, str]] | None = None,
 ) -> httpx.Response:
     content = raw if raw is not None else json.dumps(body if body is not None else BODY).encode()
-    hdrs: list[tuple[str, str]] = (
-        list((headers or HEADERS).items())
-        if isinstance(headers or HEADERS, dict)
-        else list(headers)
-    )  # type: ignore[arg-type]
+    source = headers or HEADERS
+    hdrs = list(source.items()) if isinstance(source, dict) else list(source)
     if key is not None:
         hdrs.append(("Idempotency-Key", key))
     return await c.post(URL, content=content, headers=hdrs)
