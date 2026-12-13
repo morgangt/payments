@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import logging.handlers
+import weakref
 from collections.abc import Iterator
 from http import HTTPStatus
 from uuid import uuid7
@@ -12,6 +14,7 @@ import pytest
 from payments.observability import (
     JsonFormatter,
     configure_logging,
+    flush_logging,
     get_logger,
     register_secret,
     request_id_var,
@@ -259,3 +262,38 @@ def test_faststream_broker_logs_through_json(capsys: pytest.CaptureFixture[str])
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
         logging.raiseExceptions = old_raise
+
+
+def test_flush_logging_writes_out_buffered_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = io.StringIO()
+    target = logging.StreamHandler(out)
+    target.setFormatter(JsonFormatter("worker"))
+    buffered = logging.handlers.MemoryHandler(100, flushLevel=logging.CRITICAL, target=target)
+    logger = logging.getLogger("t.flush")
+    logger.addHandler(buffered)
+    logger.propagate = False
+    real_shutdown = logging.shutdown
+    # Only this handler: the real list would also close the handlers pytest captures with.
+    monkeypatch.setattr(
+        logging, "shutdown", lambda: real_shutdown(handlerList=[weakref.ref(buffered)])
+    )
+    try:
+        get_logger("t.flush").error("worker.stopped", exit_code=1)
+        assert out.getvalue() == ""
+
+        flush_logging()
+
+        [entry] = [json.loads(line) for line in out.getvalue().splitlines()]
+        assert (entry["action"], entry["exit_code"]) == ("worker.stopped", 1)
+    finally:
+        logger.removeHandler(buffered)
+        logger.propagate = True
+
+
+def test_flush_logging_is_the_standard_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(logging, "shutdown", lambda: calls.append("shutdown"))
+
+    flush_logging()
+
+    assert calls == ["shutdown"]
