@@ -70,10 +70,12 @@ stateDiagram-v2
 ```
 
 Что стоит знать заранее. Повтор POST с тем же ключом возвращает 202 с *текущим* статусом и
-`Idempotency-Replayed: true`. В демо-режиме webhook можно слать на любой публичный HTTP(S)-адрес
-или на встроенный `webhook-mock`; приватные сети блокируются. «10% ошибок» по умолчанию —
-окончательный отказ `declined`; альтернативная трактовка (временная ошибка → 3 попытки → DLQ)
-включается одной константой, см. [ниже](#режим-gateway_failure_mode-и-dlq).
+`Idempotency-Replayed: true`. Из коробки демо доставляет webhook на встроенный `webhook-mock`;
+на любой публичный HTTP(S)-адрес — после открытия сети `egress` (`EGRESS_INTERNAL=false`, см.
+[Свой приёмник](#свой-приёмник-webhook-и-проверка-подписи)); приватные сети блокируются всегда.
+«10% ошибок» по умолчанию — окончательный отказ `declined`; альтернативная трактовка
+(временная ошибка → 3 попытки → DLQ) включается одной константой, см.
+[ниже](#режим-gateway_failure_mode-и-dlq).
 
 ### Требования
 
@@ -82,8 +84,9 @@ stateDiagram-v2
 - `bash` и `curl` — для примеров ниже. `python3` (только стандартная библиотека) нужен лишь для
   `tools/verify_webhook.py`, проверки подписи на стороне приёмника.
 - Свободный порт `127.0.0.1:8000`; другой задаётся `API_PORT` в `.env` (образец — `.env.example`).
-- Интернет нужен для сборки образов (базовые образы по digest, колёса PyPI по `uv.lock`) и для
-  доставки на внешний приёмник. Сам стенд в интернет не ходит.
+- Интернет нужен для сборки образов (базовые образы по digest, колёса PyPI по `uv.lock`). Сам
+  стенд в интернет не ходит: сеть `egress` закрыта, пока её не открыть для доставки на внешний
+  приёмник (`EGRESS_INTERNAL=false`).
 
 Устройство сетей, образов и файлов секретов — раздел [Требования к хосту](#требования-к-хосту).
 
@@ -107,7 +110,8 @@ bootstrap: /secrets (profile local)
   created  db_api_password
   created  db_worker_password
   created  amqp_password
-bootstrap: 7 created, 0 kept, all distinct
+  created  db_diag_password
+bootstrap: 8 created, 0 kept, all distinct
 ...
 smoke: ok   api-key        0 ms  /run/secrets/api_key
 smoke: ok   live          94 ms
@@ -121,7 +125,7 @@ smoke: ok   mock          23 ms  event recorded once, calls 1
 smoke: all steps passed in 5.0 s
 ```
 
-Повторный bootstrap существующие секреты не трогает (`0 created, 7 kept`). `up` с профилем
+Повторный bootstrap существующие секреты не трогает (`0 created, 8 kept`). `up` с профилем
 `demo` один раз запускает и `smoke` (он в том же профиле), поэтому в `ps` он виден как
 завершившийся с кодом 0. Состояние и логи:
 
@@ -331,7 +335,8 @@ link-local, multicast и служебные адреса запрещены: л�
    поэтому сначала `down`:
 
    ```bash
-   echo 'EGRESS_INTERNAL=false' >> .env
+   grep -q '^EGRESS_INTERNAL=false$' .env 2>/dev/null || printf '\nEGRESS_INTERNAL=false\n' >> .env
+   docker compose --profile demo config --quiet
    docker compose --profile demo down
    docker compose --profile demo up -d --wait
    ```
@@ -347,7 +352,8 @@ link-local, multicast и служебные адреса запрещены: л�
      | sed -n 's/.*"payment_id":"\([^"]*\)".*/\1/p')"
    sleep 30
    api "$API/api/v1/payments/$EXTERNAL_ID"
-   docker compose exec consumer python -m payments.tools.diag --payment "$EXTERNAL_ID"
+   docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+     python -m payments.tools.diag --payment "$EXTERNAL_ID"
    ```
 
    ```text
@@ -411,20 +417,21 @@ link-local, multicast и служебные адреса запрещены: л�
            return False
        signed = timestamp.encode() + b"." + body
        expected = "v1=" + hmac.new(bytes.fromhex(secret_hex), signed, hashlib.sha256).hexdigest()
-       return hmac.compare_digest(expected, signature) and json.loads(body)["event_id"] == webhook_id
+       if not hmac.compare_digest(expected.encode(), signature.encode("utf-8", "replace")):
+           return False
+       return json.loads(body)["event_id"] == webhook_id
    ```
 
-   То же с разбором ошибок — `tools/verify_webhook.py`. Секрет копируется в файл 0600 вне
-   репозитория, тело сохраняется байт в байт (у webhook.site — «Raw content»), значения
-   заголовков передаются как есть; `--now` нужен, только если проверка идёт позже 300 с после
+   То же с разбором ошибок — `tools/verify_webhook.py`. Секрет читается из контейнера через
+   подстановку процесса и в файлы не попадает, тело сохраняется байт в байт (у webhook.site —
+   «Raw content»), значения заголовков передаются как есть; `--now` нужен, только если проверка идёт позже 300 с после
    отправки:
 
    ```bash
-   (umask 077 && docker compose exec -T consumer cat /run/secrets/webhook_key > ~/payments-webhook-key)
-   python3 tools/verify_webhook.py --secret-file ~/payments-webhook-key --body-file body.json \
+   python3 tools/verify_webhook.py \
+     --secret-file <(docker compose exec -T consumer cat /run/secrets/webhook_key) --body-file body.json \
      --timestamp 1797173906 --id 01a26fe9-8bc8-778a-9c1e-6630c7a47630 \
      --signature v1=60837f7c75911a07aa733517ebef56dde327004fbdcd2a9561659cfcb5939f89 --now 1797173906
-   rm ~/payments-webhook-key
    ```
 
    ```text
@@ -468,7 +475,8 @@ for i in $(seq 1 20); do
   echo
 done
 sleep 120
-docker compose exec consumer python -m payments.tools.diag
+docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+  python -m payments.tools.diag
 ```
 
 ```text
@@ -514,7 +522,8 @@ for i in $(seq 1 20); do
   echo
 done
 sleep 180
-docker compose exec consumer python -m payments.tools.diag
+docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+  python -m payments.tools.diag
 ```
 
 ```text
@@ -550,7 +559,8 @@ payment.process 2`), получил `failed / processing_exhausted`, клиен�
 DLQ:
 
 ```bash
-docker compose exec consumer python -m payments.tools.diag --payment 01a2700d-cb83-7284-ae85-67d4b1f1d2ae
+docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+  python -m payments.tools.diag --payment 01a2700d-cb83-7284-ae85-67d4b1f1d2ae
 ```
 
 ```text
@@ -695,7 +705,8 @@ payment.dead 01a2700d-cb83-7284-ae85-67d4b1f1d2ae 01a2700c-9301-703d-ae9c-47be35
 `webhook.dead` — исчерпанные три попытки (`source_message_id` — последнее задание, `reason` — код
 последней ошибки); `invalid.message` — карантин.
 
-**Диагностика** — `payments.tools.diag` внутри контейнера consumer, только чтение: сводка по
+**Диагностика** — `payments.tools.diag` внутри контейнера consumer под read-only ролью
+`payments_diag` (раздел [Диагностика](#диагностика)), только чтение: сводка по
 статусам, повторам, отставанию публикации, застрявшим строкам, глубине очередей и проверки с
 кодом выхода (0 — всё в норме, 1 — проверка не прошла, 3 — источник недоступен; здесь не
 проходит `dlq_depth`). `--json` и `--log` — та же сводка машиночитаемо. `--payment` принимает
@@ -703,8 +714,10 @@ payment.dead 01a2700d-cb83-7284-ae85-67d4b1f1d2ae 01a2700c-9301-703d-ae9c-47be35
 цепочку заданий:
 
 ```bash
-docker compose exec consumer python -m payments.tools.diag
-docker compose exec consumer python -m payments.tools.diag --payment "$UNDELIVERED_ID"
+docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+  python -m payments.tools.diag
+docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+  python -m payments.tools.diag --payment "$UNDELIVERED_ID"
 ```
 
 ```text
@@ -770,12 +783,15 @@ api "$API/api/v1/payments/$PAYMENT_ID"
 Полный набор из §8.3 спецификации выполняется в отдельном проекте Compose (`QA_PROJECT`), не
 трогая демо-стенд. Каталог прогона `artifacts/` монтируется в контейнер `qa`, который работает
 от uid 10001, и должен быть пуст перед `qa check`; если его создаст сам Docker, он будет
-принадлежать root и `qa` не сможет в него писать, поэтому каталог создаётся заранее:
+принадлежать root и `qa` не сможет в него писать, поэтому каталог создаётся заранее и
+передаётся uid 10001 (временно, до шага bootstrap из ветки feature/qa-in-container):
 
 <!-- clean-clone: keep-going -->
 ```bash
 export QA_PROJECT="${QA_PROJECT:-payments-qa}"
-mkdir -p artifacts && chmod 0777 artifacts   # каталог прогона: в него пишет uid 10001
+install -d -m 0755 artifacts                 # каталог прогона: владелец — uid 10001 из qa
+PYTHON_IMAGE="$(sed -n 's/^ARG PYTHON_IMAGE=//p' Dockerfile)"
+docker run --rm --network none -v "$PWD/artifacts:/a" "$PYTHON_IMAGE" chown 10001:10001 /a
 docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test
 docker compose -p "$QA_PROJECT" -f compose.test.yaml config --quiet
 docker compose -p "$QA_PROJECT" -f compose.test.yaml build
@@ -855,10 +871,16 @@ docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps --entryp
 - Повтор POST отдаёт текущий статус, а не исходный `pending` (§3.3).
 - 4xx от приёмника тоже повторяется: правило трёх попыток одно для всех ошибок.
 - Данные не архивируются (§4.4); `diag` показывает строки Outbox старше 30 дней.
+- Отступление от §7.2 (C30): в демо сеть `egress` по умолчанию закрыта (`EGRESS_INTERNAL=true`),
+  и webhook из коробки доставляется только в `webhook-mock`. Compose не умеет подключать сеть
+  только в одном профиле, а открытая по умолчанию сеть дала бы выход в интернет и стенду без
+  профиля `demo`. Внешний приёмник работает после `EGRESS_INTERNAL=false` — см.
+  [Свой приёмник](#свой-приёмник-webhook-и-проверка-подписи).
 - API опубликован через `api-proxy` (TCP-форвардер без секретов), а не портом самого API, как в
   тексте §8.1 — см. [Требования к хосту](#требования-к-хосту).
-- Каталог `artifacts/` для `qa` создаётся до прогона с правами 0777: иначе его создаёт Docker от
-  root, и `qa` (uid 10001) не может писать отчёты.
+- Каталог `artifacts/` для `qa` создаётся до прогона и передаётся uid 10001: иначе его создаёт
+  Docker от root, и `qa` не может писать отчёты. Это временный шаг; позже его заменит шаг
+  bootstrap (ветка feature/qa-in-container).
 - Кластеризация, ротация ключей без простоя, сверка с реальным провайдером и многоклиентская
   авторизация требуют отдельных решений.
 
