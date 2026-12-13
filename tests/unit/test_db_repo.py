@@ -65,6 +65,38 @@ def test_transient_failures(error: BaseException, code: str) -> None:
     assert classify(error) == (True, code)
 
 
+# The classes the worker has always retried (§6.1 step 6) are outages for the API too: 503
+# with Retry-After (§3.5), not a 500. One list serves both, see transient_state.
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        # 40: the server rolled the transaction back; 40003 leaves its outcome unknown.
+        (_dbapi(sa_exc.OperationalError, "40000"), "transaction_rollback"),
+        (asyncpg.exceptions.TransactionRollbackError("x"), "transaction_rollback"),
+        (_dbapi(sa_exc.OperationalError, "40003"), "transaction_rollback"),
+        (asyncpg.exceptions.StatementCompletionUnknownError("x"), "transaction_rollback"),
+        # 57: operator intervention; 57P0x keeps its own name.
+        (_dbapi(sa_exc.OperationalError, "57000"), "operator_intervention"),
+        (asyncpg.exceptions.OperatorInterventionError("x"), "operator_intervention"),
+        (asyncpg.exceptions.DatabaseDroppedError("x"), "server_shutdown"),
+        (asyncpg.exceptions.IdleSessionTimeoutError("x"), "server_shutdown"),
+        # 25P03, 25P04: the idle and transaction timeouts end the session or the transaction.
+        (_dbapi(sa_exc.OperationalError, "25P03"), "idle_in_transaction_timeout"),
+        (
+            asyncpg.exceptions.IdleInTransactionSessionTimeoutError("x"),
+            "idle_in_transaction_timeout",
+        ),
+        (_dbapi(sa_exc.InternalError, "25P04"), "transaction_timeout"),
+        (asyncpg.exceptions.TransactionTimeoutError("x"), "transaction_timeout"),
+        # 58000: a system error of the server, like the I/O error 58030.
+        (_dbapi(sa_exc.OperationalError, "58000"), "system_error"),
+        (asyncpg.exceptions.PostgresSystemError("x"), "system_error"),
+    ],
+)
+def test_classes_the_worker_retries_are_transient(error: BaseException, code: str) -> None:
+    assert classify(error) == (True, code)
+
+
 @pytest.mark.parametrize(
     ("error", "code"),
     [
@@ -77,6 +109,16 @@ def test_transient_failures(error: BaseException, code: str) -> None:
         (_dbapi(sa_exc.DataError, "22001"), "DataError:22001"),
         (_dbapi(sa_exc.InterfaceError, None), "InterfaceError"),
         (_dbapi(sa_exc.DBAPIError, "XX000"), "DBAPIError:XX000"),
+        # Missing or duplicate files of the server repeat on every attempt, unlike 58000.
+        (_dbapi(sa_exc.OperationalError, "58P01"), "OperationalError:58P01"),
+        (asyncpg.exceptions.UndefinedFileError("x"), "UndefinedFileError:58P01"),
+        (_dbapi(sa_exc.OperationalError, "58P02"), "OperationalError:58P02"),
+        # 40002 is an integrity violation reported as a rollback: it repeats like class 23.
+        (_dbapi(sa_exc.OperationalError, "40002"), "OperationalError:40002"),
+        (
+            asyncpg.exceptions.TransactionIntegrityConstraintViolationError("x"),
+            "TransactionIntegrityConstraintViolationError:40002",
+        ),
         (sa_exc.NoResultFound(), "NoResultFound"),
         (sa_exc.CompileError("x"), "CompileError"),
         (sa_exc.ArgumentError("x"), "ArgumentError"),
@@ -167,6 +209,29 @@ async def test_transient_failures_become_storage_unavailable(
     assert fields == {"component": "find_by_key", "error_code": classify(error)[1]}
     assert record.levelno == logging.WARNING
     assert "10.0.0.1" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (_dbapi(sa_exc.OperationalError, "58000"), "system_error"),
+        (asyncpg.exceptions.PostgresSystemError("x"), "system_error"),
+        (_dbapi(sa_exc.OperationalError, "58030"), "io_error"),
+    ],
+)
+async def test_server_fault_is_a_503_logged_as_an_error(
+    error: BaseException, code: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The next attempt may get through (503, §3.5), but a fault of the server that lasts must
+    # not hide among the warnings of ordinary outages.
+    repo = PgPaymentRepository(_Failing(error))  # type: ignore[arg-type]
+    for call in (repo.find_by_key("key-1"), repo.ready()):
+        with pytest.raises(StorageUnavailable):
+            await call
+    records = [r for r in caplog.records if r.getMessage() == "db.unavailable"]
+    assert [r.levelno for r in records] == [logging.ERROR, logging.ERROR]
+    assert [r.fields["error_code"] for r in records] == [code, code]  # type: ignore[attr-defined]
+    assert not any(r.exc_info for r in records)  # no frames: it is not a bug
 
 
 @pytest.mark.parametrize(

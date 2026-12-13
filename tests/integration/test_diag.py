@@ -378,6 +378,7 @@ async def test_summary_of_a_mixed_database(db: Db) -> None:
 
     checks = {c.name: c for c in diag.evaluate(summary, diag.BrokerReport("skipped"))}
     assert checks["stuck_rows"].verdict is diag.Verdict.FAIL
+    assert checks["unpublishable_rows"].verdict is diag.Verdict.OK
     assert checks["publish_lag_seconds"].verdict is diag.Verdict.OK
     assert checks["orphaned_payments"].verdict is diag.Verdict.OK
 
@@ -387,6 +388,7 @@ async def test_empty_database_is_healthy(db: Db) -> None:
     assert summary.payments.total == summary.outbox.total == 0
     assert summary.backlog == diag.Backlog(0, 0, 0, 0, None)
     assert (summary.stuck_count, summary.stuck_rows, summary.old_rows) == (0, (), 0)
+    assert (summary.unpublishable_count, summary.unpublishable_rows) == (0, ())
     assert summary.delivery == diag.Delivery(60, 0, None, None)
     assert summary.orphaned == {"payment.process": 0, "webhook.send": 0}
     assert diag.exit_code(diag.evaluate(summary, diag.BrokerReport("skipped"))) == 0
@@ -964,6 +966,7 @@ async def test_cli_with_the_broker(
     checks = {check["name"]: check["verdict"] for check in document["checks"]}
     assert checks == {
         "stuck_rows": "ok",
+        "unpublishable_rows": "ok",
         "publish_lag_seconds": "ok",
         "orphaned_payments": "ok",
         "dlq_depth": "fail",

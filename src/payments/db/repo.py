@@ -11,12 +11,26 @@ waiting INSERT goes through and that transaction becomes the owner of the key.
 payment: the Publisher's poll picks the row up anyway.
 
 Database failures are split in two (spec §3.5). A transient one (no connection, pool
-exhausted, lock or statement timeout, server shutting down, deadlock) becomes
-:class:`StorageUnavailable`: a 503 with ``Retry-After``, the client repeats with the same key.
-Anything a retry cannot fix (a constraint violation after validation, a missing privilege, a
-schema that does not match the code) becomes :class:`StorageError`: a 500, logged at ERROR.
-Neither exception carries text: SQL, parameters and the DSN never leave this module, and the
-log gets only a safe error code.
+exhausted, lock, statement, idle or transaction timeout, server shutting down, a transaction
+the server rolled back for contention or with an unknown outcome, operator intervention, a
+system or I/O error of the server) becomes :class:`StorageUnavailable`: a 503 with
+``Retry-After``, the client repeats with the same key. Anything a retry cannot fix (a
+constraint violation after validation, a missing privilege, a schema that does not match the
+code, an internal error) becomes :class:`StorageError`: a 500, logged at ERROR. Neither
+exception carries text: SQL, parameters and the DSN never leave this module, and the log gets
+only a safe error code. The transient SQLSTATEs are one list, :func:`transient_state`, shared
+with the worker (:mod:`payments.db.worker_storage`), where they mean RETRY (§6.1 step 6), and
+with the Publisher's log codes (:func:`payments.db.outbox.classify_db_error`).
+
+A transient failure is logged at WARNING, except a system or I/O error of the server
+(:data:`SERVER_FAULTS`): the request may get through on the next attempt, so it is still a 503,
+but while the fault lasts an operator has to see it, so it is an ERROR.
+
+Some of them leave the outcome of T1 unknown: a connection lost during COMMIT (08), a server
+shut down or a backend terminated while committing (57), ``statement_completion_unknown``
+(40003). The payment may be durable then. The 503 is still right: the client repeats the
+request with the same ``Idempotency-Key`` (§3.3 items 6 and 7) and gets the stored payment
+back as a replay, or creates it if it never was committed (§6.4).
 
 A missing table or column (42P01, 42703) on a request path is such a 500, not the 503 that
 §3.5 gives to "migration state does not fit": it means the code runs against a schema it was
@@ -56,22 +70,35 @@ READY_TIMEOUT_SECONDS: Final = 1.0
 FIRST_ATTEMPT: Final = 1
 
 # Transient SQLSTATE codes and classes (PostgreSQL appendix A): waiting and retrying helps.
+# The one list for the API (503, §3.5), the worker (RETRY, §6.1 step 6) and the Publisher's
+# log codes; codes are looked up before classes. Not here, because they repeat on every
+# attempt: internal errors (XX), missing files (58P01, 58P02) and 40002
+# transaction_integrity_constraint_violation, an integrity failure like class 23.
 _TRANSIENT_CODES: Final = {
     "55P03": "lock_timeout",
     "57014": "statement_timeout",
+    "40000": "transaction_rollback",
     "40001": "serialization_failure",
+    "40003": "transaction_rollback",  # statement_completion_unknown: the outcome is unknown
     "40P01": "deadlock",
     "3D000": "database_missing",  # a deployment outage, also seen by /health/ready
     "55006": "object_in_use",
     "25006": "read_only_transaction",  # a standby after failover
+    "25P03": "idle_in_transaction_timeout",
+    "25P04": "transaction_timeout",
+    "58000": "system_error",
     "58030": "io_error",
 }
 _TRANSIENT_PREFIXES: Final = (
     ("08", "connection_failed"),
     ("53", "insufficient_resources"),
     ("57P0", "server_shutdown"),
+    ("57", "operator_intervention"),
     ("28", "auth_failed"),  # a deployment outage, also seen by /health/ready
 )
+# Transient for the request (503, RETRY: the next attempt may get through), but a fault of the
+# server itself that an operator must see while it lasts: logged at ERROR, not WARNING.
+SERVER_FAULTS: Final = frozenset({"system_error", "io_error"})
 
 _DB_ERRORS: Final = (
     sa_exc.SQLAlchemyError,
@@ -130,6 +157,16 @@ def _stale_statement(error: BaseException) -> bool:
     return any(isinstance(link, asyncpg.InvalidCachedStatementError) for link in links)
 
 
+def transient_state(code: str) -> str | None:
+    """Safe name of a transient SQLSTATE, ``None`` when a retry would fail the same way."""
+    if code in _TRANSIENT_CODES:
+        return _TRANSIENT_CODES[code]
+    for prefix, name in _TRANSIENT_PREFIXES:
+        if code.startswith(prefix):
+            return name
+    return None
+
+
 def _transient(error: BaseException) -> str | None:
     if isinstance(error, sa_exc.TimeoutError):
         return "pool_timeout"
@@ -138,12 +175,9 @@ def _transient(error: BaseException) -> str | None:
     if _stale_statement(error):
         return "stale_statement"
     code = _sqlstate(error)
-    if code is not None:
-        if code in _TRANSIENT_CODES:
-            return _TRANSIENT_CODES[code]
-        for prefix, name in _TRANSIENT_PREFIXES:
-            if code.startswith(prefix):
-                return name
+    name = None if code is None else transient_state(code)
+    if name is not None:
+        return name
     if isinstance(error, OSError | asyncpg.InterfaceError) or getattr(
         error, "connection_invalidated", False
     ):
@@ -168,13 +202,15 @@ def classify(error: BaseException) -> tuple[bool, str]:
 def _failure(operation: str, error: BaseException, *, probe: bool) -> Exception:
     """Log a database failure and return the exception to raise; called inside ``except``.
 
-    Transient: :class:`StorageUnavailable`, a WARNING. Anything else: :class:`StorageError`,
-    an ERROR with the type and frames (never the message) on a request path, a WARNING
-    without frames for the readiness probe.
+    Transient: :class:`StorageUnavailable`, a WARNING (an ERROR for :data:`SERVER_FAULTS`).
+    Anything else: :class:`StorageError`, an ERROR with the type and frames (never the message)
+    on a request path, a WARNING without frames for the readiness probe.
     """
     transient, code = classify(error)
     if transient:
-        log.warning("db.unavailable", component=operation, error_code=code)
+        (log.error if code in SERVER_FAULTS else log.warning)(
+            "db.unavailable", component=operation, error_code=code
+        )
         return StorageUnavailable()
     if probe:
         # Readiness is polled every few seconds and answers 503 anyway; before the first

@@ -50,6 +50,7 @@ from payments.tools.diag import (
     QueueStats,
     RowState,
     StuckRow,
+    UnpublishableRow,
     Verdict,
 )
 
@@ -88,6 +89,10 @@ def make_summary(**overrides: Any) -> DbSummary:
 
 def stuck_row(age: float) -> StuckRow:
     return StuckRow(uuid7(), uuid7(), "webhook.send", 2, uuid4(), ago(age))
+
+
+def unpublishable_row(error: str, age: float) -> UnpublishableRow:
+    return UnpublishableRow(uuid7(), uuid7(), "payment.process", 1, uuid4(), error, 9, ago(age))
 
 
 HEALTHY_BROKER = BrokerReport(
@@ -283,6 +288,32 @@ def test_count_outbox_empty() -> None:
         # overdue wins over leased and backoff: the row has waited that long anyway
         ({"available_at": ago(90), "lease_until": NOW + timedelta(seconds=9)}, RowState.OVERDUE),
         ({"available_at": ago(90), "publish_after": NOW + timedelta(seconds=9)}, RowState.OVERDUE),
+        # refused as stored: fails on every claim, whatever its age, lease or backoff
+        (
+            {"last_publish_error": "invalid_task", "publish_after": NOW + timedelta(seconds=60)},
+            RowState.UNPUBLISHABLE,
+        ),
+        (
+            {"last_publish_error": "unroutable_kind", "available_at": ago(90)},
+            RowState.UNPUBLISHABLE,
+        ),
+        (
+            {"last_publish_error": "invalid_task", "lease_until": NOW + timedelta(seconds=9)},
+            RowState.UNPUBLISHABLE,
+        ),
+        (
+            {"kind": "webhook.dead", "attempt": 3, "last_publish_error": "invalid_task"},
+            RowState.UNPUBLISHABLE,
+        ),
+        # a transport failure heals by itself: the row is only backing off
+        (
+            {"last_publish_error": "publish_nack", "publish_after": NOW + timedelta(seconds=4)},
+            RowState.BACKOFF,
+        ),
+        ({"last_publish_error": "broker_unavailable"}, RowState.DUE),
+        # handled or published (a repaired row) is no longer refused
+        ({"last_publish_error": "invalid_task", "handled_at": ago(1)}, RowState.HANDLED),
+        ({"last_publish_error": "invalid_task", "published_at": ago(1)}, RowState.PUBLISHED),
     ],
 )
 def test_row_state(overrides: dict[str, Any], state: RowState) -> None:
@@ -294,6 +325,9 @@ def test_payment_exit_code() -> None:
     assert diag.payment_exit_code(make_report(make_row(handled_at=ago(1)))) == 0
     assert diag.payment_exit_code(make_report(make_row(published_at=ago(601)))) == 1
     assert diag.payment_exit_code(make_report(make_row(available_at=ago(61)))) == 1
+    # found corrupt a second ago: attention at once, not only after the lag limit
+    refused = make_row(available_at=ago(1), last_publish_error="invalid_task")
+    assert diag.payment_exit_code(make_report(refused)) == 1
 
 
 def test_payments_exit_code() -> None:
@@ -346,7 +380,14 @@ def _verdicts(checks: Sequence[Check]) -> dict[str, Verdict]:
 def test_healthy_summary_passes_every_check() -> None:
     checks = diag.evaluate(make_summary(), HEALTHY_BROKER)
     assert _verdicts(checks) == dict.fromkeys(
-        ("stuck_rows", "publish_lag_seconds", "orphaned_payments", "dlq_depth", "consumers"),
+        (
+            "stuck_rows",
+            "unpublishable_rows",
+            "publish_lag_seconds",
+            "orphaned_payments",
+            "dlq_depth",
+            "consumers",
+        ),
         Verdict.OK,
     )
     assert diag.exit_code(checks) == 0
@@ -356,6 +397,15 @@ def test_healthy_summary_passes_every_check() -> None:
 def test_stuck_rows_boundary(count: int, verdict: Verdict) -> None:
     checks = diag.evaluate(make_summary(stuck_count=count), HEALTHY_BROKER)
     assert _verdicts(checks)["stuck_rows"] is verdict
+
+
+@pytest.mark.parametrize(("count", "verdict"), [(0, Verdict.OK), (1, Verdict.FAIL)])
+def test_unpublishable_rows_boundary(count: int, verdict: Verdict) -> None:
+    checks = diag.evaluate(make_summary(unpublishable_count=count), BrokerReport("skipped"))
+    assert _verdicts(checks)["unpublishable_rows"] is verdict
+    # kept apart from the stuck rows of §7.3 (published, not handled)
+    assert _verdicts(checks)["stuck_rows"] is Verdict.OK
+    assert diag.exit_code(checks) == (0 if verdict is Verdict.OK else 1)
 
 
 @pytest.mark.parametrize(
@@ -398,7 +448,12 @@ def test_broker_checks_are_unknown_when_unreachable_and_absent_when_skipped() ->
     assert _verdicts(unreachable)["consumers"] is Verdict.UNKNOWN
     assert diag.exit_code(unreachable) == diag.EXIT_UNAVAILABLE
     skipped = diag.evaluate(make_summary(), BrokerReport("skipped"))
-    assert set(_verdicts(skipped)) == {"stuck_rows", "publish_lag_seconds", "orphaned_payments"}
+    assert set(_verdicts(skipped)) == {
+        "stuck_rows",
+        "unpublishable_rows",
+        "publish_lag_seconds",
+        "orphaned_payments",
+    }
 
 
 @pytest.mark.parametrize(
@@ -441,6 +496,11 @@ def _attention() -> tuple[DbSummary, BrokerReport, tuple[Check, ...]]:
         stuck_rows=rows,
         old_rows=12,
         orphaned={"payment.process": 1, "webhook.send": 2},
+        unpublishable_count=3,
+        unpublishable_rows=(
+            unpublishable_row("invalid_task", 3600),
+            unpublishable_row("unroutable_kind", 120),
+        ),
     )
     broker = BrokerReport(
         "ok", {rabbit.QUEUE_WORK: QueueStats(3, 1), rabbit.QUEUE_DLQ: QueueStats(2, 0)}
@@ -468,6 +528,16 @@ def test_summary_table() -> None:
     for row in summary.stuck_rows:
         assert str(row.message_id) in table
         assert str(row.payment_id) in table
+    assert "  unpublishable     3\n" in table
+    assert "  FAIL  unpublishable_rows            3  <= 0" in table
+    assert "unpublishable rows (oldest first, 2 shown)" in table
+    first, second = summary.unpublishable_rows
+    assert (
+        f"  {first.message_id}  payment {first.payment_id}  payment.process #1  "
+        "last error invalid_task  publish attempts 9"
+    ) in table
+    assert f"{second.message_id}  payment {second.payment_id}" in table
+    assert "last error unroutable_kind" in table
 
 
 def test_summary_table_without_problems() -> None:
@@ -477,6 +547,8 @@ def test_summary_table_without_problems() -> None:
     )
     assert "stuck rows" not in table
     assert "stuck > 10 min    0\n" in table
+    assert "  unpublishable     0\n" in table
+    assert "unpublishable rows" not in table
     assert "orphaned payments   0 · no open task of payment.process 0 · webhook.send 0" in table
     assert "delivery (10 min)  count 0 · p50 - ms · p95 - ms" in table
     assert "broker              skipped (--no-broker)" in table
@@ -523,12 +595,29 @@ def test_summary_json() -> None:
     assert document["broker"]["queues"][rabbit.QUEUE_DLQ] == {"messages": 2, "consumers": 0}
     assert {c["name"]: c["verdict"] for c in document["checks"]} == {
         "stuck_rows": "fail",
+        "unpublishable_rows": "fail",
         "publish_lag_seconds": "ok",
         "orphaned_payments": "fail",
         "dlq_depth": "fail",
         "consumers": "ok",
     }
     assert [row["age_seconds"] for row in document["stuck_rows"]] == [900, 700]
+    assert document["outbox"]["unpublishable"] == 3
+    first = summary.unpublishable_rows[0]
+    assert document["unpublishable_rows"][0] == {
+        "message_id": str(first.message_id),
+        "payment_id": str(first.payment_id),
+        "kind": "payment.process",
+        "attempt": 1,
+        "request_id": str(first.request_id),
+        "last_publish_error": "invalid_task",
+        "publish_attempts": 9,
+        "available_at": "2026-12-13T11:00:00.000000Z",
+    }
+    assert [row["last_publish_error"] for row in document["unpublishable_rows"]] == [
+        "invalid_task",
+        "unroutable_kind",
+    ]
     assert document["orphaned"] == {"payment.process": 1, "webhook.send": 2}
 
 
@@ -539,6 +628,8 @@ def test_summary_json_without_broker() -> None:
     assert document["broker"] == {"state": "skipped", "error": None, "queues": {}}
     assert document["delivery"]["p50_ms"] is None
     assert document["outbox"]["oldest_stuck_age_seconds"] is None
+    assert document["outbox"]["unpublishable"] == 0
+    assert document["unpublishable_rows"] == []
 
 
 def _chain() -> PaymentReport:
@@ -710,8 +801,22 @@ def test_log_summary(records: io.StringIO) -> None:
     }
     assert by_action["diag.payments"][0]["by_status"] == {"pending": 2, "succeeded": 7, "failed": 1}
     assert len(by_action["diag.outbox.stuck"]) == 2
+    refused = by_action["diag.outbox.unpublishable"]
+    first = summary.unpublishable_rows[0]
+    assert refused[0] == refused[0] | {
+        "level": "WARNING",
+        "message_id": str(first.message_id),
+        "payment_id": str(first.payment_id),
+        "request_id": str(first.request_id),
+        "kind": "payment.process",
+        "attempt": 1,
+        "error_code": "invalid_task",
+        "publish_attempts": 9,
+    }
+    assert [line["error_code"] for line in refused] == ["invalid_task", "unroutable_kind"]
     assert {line["reason"] for line in by_action["diag.check"]} == {
         "stuck_rows",
+        "unpublishable_rows",
         "orphaned_payments",
         "dlq_depth",
     }

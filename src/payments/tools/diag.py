@@ -9,9 +9,10 @@ Runs inside the consumer container::
 
 The summary shows what §7.3 asks to observe: payments by status, failure code and delivery
 status; outbox rows by kind with retries and dead rows; the publication backlog and the age of
-the oldest overdue row; stuck rows (published more than 10 minutes ago, not handled); orphaned
-payments; outbox rows older than 30 days (§4.4); delivery time p50/p95 over a recent window;
-the Publisher's ``LISTEN`` connection; depths of ``payments.new`` and ``payments.dlq``.
+the oldest overdue row; stuck rows (published more than 10 minutes ago, not handled);
+unpublishable rows (see below); orphaned payments; outbox rows older than 30 days (§4.4);
+delivery time p50/p95 over a recent window; the Publisher's ``LISTEN`` connection; depths of
+``payments.new`` and ``payments.dlq``.
 ``--payment`` accepts a ``payment_id``, a ``message_id`` (outbox ``id``, also the DLQ message
 ID), an ``event_id`` or a ``request_id``, which is how the IDs of §6.4 are correlated; an ID
 that matches several payments lists each of them, at most ten, and says so when there were
@@ -21,6 +22,12 @@ scanned for it only when no other ID matched.
 Thresholds checked (the exit code reflects them):
 
 * ``stuck_rows`` — no stuck rows; dead rows are never handled (§4.2) and are not stuck;
+* ``unpublishable_rows`` — no row the Publisher refused as stored (its last publish error is
+  ``invalid_task`` or ``unroutable_kind``, it is neither published nor handled). Such a row is
+  stuck before publication: it is claimed again after every backoff, about once a minute, and
+  fails the same way until an operator repairs it or the code is fixed. The spec has no
+  terminal state for it, so it is told apart by these columns only. It is not counted in
+  ``stuck_rows``, which keeps the meaning of §7.3;
 * ``publish_lag_seconds`` — the oldest due, unpublished row waits at most 60 s (§5.3);
 * ``orphaned_payments`` — no payment waits for work that has no open task: ``pending`` without
   an unhandled ``payment.process`` row, or delivery ``scheduled``/``retry`` without an
@@ -30,9 +37,9 @@ Thresholds checked (the exit code reflects them):
 * ``consumers`` — ``payments.new`` has a subscriber.
 
 Exit codes: 0 — every check passed; 1 — a check failed (for ``--payment``: a row of the chain
-is stuck or overdue, or the payment is orphaned); 2 — bad usage; 3 — a source could not be
-read (the database, the broker or the configuration) and nothing failed among the rest;
-4 — no such payment.
+is stuck, unpublishable or overdue, or the payment is orphaned); 2 — bad usage; 3 — a source
+could not be read (the database, the broker or the configuration) and nothing failed among the
+rest; 4 — no such payment.
 
 Safety: the database is read in one ``REPEATABLE READ READ ONLY`` transaction with a statement
 timeout, as the read-only role ``payments_diag`` by default (``DIAG_DB_USER``, see
@@ -67,6 +74,7 @@ from sqlalchemy.pool import NullPool
 
 from payments.adapters.rabbit import QUEUE_DLQ, QUEUE_WORK
 from payments.db.listen import APPLICATION_NAME as LISTEN_APPLICATION_NAME
+from payments.db.outbox import PublishFailure
 from payments.domain.constants import (
     PUBLISH_DELAY_WARNING_SECONDS,
     FailureCode,
@@ -90,6 +98,11 @@ QUEUES: Final = (QUEUE_WORK, QUEUE_DLQ)  # §5.1
 
 WORK_KINDS: Final = (TaskKind.PAYMENT_PROCESS.value, TaskKind.WEBHOOK_SEND.value)
 DEAD_KINDS: Final = (TaskKind.PAYMENT_DEAD.value, TaskKind.WEBHOOK_DEAD.value)
+# Publication failures that repeat on every claim: the stored row is at fault, not the broker.
+UNPUBLISHABLE_ERRORS: Final = (
+    PublishFailure.INVALID_TASK.value,
+    PublishFailure.UNROUTABLE_KIND.value,
+)
 
 DEFAULT_LIMIT: Final = 20
 MAX_LIMIT: Final = 1000
@@ -236,6 +249,18 @@ class StuckRow:
 
 
 @dataclass(frozen=True, slots=True)
+class UnpublishableRow:
+    message_id: UUID
+    payment_id: UUID
+    kind: str
+    attempt: int
+    request_id: UUID
+    error: str  # last_publish_error, one of UNPUBLISHABLE_ERRORS
+    publish_attempts: int
+    available_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class Delivery:
     """Time from ``created_at`` to ``delivered_at`` of payments delivered within the window."""
 
@@ -278,6 +303,8 @@ class DbSummary:
     connections: Connections
     # payments waiting for a task that has no open row, by the kind of the missing task
     orphaned: dict[str, int] = field(default_factory=lambda: dict.fromkeys(WORK_KINDS, 0))
+    unpublishable_count: int = 0
+    unpublishable_rows: tuple[UnpublishableRow, ...] = ()
 
     @property
     def lag_seconds(self) -> float:
@@ -351,6 +378,7 @@ class RowState(StrEnum):
     DEAD_LETTERED = "dead_lettered"  # a dead row confirmed into payments.dlq
     STUCK = "stuck"
     PUBLISHED = "published"
+    UNPUBLISHABLE = "unpublishable"  # refused as stored, see UNPUBLISHABLE_ERRORS
     SCHEDULED = "scheduled"  # available_at is in the future
     OVERDUE = "overdue"  # due for longer than the publish lag limit
     LEASED = "leased"
@@ -358,7 +386,7 @@ class RowState(StrEnum):
     DUE = "due"
 
 
-ATTENTION_STATES: Final = frozenset({RowState.STUCK, RowState.OVERDUE})
+ATTENTION_STATES: Final = frozenset({RowState.STUCK, RowState.UNPUBLISHABLE, RowState.OVERDUE})
 _WEBHOOK_WAITING: Final = frozenset({WebhookStatus.SCHEDULED.value, WebhookStatus.RETRY.value})
 
 
@@ -389,6 +417,8 @@ def row_state(row: OutboxRow, now: datetime) -> RowState:
             return RowState.DEAD_LETTERED
         published = age_seconds(now, row.published_at) or 0.0
         return RowState.STUCK if published > STUCK_AFTER_SECONDS else RowState.PUBLISHED
+    if row.last_publish_error in UNPUBLISHABLE_ERRORS:
+        return RowState.UNPUBLISHABLE
     if row.available_at > now:
         return RowState.SCHEDULED
     if (age_seconds(now, row.available_at) or 0.0) > PUBLISH_LAG_LIMIT_SECONDS:
@@ -446,6 +476,7 @@ def evaluate(summary: DbSummary, broker: BrokerReport) -> tuple[Check, ...]:
     """The thresholds of §5.3 and §7.3; broker checks are left out with ``--no-broker``."""
     checks = [
         _check("stuck_rows", summary.stuck_count, 0, "max"),
+        _check("unpublishable_rows", summary.unpublishable_count, 0, "max"),
         _check("publish_lag_seconds", summary.lag_seconds, PUBLISH_LAG_LIMIT_SECONDS, "max"),
         _check("orphaned_payments", summary.orphaned_count, 0, "max"),
     ]
@@ -529,6 +560,18 @@ _STUCK = text(
        AND kind IN ('payment.process', 'webhook.send')
        AND published_at < now() - make_interval(secs => :stuck_seconds)
      ORDER BY published_at, id
+     LIMIT :limit
+    """
+)
+# Rows the Publisher refused as stored; every kind, a dead row is published the same way.
+_UNPUBLISHABLE = text(
+    """
+    SELECT id, payment_id, kind, attempt, request_id, last_publish_error, publish_attempts,
+           available_at, count(*) OVER ()
+      FROM outbox
+     WHERE published_at IS NULL AND handled_at IS NULL
+       AND last_publish_error = ANY(:errors)
+     ORDER BY available_at, id
      LIMIT :limit
     """
 )
@@ -677,6 +720,11 @@ class PostgresDatabase:
                 StuckRow(row[0], row[1], safe_token(row[2]), row[3], row[4], row[5])
                 for row in found
             )
+            refused = (
+                await db.execute(
+                    _UNPUBLISHABLE, {"errors": list(UNPUBLISHABLE_ERRORS), "limit": stuck_limit}
+                )
+            ).all()
             old_rows = (await db.execute(_OLD_ROWS, {"days": OLD_ROWS_AFTER_DAYS})).scalar_one()
             delivered, p50, p95 = (
                 await db.execute(_DELIVERY, {"window_seconds": float(window_seconds)})
@@ -698,6 +746,20 @@ class PostgresDatabase:
             delivery=Delivery(window_seconds, delivered, p50, p95),
             connections=Connections(total, listening),
             orphaned={TaskKind.PAYMENT_PROCESS.value: process, TaskKind.WEBHOOK_SEND.value: send},
+            unpublishable_count=refused[0][8] if refused else 0,
+            unpublishable_rows=tuple(
+                UnpublishableRow(
+                    message_id=row[0],
+                    payment_id=row[1],
+                    kind=safe_token(row[2]),
+                    attempt=row[3],
+                    request_id=row[4],
+                    error=safe_token(row[5]),
+                    publish_attempts=row[6],
+                    available_at=row[7],
+                )
+                for row in refused
+            ),
         )
 
     async def payments(self, ident: UUID) -> Matches:
@@ -911,6 +973,7 @@ def summary_json(summary: DbSummary, broker: BrokerReport, checks: Sequence[Chec
             },
             "stuck": summary.stuck_count,
             "oldest_stuck_age_seconds": _seconds(age_seconds(summary.now, summary.oldest_stuck_at)),
+            "unpublishable": summary.unpublishable_count,
             "old_rows": summary.old_rows,
         },
         "orphaned": summary.orphaned,
@@ -938,6 +1001,19 @@ def summary_json(summary: DbSummary, broker: BrokerReport, checks: Sequence[Chec
                 "age_seconds": _seconds(age_seconds(summary.now, row.published_at)),
             }
             for row in summary.stuck_rows
+        ],
+        "unpublishable_rows": [
+            {
+                "message_id": str(row.message_id),
+                "payment_id": str(row.payment_id),
+                "kind": row.kind,
+                "attempt": row.attempt,
+                "request_id": str(row.request_id),
+                "last_publish_error": row.error,
+                "publish_attempts": row.publish_attempts,
+                "available_at": format_timestamp(row.available_at),
+            }
+            for row in summary.unpublishable_rows
         ],
     }
     return json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
@@ -990,6 +1066,7 @@ def summary_table(summary: DbSummary, broker: BrokerReport, checks: Sequence[Che
             if summary.oldest_stuck_at is not None
             else ""
         ),
+        f"  unpublishable     {summary.unpublishable_count}",
         f"  older than 30 d   {summary.old_rows}",
         f"orphaned payments   {summary.orphaned_count} · "
         f"no open task of {_counts(summary.orphaned)}",
@@ -1010,6 +1087,14 @@ def summary_table(summary: DbSummary, broker: BrokerReport, checks: Sequence[Che
             f"published {format_timestamp(row.published_at)}  "
             f"age {_number(age_seconds(summary.now, row.published_at))} s"
             for row in summary.stuck_rows
+        ]
+    if summary.unpublishable_rows:
+        shown = len(summary.unpublishable_rows)
+        lines += ["", f"unpublishable rows (oldest first, {shown} shown)"]
+        lines += [
+            f"  {row.message_id}  payment {row.payment_id}  {row.kind} #{row.attempt}  "
+            f"last error {row.error}  publish attempts {row.publish_attempts}"
+            for row in summary.unpublishable_rows
         ]
     return "\n".join(lines)
 
@@ -1167,6 +1252,17 @@ def log_summary(
             attempt=row.attempt,
             request_id=row.request_id,
             oldest_age_seconds=_seconds(age_seconds(summary.now, row.published_at)),
+        )
+    for refused in summary.unpublishable_rows:
+        log.warning(
+            "diag.outbox.unpublishable",
+            message_id=refused.message_id,
+            payment_id=refused.payment_id,
+            kind=refused.kind,
+            attempt=refused.attempt,
+            request_id=refused.request_id,
+            error_code=refused.error,
+            publish_attempts=refused.publish_attempts,
         )
     _emit(
         log.info,
