@@ -15,7 +15,12 @@ os.environ.setdefault("HYPOTHESIS_STORAGE_DIRECTORY", str(_ARTIFACTS / "hypothes
 from hypothesis import HealthCheck, settings  # noqa: E402
 from hypothesis.database import DirectoryBasedExampleDatabase  # noqa: E402
 
-pytest_plugins = ["tests.plugins.cases", "tests.plugins.levels", "tests.plugins.logguard"]
+pytest_plugins = [
+    "tests.plugins.cases",
+    "tests.plugins.levels",
+    "tests.plugins.logguard",
+    "tests.plugins.noskip",
+]
 
 _HYPOTHESIS_DB = DirectoryBasedExampleDatabase(_ARTIFACTS / "hypothesis" / "examples")
 

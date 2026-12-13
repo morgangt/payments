@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
+from coverage.config import DEFAULT_EXCLUDE, DEFAULT_PARTIAL
 
 from tests.meta.support import ROOT, dotted, parse, python_files, relative
 
@@ -46,8 +47,23 @@ SKIP_NAMES: Final = frozenset(
 _SKIP_IMPORTS: Final = frozenset(
     {"skip", "xfail", "importorskip", "skipIf", "skipUnless", "expectedFailure", "SkipTest"}
 )
-_PRAGMA: Final = re.compile(r"pragma:\s*no\s*(cover|branch)", re.IGNORECASE)
+# Coverage's own default patterns: the colon is optional and "nocover" counts too. Matched
+# without regard to case, which only widens what is forbidden.
+PRAGMAS: Final = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (*DEFAULT_EXCLUDE, *DEFAULT_PARTIAL)
+    if "pragma" in pattern.lower()
+)
 _RERUN: Final = ("rerun", "flaky", "pytest-retry")
+# Ways to keep a test from being collected at all, which no skip report would ever show.
+HIDING_NAMES: Final = frozenset({"__test__", "collect_ignore", "collect_ignore_glob"})
+_HIDING_OPTIONS: Final = ("--ignore", "--deselect", "--continue-on-collection-errors")
+_COLLECTION_SETTINGS: Final = (
+    "norecursedirs",
+    "python_files",
+    "python_classes",
+    "python_functions",
+)
 
 
 def skips(tree: ast.AST) -> list[tuple[int, str]]:
@@ -67,12 +83,27 @@ def skips(tree: ast.AST) -> list[tuple[int, str]]:
     return sorted(set(found))
 
 
+def hiding_names(tree: ast.AST) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in HIDING_NAMES:
+            found.append((node.lineno, node.id))
+        elif isinstance(node, ast.Attribute) and node.attr in HIDING_NAMES:
+            found.append((node.lineno, node.attr))
+        elif isinstance(node, ast.Call) and dotted(node.func) == "setattr" and len(node.args) > 1:
+            name = node.args[1]
+            if isinstance(name, ast.Constant) and name.value in HIDING_NAMES:
+                found.append((node.lineno, str(name.value)))
+    return sorted(found)
+
+
 def pragmas(source: str) -> list[int]:
     tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     return [
         token.start[0]
         for token in tokens
-        if token.type == tokenize.COMMENT and _PRAGMA.search(token.string)
+        if token.type == tokenize.COMMENT
+        and any(pattern.search(token.string) for pattern in PRAGMAS)
     ]
 
 
@@ -99,6 +130,20 @@ def test_no_coverage_pragmas_anywhere() -> None:
     ]
 
     assert found == []
+
+
+def test_no_test_is_hidden_from_collection() -> None:
+    options = pyproject()["tool"]["pytest"]["ini_options"]
+    found = [
+        f"{relative(path)}:{line}: {name}"
+        for path in python_files("tests")
+        for line, name in hiding_names(parse(path))
+    ]
+
+    assert found == []
+    assert options["testpaths"] == ["tests"]
+    assert not [opt for opt in options["addopts"] if opt.startswith(_HIDING_OPTIONS)]
+    assert not [key for key in _COLLECTION_SETTINGS if key in options]
 
 
 def test_coverage_measures_everything() -> None:
@@ -158,15 +203,46 @@ def test_skip_scanner(source: str, expected: list[tuple[int, str]]) -> None:
     assert skips(ast.parse(source)) == expected
 
 
-def test_pragma_scanner() -> None:
-    source = (
-        "x = 1  # pragma: no cover\n"
-        "if x:  # PRAGMA:  no branch\n"
-        "    y = 'pragma: no cover'\n"
-        "# a pragma for something else\n"
-    )
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# pragma: no cover",
+        "# pragma no cover",
+        "#pragma nocover",
+        "# pragma:no cover",
+        "# PRAGMA: NO COVER",
+        "# pragma: no branch",
+        "# pragma no branch",
+        "#PRAGMA NOBRANCH",
+        "# x = 1  # pragma: no cover",
+    ],
+)
+def test_pragma_scanner_matches_every_spelling_coverage_accepts(comment: str) -> None:
+    assert pragmas(f"x = 1\nif x:  {comment}\n    y = 2\n") == [2]
 
-    assert pragmas(source) == [1, 2]
+
+def test_pragma_scanner_ignores_strings_and_other_pragmas() -> None:
+    source = "y = 'pragma: no cover'\n# a pragma for something else\nz = 1  # pragma: no mutate\n"
+
+    assert pragmas(source) == []
+    assert len(PRAGMAS) == 2  # coverage still ships both patterns
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("class Helper:\n    __test__ = False\n", [(2, "__test__")]),
+        ("def test_a(): ...\ntest_a.__test__ = False\n", [(2, "__test__")]),
+        (
+            "collect_ignore = ['x.py']\ncollect_ignore_glob = ['*']\n",
+            [(1, "collect_ignore"), (2, "collect_ignore_glob")],
+        ),
+        ("setattr(Helper, '__test__', False)\n", [(1, "__test__")]),
+        ("ignored = 1\nsetattr(a, 'b', 1)\n", []),
+    ],
+)
+def test_hiding_scanner(source: str, expected: list[tuple[int, str]]) -> None:
+    assert hiding_names(ast.parse(source)) == expected
 
 
 def test_scanners_see_the_real_files() -> None:

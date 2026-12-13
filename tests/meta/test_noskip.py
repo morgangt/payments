@@ -1,0 +1,100 @@
+"""``tests/plugins/noskip.py``: any skipped or xfailed report fails the run (§9.1, §9.3)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from types import SimpleNamespace
+from typing import Any, Literal, cast
+
+import pytest
+
+from tests.plugins import noskip
+
+pytestmark = pytest.mark.unit
+
+
+def _report(
+    outcome: Literal["passed", "failed", "skipped"],
+    when: Literal["setup", "call", "teardown"] = "call",
+    **extra: Any,
+) -> pytest.TestReport:
+    report = pytest.TestReport("t.py::x", ("t.py", 1, "x"), {}, outcome, None, when)
+    for name, value in extra.items():
+        setattr(report, name, value)
+    return report
+
+
+@pytest.fixture
+def isolated() -> Iterator[None]:
+    """Keep the offences of the real run out of reach of these synthetic reports."""
+    saved = noskip.offences()
+    noskip._SKIPPED.clear()
+    yield
+    noskip._SKIPPED[:] = saved
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        (_report("passed"), None),
+        (_report("failed"), None),
+        (_report("passed", "setup"), None),
+        (_report("skipped", "setup"), "t.py::x (setup): skipped"),
+        (_report("skipped"), "t.py::x (call): skipped"),
+        (_report("skipped", wasxfail="flaky"), "t.py::x (call): xfail"),
+        (_report("passed", wasxfail=""), "t.py::x (call): xfail"),
+    ],
+    ids=["passed", "failed", "setup", "skip-setup", "skip-call", "xfailed", "xpassed"],
+)
+def test_offence(report: pytest.TestReport, expected: str | None) -> None:
+    assert noskip.offence(report) == expected
+
+
+@pytest.mark.usefixtures("isolated")
+@pytest.mark.parametrize(
+    ("exitstatus", "expected"),
+    [
+        (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED),
+        (pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.TESTS_FAILED),
+        (pytest.ExitCode.INTERRUPTED, pytest.ExitCode.INTERRUPTED),
+    ],
+)
+def test_a_skip_fails_the_session(exitstatus: pytest.ExitCode, expected: pytest.ExitCode) -> None:
+    noskip.pytest_runtest_logreport(_report("passed"))
+    noskip.pytest_runtest_logreport(_report("skipped", "setup"))
+    session = SimpleNamespace(exitstatus=exitstatus)
+
+    noskip.pytest_sessionfinish(cast(pytest.Session, session), exitstatus)
+
+    assert session.exitstatus == expected
+    assert noskip.offences() == ["t.py::x (setup): skipped"]
+
+
+@pytest.mark.usefixtures("isolated")
+def test_a_clean_run_keeps_its_status() -> None:
+    noskip.pytest_runtest_logreport(_report("passed"))
+    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
+
+    noskip.pytest_sessionfinish(cast(pytest.Session, session), pytest.ExitCode.OK)
+
+    assert session.exitstatus == pytest.ExitCode.OK
+    assert noskip.offences() == []
+
+
+@pytest.mark.usefixtures("isolated")
+def test_summary_lists_each_offence() -> None:
+    lines: list[str] = []
+    sections: list[str] = []
+    reporter = SimpleNamespace(section=lambda title, **_: sections.append(title), line=lines.append)
+    noskip.pytest_terminal_summary(cast(pytest.TerminalReporter, reporter))
+    assert sections == []
+
+    noskip.pytest_runtest_logreport(_report("skipped"))
+    noskip.pytest_terminal_summary(cast(pytest.TerminalReporter, reporter))
+
+    assert sections == ["skipped or xfailed tests are not allowed (§9.1)"]
+    assert lines == ["t.py::x (call): skipped"]
+
+
+def test_plugin_is_active(pytestconfig: pytest.Config) -> None:
+    assert pytestconfig.pluginmanager.has_plugin("tests.plugins.noskip")
