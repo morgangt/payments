@@ -22,6 +22,7 @@ from typing import Any, Final
 import pytest
 from coverage.config import DEFAULT_EXCLUDE, DEFAULT_PARTIAL
 
+from tests import barriers
 from tests.meta.support import ROOT, dotted, parse, python_files, relative
 
 pytestmark = pytest.mark.unit
@@ -179,6 +180,44 @@ def test_coverage_measures_everything() -> None:
     for name in ("setup.cfg", "tox.ini"):
         path = ROOT / name
         assert not path.exists() or "coverage:" not in path.read_text(encoding="utf-8")
+
+
+def imports_from_tests(tree: ast.Module) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [node.module or ""]
+        else:
+            continue
+        found += [(node.lineno, name) for name in modules if name.split(".")[0] == "tests"]
+    return found
+
+
+def test_runtime_has_no_test_barriers() -> None:
+    """Barriers and doubles exist only in test processes (test plan §9.2): the service and
+    the mock never import from ``tests`` and never read the barrier variables."""
+    names = (barriers.ADDRESS_ENV, barriers.ARMED_ENV, barriers.GATEWAY_MODE_ENV)
+    files = python_files("src", "mock")
+    found = [
+        f"{relative(path)}:{line}: {name}"
+        for path in files
+        for line, name in imports_from_tests(parse(path))
+    ]
+    found += [
+        f"{relative(path)}: {name}"
+        for path in files
+        for name in names
+        if name in path.read_text(encoding="utf-8")
+    ]
+
+    assert found == []
+    assert len(files) > 30
+    assert imports_from_tests(ast.parse("from tests.barriers import Point\nimport tests")) == [
+        (1, "tests.barriers"),
+        (2, "tests"),
+    ]
 
 
 def test_failed_tests_are_not_retried_and_markers_are_strict() -> None:
