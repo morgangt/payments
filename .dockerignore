@@ -8,7 +8,9 @@
 artifacts
 mutants
 htmlcov
-docs
+# The qa image needs the test plan (tests/meta reads it); the spec and plan stay out.
+docs/*
+!docs/payments-test-plan-v1.2.md
 **/__pycache__
 **/*.pyc
 .mypy_cache

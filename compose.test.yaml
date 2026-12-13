@@ -127,6 +127,7 @@ services:
 
   migrate:
     <<: *hardening
+    init: true
     build: *runtime-build
     image: payments-runtime:${IMAGE_TAG:-local}
     command: ["alembic", "-c", "migrations/alembic.ini", "upgrade", "head"]
@@ -144,6 +145,7 @@ services:
 
   api:
     <<: *hardening
+    init: true
     # Built by `migrate` (one build per image); `up` and `build` build it first.
     image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
@@ -174,6 +176,7 @@ services:
 
   consumer:
     <<: *hardening
+    init: true
     # Built by `migrate` (one build per image); `up` and `build` build it first.
     image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
@@ -207,6 +210,7 @@ services:
 
   webhook-mock:
     <<: *hardening
+    init: true
     build:
       context: .
       target: mock
@@ -232,6 +236,7 @@ services:
   # Reports go to ./artifacts (the current run's directory, cleaned before `qa check`).
   qa:
     <<: *hardening
+    init: true
     build:
       context: .
       target: qa
@@ -255,6 +260,7 @@ services:
 
   smoke:
     <<: *hardening
+    init: true
     build:
       context: .
       target: qa

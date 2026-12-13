@@ -17,6 +17,9 @@
 #
 # Every service runs as uid:gid 10001:10001, owner of the 0600 secret files written by the
 # bootstrap service; each one sees only the secrets listed for it, under /run/secrets.
+#
+# Containers running this project's Python have `init: true`: Docker's init is PID 1, forwards
+# SIGTERM and reaps children; tools/compose_policy.py requires it.
 
 name: payments
 
@@ -131,6 +134,7 @@ services:
 
   migrate:
     <<: *hardening
+    init: true
     build: *runtime-build
     image: payments-runtime:${IMAGE_TAG:-local}
     command: ["alembic", "-c", "migrations/alembic.ini", "upgrade", "head"]
@@ -149,6 +153,7 @@ services:
 
   api:
     <<: *hardening
+    init: true
     # Built by `migrate` (one build per image); `up` and `build` build it first.
     image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
@@ -206,6 +211,7 @@ services:
 
   consumer:
     <<: *hardening
+    init: true
     # Built by `migrate` (one build per image); `up` and `build` build it first.
     image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
@@ -240,6 +246,7 @@ services:
 
   webhook-mock:
     <<: *hardening
+    init: true
     profiles: [demo]
     build:
       context: .
@@ -266,6 +273,7 @@ services:
 
   smoke:
     <<: *hardening
+    init: true
     profiles: [demo]
     build:
       context: .
@@ -288,6 +296,7 @@ services:
   # --rm qa ...`. The full suite with the test roles runs in compose.test.yaml.
   qa:
     <<: *hardening
+    init: true
     profiles: [qa]
     build:
       context: .

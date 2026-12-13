@@ -290,20 +290,22 @@ check "build compose.test.yaml (runtime, mock, qa)" "${TEST[@]}" build
 check "build compose.yaml --profile demo --profile qa" "${LOCAL[@]}" --profile demo --profile qa build
 check "build compose.bootstrap.yaml (bootstrap)" "${BOOT[@]}" build
 
-# policy KIND COMPOSE-ARGS...: tools/compose_policy.py on the resolved model, in a container
-# (the host needs no Python).
+# policy KIND COMPOSE-ARGS...: tools/compose_policy.py on the resolved model with every profile,
+# in a container (the host needs no Python).
 policy() {
     local kind="$1"
     shift
-    docker compose "$@" config --format json |
+    docker compose "$@" --profile '*' config --format json |
         docker run -i --rm --network none --read-only --user "$APP_USER" \
             -v "$PWD/tools/compose_policy.py:/opt/policy/compose_policy.py:ro" \
             "$RUNTIME_IMAGE" python -I /opt/policy/compose_policy.py "$kind" "$PWD"
 }
-check "policy: resolved compose.yaml (all profiles)" \
-    policy local -f compose.yaml --profile demo --profile qa
-check "policy: resolved compose.test.yaml" policy test -f compose.test.yaml
-check "policy: resolved compose.bootstrap.yaml" policy bootstrap -f compose.bootstrap.yaml
+check "policy: resolved compose.yaml (--profile '*')" policy local -f compose.yaml
+check "policy: resolved compose.test.yaml (--profile '*')" policy test -f compose.test.yaml
+check "policy: resolved compose.bootstrap.yaml (--profile '*')" policy bootstrap -f compose.bootstrap.yaml
+expect "qa image: the test plan is in the build context, the other docs are not" "plan-only" \
+    docker run --rm --network none --read-only --entrypoint sh "payments-qa:$IMAGE_TAG" -c '
+        ls /app/docs | tr "\n" " " | grep -qx "payments-test-plan-v1.2.md " && echo plan-only'
 
 expect "runtime image: user app, no uv/pip/compiler, no test dependencies, bytecode compiled" \
     "10001 none none 1" \
@@ -468,6 +470,7 @@ expect "GET /health/ready with the key through 127.0.0.1:$API_PORT: database up,
 expect "api-proxy: publishes 127.0.0.1:$API_PORT only" "8000/tcp -> 127.0.0.1:$API_PORT" docker port "$proxy_cid"
 expect "api: publishes nothing itself" "" docker port "$api_cid"
 hardening "api" "$api_cid"
+expect "api: PID 1 is the init process, not Python" "docker-init" docker exec "$api_cid" cat /proc/1/comm
 hardening "api-proxy" "$proxy_cid"
 expect "api-proxy: no secrets" "" docker exec "$proxy_cid" sh -c 'ls /run/secrets 2>/dev/null || true'
 expect "api: on data and ingress networks" "${PROJECT}-local_data ${PROJECT}-local_ingress" networks_of "$api_cid"
@@ -483,6 +486,12 @@ for service in migrate consumer smoke qa; do
     expect "$service (one-off, EGRESS_INTERNAL default): no route out, no external DNS" \
         "$NO_ROUTE" egress_run LOCAL "$service"
 done
+for service in migrate consumer smoke qa; do
+    expect "$service (one-off): PID 1 is the init process, not Python" "docker-init" \
+        "${LOCAL[@]}" run --rm --no-deps -T --entrypoint cat "$service" /proc/1/comm
+done
+expect "webhook-mock: PID 1 is the init process, not Python" "docker-init" \
+    docker exec "$("${TEST[@]}" ps -q webhook-mock)" cat /proc/1/comm
 expect "webhook-mock: no route out, no external DNS" "$NO_ROUTE" \
     egress_exec_py "$("${TEST[@]}" ps -q webhook-mock)"
 for service in postgres rabbitmq; do
@@ -503,6 +512,20 @@ expect "EGRESS_INTERNAL=false: consumer (one-off) connects out and resolves publ
 expect "EGRESS_INTERNAL=false: api (one-off) still has no route out" "$NO_ROUTE" egress_run EGRESS api
 expect "EGRESS_INTERNAL=false: only egress is not internal" "false true" \
     internal_flags "${PROJECT}-egress_egress" "${PROJECT}-egress_data"
+
+section "Stop: SIGTERM through the init process"
+# stop_status CID: docker stop with the compose grace period; exit code and whether it took
+# less than 10 s (a SIGKILL after the grace period would show as 137 and 30 s).
+stop_status() {
+    local started elapsed code
+    started=$(date +%s)
+    docker stop -t 30 "$1" >/dev/null
+    elapsed=$(($(date +%s) - started))
+    code="$(docker inspect -f '{{.State.ExitCode}}' "$1")"
+    if ((elapsed < 10)); then echo "exit $code, in time"; else echo "exit $code after ${elapsed}s"; fi
+}
+expect "api: docker stop -> SIGTERM reaches uvicorn via the init process, clean exit" \
+    "exit 0, in time" stop_status "$api_cid"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [[ "$failed" == 0 ]]

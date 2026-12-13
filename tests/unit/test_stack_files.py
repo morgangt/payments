@@ -433,6 +433,81 @@ def test_runtime_has_no_dev_tools_or_uv() -> None:
     assert "uv sync --frozen --no-dev" in _stage("build")
 
 
+def _dockerignore_regex(pattern: str) -> str:
+    """A .dockerignore pattern as a regex: ``**`` any depth, ``*``/``?`` within one segment."""
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+            if pattern.startswith("/", i):
+                out += "/?"
+                i += 1
+            continue
+        char = pattern[i]
+        out += "[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+        i += 1
+    return out
+
+
+def _excluded(path: str) -> bool:
+    """Docker's rule: the last pattern matching the path or one of its parents wins."""
+    lines = [line.strip() for line in _text(".dockerignore").splitlines()]
+    excluded = False
+    parents = ["/".join(path.split("/")[:n]) for n in range(1, path.count("/") + 2)]
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        negate = line.startswith("!")
+        regex = _dockerignore_regex(line.removeprefix("!").strip("/"))
+        if any(re.fullmatch(regex, parent) for parent in parents):
+            excluded = not negate
+    return excluded
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/payments-test-plan-v1.2.md",
+        "src/payments/settings.py",
+        "tests/unit/test_stack_files.py",
+        "mock/webhook_mock/__init__.py",
+        "migrations/alembic.ini",
+        "tools/compose_policy.py",
+        "Dockerfile",
+        "pyproject.toml",
+        "uv.lock",
+        ".env.example",
+    ],
+)
+def test_qa_build_context_includes(path: str) -> None:
+    # tests/meta/test_matrix.py reads the test plan inside the qa image.
+    assert (ROOT / path).exists(), path
+    assert not _excluded(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".secrets/api_key",
+        ".secrets-test/db_test_password",
+        "mock/.secrets/api_key",
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".venv/bin/python",
+        "docs/payments-spec-v1.2.md",
+        "docs/payments-implementation-plan-v1.2.md",
+        "artifacts/coverage.json",
+        "src/payments/__pycache__/settings.cpython-314.pyc",
+        "server.key",
+    ],
+)
+def test_build_context_excludes(path: str) -> None:
+    assert _excluded(path)
+
+
 def test_secrets_never_enter_the_build_context() -> None:
     ignored = set(_text(".dockerignore").split())
     assert {".secrets", ".secrets-test", "**/.secrets", "**/.secrets-test", ".git"} <= ignored
