@@ -1,0 +1,26 @@
+target-version = "py314"
+line-length = 100
+src = ["src", "tests", "tools", "mock", "migrations"]
+
+[lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "S", "BLE", "A", "C4", "DTZ", "T20", "RET", "SIM",
+    "PTH", "ERA", "PL", "TRY", "RUF", "ASYNC", "PT", "N", "LOG", "G", "PERF", "FURB",
+]
+ignore = [
+    "N818", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004",
+    "TRY003", "TRY300", "RET505", "PLC0415", "RUF001", "RUF002", "RUF003",
+]
+
+[lint.per-file-ignores]
+"tests/**" = ["S101", "S104", "S112", "PT017", "S105", "S106", "S311", "PLR2004", "ASYNC110", "S603", "S607", "N802", "PT011", "BLE001", "TRY", "PLW0603"]
+"migrations/**" = ["E501"]
+"tools/**" = ["T201", "S603", "S607"]
+"src/payments/tools/**" = ["T201"]
+"mock/**" = ["S608"]
+
+[lint.flake8-bandit]
+check-typed-exception = true
+
+[format]
+quote-style = "double"
