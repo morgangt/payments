@@ -79,7 +79,10 @@ def test_profiles_match_spec() -> None:
         "db_api_password",
         "db_worker_password",
         "amqp_password",
+        "db_diag_password",
     )
+    # the diagnostics role exists in the local stack only, the test accounts in the test one
+    assert set(LOCAL_SECRETS) - set(TEST_SECRETS) == {"db_diag_password"}
     assert set(TEST_SECRETS) - set(LOCAL_SECRETS) == {"db_test_password", "amqp_test_password"}
     assert len(set(TEST_SECRETS)) == len(TEST_SECRETS)
 
@@ -430,7 +433,7 @@ def test_generated_value_equal_to_existing_fails(
 def test_every_equal_pair_is_named(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fresh = iter([_hex(1), _hex(2), _hex(1), _hex(3), _hex(2), _hex(4), _hex(5)])
+    fresh = iter([_hex(1), _hex(2), _hex(1), _hex(3), _hex(2), _hex(4), _hex(5), _hex(6)])
     monkeypatch.setattr(bootstrap, "generate_secret", lambda: next(fresh))
     code, output = _run(secrets_dir, capsys)
     assert code == 1
@@ -643,8 +646,8 @@ def test_runs_as_standalone_script(tmp_path: Path) -> None:
     command = [sys.executable, "-I", str(script), "--dir", str(tmp_path / "secrets")]
     first = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
     assert first.returncode == 0, first.stderr
-    assert "7 created, 0 kept" in first.stdout
+    assert "8 created, 0 kept" in first.stdout
     second = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
     assert second.returncode == 0, second.stderr
-    assert "0 created, 7 kept" in second.stdout
+    assert "0 created, 8 kept" in second.stdout
     assert first.stderr == second.stderr == ""
