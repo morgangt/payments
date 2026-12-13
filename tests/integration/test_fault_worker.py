@@ -32,6 +32,8 @@ from tests.integration.fault_support import (
     gateway_calls,
     ids,
     payload,
+    published,
+    published_then_charged,
     requeued,
     settled,
     stopped_clean,
@@ -99,18 +101,22 @@ async def test_sigkill_after_confirm_before_published_at_republishes_without_dou
 async def test_crash_before_t2_commit_leaves_nothing_and_the_repeat_reproduces_the_draw(
     stack: Stack, webhook: WebhookMock, barriers: Barriers, point: Point, decline: bool
 ) -> None:
-    payment_id = await stack.create_payment(simulate_decline=decline)
-    async with fault_worker(stack, webhook, barriers, point) as child:
-        hit = await barriers.hit(point, child.process, payment_id=str(payment_id), attempt=1)
-        if point is Point.GATEWAY:
-            # The subscriber can get the message before the Publisher commits published_at
-            # (§4.2); that window is FLT-02's. Here the Publisher is done before the crash.
-            # (Inside T2 the task row is locked, so its UPDATE could not finish there.)
-            async def first_task() -> Any:
-                return await stack.first_task(payment_id)
+    """FLT-03 stops in the emulator, FLT-04 inside T2.
 
-            await eventually(first_task, lambda row: row["published_at"] is not None)
+    The FLT-04 barrier is right before T2's COMMIT: the payment UPDATE, ``handled_at`` and the
+    INSERT of the new rows are all written. The plan's point "between the UPDATE and the
+    event row" is a strict subset of that transaction; PostgreSQL rolls the whole of it
+    back on the crash, so stopping later in the same transaction is the stronger check.
+    """
+    payment_id = await stack.create_payment(simulate_decline=decline)
+    async with fault_worker(stack, webhook, barriers, Point.GATEWAY, point) as child:
+        if point is Point.GATEWAY:
+            # In the emulator: the Publisher is done before the crash (see fault_support).
+            await barriers.hit(point, child.process, payment_id=str(payment_id), attempt=1)
+            await published(stack, payment_id, "payment.process", 1)
         else:
+            await published_then_charged(stack, barriers, child, payment_id)
+            hit = await barriers.hit(point, child.process, payment_id=str(payment_id), attempt=1)
             # The decision is written inside the open T2, invisible to everyone else: no
             # moment shows a final payment without its delivery task (I4).
             assert hit.info["decision"] == "succeeded"
@@ -150,8 +156,12 @@ async def test_sigkill_after_t2_before_ack_notifies_once_without_reprocessing(
     stack: Stack, webhook: WebhookMock, barriers: Barriers
 ) -> None:
     payment_id = await stack.create_payment()
-    async with fault_worker(stack, webhook, barriers, Point.T2_AFTER_COMMIT) as child:
+    async with fault_worker(
+        stack, webhook, barriers, Point.GATEWAY, Point.T2_AFTER_COMMIT
+    ) as child:
+        await published_then_charged(stack, barriers, child, payment_id)
         await barriers.hit(Point.T2_AFTER_COMMIT, child.process, payment_id=str(payment_id))
+        await published(stack, payment_id, "webhook.send", 1)  # T2 holds no lock any more
         await child.kill()
 
     # T2 is durable, the delivery of the task is not acknowledged.
@@ -223,6 +233,10 @@ async def test_sigkill_after_the_retry_commit_before_ack_creates_the_retry_once(
             1,
             "retry",
         )
+        # T3 is committed and holds no lock: the Publisher finishes before the crash, so
+        # no row of this payment is left leased without published_at (see fault_support).
+        await published(stack, payment_id, "payment.process", 1)
+        await published(stack, payment_id, "webhook.send", 1)
         await child.kill()
 
     committed = await stack.payment(payment_id)
@@ -254,12 +268,18 @@ async def test_sigkill_after_the_dlq_commit_before_ack_creates_the_dead_task_onc
     transient = GatewayFailureMode.TRANSIENT
     payment_id = await stack.create_payment(simulate_decline=True)
     async with fault_worker(
-        stack, webhook, barriers, Point.T2_AFTER_COMMIT, gateway_mode=transient
+        stack, webhook, barriers, Point.GATEWAY, Point.T2_AFTER_COMMIT, gateway_mode=transient
     ) as child:
+        # Attempts 1 and 2 pass the gateway barrier untouched (another attempt).
+        await published_then_charged(stack, barriers, child, payment_id, attempt=3)
         hit = await barriers.hit(
             Point.T2_AFTER_COMMIT, child.process, seconds=60, payment_id=str(payment_id), attempt=3
         )
         assert hit.info["decision"] == "failed"
+        # T2 is committed and holds no lock; the rows it created are published before the
+        # crash, so nothing is left leased without published_at (see fault_support).
+        await published(stack, payment_id, "payment.dead", 3)
+        await published(stack, payment_id, "webhook.send", 1)
         await child.kill()
 
     committed = await stack.payment(payment_id)
@@ -284,12 +304,12 @@ async def test_sigkill_after_the_dlq_commit_before_ack_creates_the_dead_task_onc
         "already_handled"
     ]
     assert gateway_calls(again, payment_id) == []
-    # One dead task, one delivery task. Every message in the DLQ is that task: a repeated
-    # publish of the row would carry the same message_id, a second task another one.
+    # One dead task, one delivery task, and exactly one copy of the dead task in the DLQ:
+    # the redelivered attempt 3 created nothing, and the published row was not sent again.
     assert ids(await stack.tasks(payment_id, "payment.dead")) == [dead["id"]]
     assert ids(await stack.tasks(payment_id, "webhook.send")) == [send["id"]]
     assert ids(await stack.tasks(payment_id, "payment.process")) == ids(processes)
-    assert set(await dead_letters(stack)) == {(str(dead["id"]), "payment.dead")}
+    assert await dead_letters(stack) == [(str(dead["id"]), "payment.dead")]
     assert (done["status"], done["process_attempts"]) == ("failed", 3)
     view = await webhook.event(done["event_id"])
     assert (view["status"], view["effects"]) == ("failed", 1)

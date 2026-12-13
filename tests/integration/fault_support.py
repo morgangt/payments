@@ -2,8 +2,17 @@
 
 The child is ``tests.barrier_worker_child``: the production worker with the test barriers of
 :mod:`tests.barriers` and the webhook mock reachable as ``webhook-mock:8080``. The Publisher
-gets the shortest lease the settings allow (``PUBLISH_TIMEOUT_SECONDS + 10``), so a row
-leased by a killed process is published again after 11 s instead of 30 s.
+keeps the default publish timeout (5 s), so a slow confirm on a loaded machine is not a
+failure that publishes the row again, and gets the shortest lease the settings then allow
+(``PUBLISH_TIMEOUT_SECONDS + 10`` = 15 s instead of 30 s): a row leased by a killed process
+is published again 15 s after its claim.
+
+**The confirm → published_at window.** The broker delivers a message as soon as it confirms
+it, so the handler can reach T2 — and lock the task row — before the Publisher's closing
+UPDATE has run (spec §4.2). A process killed in that window leaves the row leased without
+``published_at``, and the next Publisher sends it again when the lease expires. That window
+is FLT-02's own scenario; every other crash scenario first lets the Publisher finish
+(:func:`published_then_charged`), so its outcome does not depend on who won that race.
 
 All waits are bounded and say what they waited for; none of them is a pause for
 synchronisation. Nothing here needs Docker: the queues are read over AMQP (a passive declare
@@ -35,7 +44,12 @@ from tests.integration.worker_process import (
 
 CHILD: Final = "tests.barrier_worker_child"
 SETTLE_SECONDS: Final = 60.0
-CHILD_ENV: Final = {"PUBLISH_TIMEOUT_SECONDS": "1", "OUTBOX_LEASE_SECONDS": "11"}
+PUBLISH_TIMEOUT_SECONDS: Final = 5
+LEASE_SECONDS: Final = PUBLISH_TIMEOUT_SECONDS + 10  # the minimum WorkerSettings accept
+CHILD_ENV: Final = {
+    "PUBLISH_TIMEOUT_SECONDS": str(PUBLISH_TIMEOUT_SECONDS),
+    "OUTBOX_LEASE_SECONDS": str(LEASE_SECONDS),
+}
 
 
 @contextlib.asynccontextmanager
@@ -70,6 +84,40 @@ async def settled(stack: Stack, payment_id: UUID, status: str = "delivered") -> 
         return await stack.payment(payment_id)
 
     return await eventually(payment, lambda row: row["webhook_status"] == status, SETTLE_SECONDS)
+
+
+async def published(stack: Stack, payment_id: UUID, kind: str, attempt: int) -> Any:
+    """The task ``kind`` № ``attempt`` of the payment once the Publisher recorded the confirm."""
+
+    async def task() -> Any:
+        return await stack.fetchrow(
+            "SELECT * FROM outbox WHERE payment_id = $1 AND kind = $2 AND attempt = $3",
+            payment_id,
+            kind,
+            attempt,
+        )
+
+    return await eventually(task, lambda row: row is not None and row["published_at"] is not None)
+
+
+async def published_then_charged(
+    stack: Stack, barriers: Barriers, child: WorkerProcess, payment_id: UUID, attempt: int = 1
+) -> None:
+    """Hold the handler in the emulator until ``payment.process`` № ``attempt`` is marked
+    published, then let it go on (the child must have ``Point.GATEWAY`` armed).
+
+    The handler is outside any transaction there, so nothing it holds can delay the
+    Publisher's UPDATE; from here on the crash under test is the only thing that happens.
+    """
+    hit = await barriers.hit(
+        Point.GATEWAY,
+        child.process,
+        seconds=SETTLE_SECONDS,
+        payment_id=str(payment_id),
+        attempt=attempt,
+    )
+    await published(stack, payment_id, "payment.process", attempt)
+    await hit.release()
 
 
 async def stopped_clean(child: WorkerProcess, stack: Stack) -> None:
