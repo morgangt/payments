@@ -28,8 +28,6 @@ from collections.abc import AsyncIterator
 from typing import Any, Final
 from uuid import UUID
 
-import aio_pika
-
 from payments.adapters import rabbit
 from payments.domain.constants import GatewayFailureMode
 from tests.barriers import Barriers, Point
@@ -204,24 +202,3 @@ class BrokerLink:
             yield link
         finally:
             await link._relay.close()
-
-
-async def dead_letters(stack: Stack) -> list[tuple[str | None, str | None]]:
-    """``(message_id, type)`` of every message in ``payments.dlq``; the queue is emptied."""
-    connection = await aio_pika.connect(
-        host=stack.rabbit.host,
-        port=stack.rabbit.port,
-        virtualhost=stack.vhost,
-        login=stack.rabbit.user,
-        password=stack.rabbit.password.get_secret_value(),
-    )
-    found: list[tuple[str | None, str | None]] = []
-    try:
-        channel = await connection.channel()
-        queue = await channel.get_queue(rabbit.QUEUE_DLQ, ensure=False)
-        while (message := await queue.get(fail=False)) is not None:
-            found.append((message.message_id, message.type))
-            await message.ack()
-    finally:
-        await connection.close()
-    return found

@@ -1,7 +1,8 @@
 """The worker as a child process: environment, output, stop and the webhook mock next to it.
 
-Shared by the process tests (``test_worker_process.py``) and the fault suite (``tests/fault``,
-``tests/concurrency``). Each stack has a database of its own (migrations applied, worker role
+Shared by the process tests (``test_worker_process.py``) and the fault and concurrency
+scenarios next to them (``test_fault_worker.py``, ``test_outbox_race.py``, helpers in
+``fault_support.py``). Each stack has a database of its own (migrations applied, worker role
 as in the init script) and a vhost of its own; the secrets are files in a temporary directory.
 Payments are created by the API's repository (T1 and ``NOTIFY``), exactly as
 ``POST /api/v1/payments`` does.
@@ -15,7 +16,6 @@ import json
 import os
 import secrets
 import signal
-import socket
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -35,7 +35,7 @@ from payments.tools.health import check_worker
 from tests.integration import pg
 from tests.integration.outbox_pg import OutboxDatabase
 from tests.integration.rabbit_support import RabbitServer
-from tests.integration.support import new_payment
+from tests.integration.support import free_port, new_payment
 from tests.integration.worker_pg import worker_database
 from webhook_mock.store import Store
 
@@ -44,13 +44,6 @@ HEARTBEAT_INTERVAL = 0.2
 START_SECONDS = 30.0
 # compose: stop_grace_period 30 s; the worker must be gone well before Docker would SIGKILL.
 GRACE_SECONDS = 30.0
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind((pg.HOST, 0))
-        port: int = sock.getsockname()[1]
-        return port
 
 
 def measured_env() -> dict[str, str]:
@@ -326,7 +319,7 @@ class WebhookMock:
 
 @contextlib.asynccontextmanager
 async def webhook_mock(stack: Stack, tmp_path: Path) -> AsyncIterator[WebhookMock]:
-    port = free_port()
+    port = free_port(pg.HOST)
     db_path = tmp_path / "mock.sqlite3"
     process = await asyncio.create_subprocess_exec(
         sys.executable,
