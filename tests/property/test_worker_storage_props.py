@@ -1,11 +1,11 @@
-"""Worker storage error vocabulary: any SQLSTATE maps by its class alone, as in the API."""
+"""Worker storage error vocabulary: any SQLSTATE maps by its code or class, as in the API."""
 
 from __future__ import annotations
 
 import re
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from sqlalchemy import exc as sa_exc
 
@@ -21,10 +21,17 @@ pytestmark = pytest.mark.property
     st.text(alphabet="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=5, max_size=5),
     st.sampled_from([sa_exc.OperationalError, sa_exc.DatabaseError, sa_exc.IntegrityError]),
 )
-def test_every_sqlstate_maps_by_class_only(state: str, kind: type[sa_exc.DBAPIError]) -> None:
+@example("40002", sa_exc.OperationalError)
+@example("40003", sa_exc.OperationalError)
+def test_every_sqlstate_maps_by_code_or_class(state: str, kind: type[sa_exc.DBAPIError]) -> None:
     error = translate_error(wrapped(kind, state))
     assert re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", str(error))
-    retry = state[:2] in {"08", "28", "40", "53", "57"} or state in {
+    # Class 40 only for contention and an unknown outcome: 40002 is an integrity violation.
+    retry = state[:2] in {"08", "28", "53", "57"} or state in {
+        "40000",
+        "40001",
+        "40003",
+        "40P01",
         "55P03",
         "55006",
         "25006",

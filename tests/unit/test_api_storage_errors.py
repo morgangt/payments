@@ -30,7 +30,7 @@ from payments.application.get_payment import GetPayment
 from payments.db.models import payments
 from payments.db.repo import PgPaymentRepository
 from payments.domain.constants import AppEnv, WebhookUrlPolicy
-from tests.api_support import API_KEY, HEADERS, URL, client, post
+from tests.api_support import API_KEY, BODY, HEADERS, URL, client, post
 
 pytestmark = pytest.mark.unit
 
@@ -154,7 +154,6 @@ def _problem(response: httpx.Response, status: int, code: str) -> None:
 TRANSIENT = [
     "40000",
     "40001",
-    "40002",
     "40003",
     "40P01",
     "57000",
@@ -168,7 +167,8 @@ TRANSIENT = [
     "08006",
     "53300",
 ]
-PERMANENT = ["XX000", "58P01", "58P02", "42501", "23514"]
+# 40002 is an integrity violation reported as a rollback: it repeats like class 23.
+PERMANENT = ["XX000", "58P01", "58P02", "42501", "23514", "40002"]
 
 
 @pytest.mark.parametrize("sqlstate", TRANSIENT)
@@ -236,3 +236,24 @@ async def test_commit_that_did_not_take_effect_is_created_on_the_retry() -> None
     assert retry.headers["idempotency-replayed"] == "false"
     [row] = engine.rows.values()
     assert json.loads(retry.text)["payment_id"] == str(row.id)
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["committed", "rolled_back"])
+async def test_another_body_after_an_unknown_outcome_is_a_conflict_or_new(durable: bool) -> None:
+    # The key belongs to the first request once its T1 is durable, whatever the client heard:
+    # a different body with it is a 409 (§3.3 item 6), and the stored payment is unchanged.
+    engine = _Engine(commit_error=_wrapped("40003"), durable=durable)
+    other = BODY | {"amount": "1.00"}
+    async with _client(engine) as c:
+        lost = await post(c, key="unknown-outcome")
+        retry = await post(c, other, key="unknown-outcome")
+    _problem(lost, 503, "service_unavailable")
+    if durable:
+        _problem(retry, 409, "idempotency_conflict")
+        assert "1500" not in retry.text and "1.00" not in retry.text
+        assert len(engine.rows) == 1
+    else:  # nothing was committed: the key is free, the other body is a new payment
+        assert retry.status_code == 202
+        assert retry.headers["idempotency-replayed"] == "false"
+    [row] = engine.rows.values()
+    assert row.key == "unknown-outcome"

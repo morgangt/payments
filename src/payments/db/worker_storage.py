@@ -57,7 +57,7 @@ from payments.application.ports import (
 from payments.db.listen import CHANNEL
 from payments.db.models import outbox, payments
 from payments.db.outbox import InvalidTask, verify_task
-from payments.db.repo import classify, transient_state
+from payments.db.repo import SERVER_FAULTS, classify, transient_state
 from payments.db.session import WORKER_COMMAND_TIMEOUT_SECONDS, database_engine
 from payments.domain.constants import (
     FailureCode,
@@ -131,10 +131,12 @@ _PAYMENT_COLUMNS: Final = (
 #
 # With a SQLSTATE, the transient set is the one of :func:`payments.db.repo.classify` (one list
 # with the API, where it means 503): connection, pool, lock, statement, idle and transaction
-# timeouts, every transaction rollback (40, 40003 completion unknown included), operator
-# intervention and shutdown (57), resources, authentication, an object in use, a read-only
-# transaction after failover, a system or I/O error, a prepared statement made stale by DDL.
-# Internal errors (XX) and missing files (58P01, 58P02) are not there: they repeat.
+# timeouts, a transaction rolled back for contention or with an unknown outcome (40000, 40001,
+# 40003, 40P01), operator intervention and shutdown (57), resources, authentication, an object
+# in use, a read-only transaction after failover, a system or I/O error (logged at ERROR, see
+# :data:`payments.db.repo.SERVER_FAULTS`), a prepared statement made stale by DDL. Internal
+# errors (XX), missing files (58P01, 58P02) and 40002 (an integrity violation) are not there:
+# they repeat.
 #
 # One internal error is known to pass: after a migration changed a type, a pooled connection
 # may fail once with XX000 "cache lookup failed for type" (SQLAlchemy then clears its caches,
@@ -230,7 +232,10 @@ def translate_error(exc: BaseException) -> StorageFailure:
 def _report(error: StorageFailure) -> None:
     code = str(error)
     if isinstance(error, StorageUnavailable):
-        log.warning("storage.unavailable", error_code=code)
+        # RETRY either way; a fault of the server itself is an ERROR while it lasts.
+        (log.error if code in SERVER_FAULTS else log.warning)(
+            "storage.unavailable", error_code=code
+        )
     elif isinstance(error, StorageConflict):
         log.error("storage.conflict", error_code=code)
     else:

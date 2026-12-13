@@ -84,7 +84,6 @@ def stream() -> Iterator[io.StringIO]:
         (wrapped(sa_exc.OperationalError, "40P01"), "deadlock"),
         (wrapped(sa_exc.OperationalError, "40001"), "serialization_failure"),
         (wrapped(sa_exc.OperationalError, "40003"), "transaction_rollback"),
-        (wrapped(sa_exc.OperationalError, "40002"), "transaction_rollback"),
         (asyncpg.TransactionRollbackError("x"), "transaction_rollback"),
         # Lock, statement, idle and transaction timeouts set on the role.
         (asyncpg.LockNotAvailableError("x"), "lock_timeout"),
@@ -164,6 +163,12 @@ def test_constraint_and_data_errors_are_conflicts(error: BaseException, expected
         (wrapped(sa_exc.InternalError, "XX001"), "InternalError:XX001"),
         (wrapped(sa_exc.OperationalError, "58P01"), "OperationalError:58P01"),
         (wrapped(sa_exc.OperationalError, "58P02"), "OperationalError:58P02"),
+        # An integrity violation reported as a rollback repeats like class 23 (not RETRY).
+        (wrapped(sa_exc.OperationalError, "40002"), "OperationalError:40002"),
+        (
+            asyncpg.TransactionIntegrityConstraintViolationError("x"),
+            "TransactionIntegrityConstraintViolationError:40002",
+        ),
         # Client-side errors without a SQLSTATE that are not a lost link.
         (asyncpg.InterfaceError("another operation is in progress"), "InterfaceError"),
         (wrapped(sa_exc.InterfaceError, None), "InterfaceError"),
@@ -277,6 +282,24 @@ async def test_statement_errors_are_raised_without_their_chain(stream: io.String
     entries = [json.loads(line) for line in stream.getvalue().splitlines()]
     [entry] = [e for e in entries if e["logger"] == "payments.db.worker_storage"]
     assert (entry["action"], entry["error_code"]) == ("storage.unavailable", "deadlock")
+    assert entry["level"] == "WARNING"
+
+
+@pytest.mark.parametrize(("state", "code"), [("58000", "system_error"), ("58030", "io_error")])
+async def test_server_fault_is_retried_but_logged_as_an_error(
+    state: str, code: str, stream: io.StringIO
+) -> None:
+    connection = StubConnection(execute=wrapped(sa_exc.OperationalError, state))
+    with pytest.raises(StorageUnavailable, match=rf"^{code}$"):
+        await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
+    entries = [json.loads(line) for line in stream.getvalue().splitlines()]
+    [entry] = [e for e in entries if e["logger"] == "payments.db.worker_storage"]
+    assert (entry["action"], entry["level"], entry["error_code"]) == (
+        "storage.unavailable",
+        "ERROR",
+        code,
+    )
+    assert "frames" not in entry
 
 
 async def test_read_with_another_error_rolls_back_and_keeps_the_connection() -> None:
