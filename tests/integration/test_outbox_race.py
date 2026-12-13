@@ -37,9 +37,11 @@ pytestmark = [pytest.mark.integration, pytest.mark.concurrency, pytest.mark.time
 async def publisher_waits_for_t2(stack: Stack, seconds: float = 4.0) -> None:
     """The Publisher's ``mark_published`` UPDATE waits on a lock held by the open T2.
 
-    Only that session counts: the waiter is an ``UPDATE outbox`` setting ``published_at`` and every
-    session blocking it is idle in a transaction, which is T2 parked at its barrier. Bounded
-    below the worker role's ``lock_timeout`` (5 s): past it the UPDATE would fail.
+    Only that session counts: the waiter is an ``UPDATE outbox`` setting ``published_at`` and
+    every session blocking it is T2 parked at its barrier: idle in a transaction of the
+    worker's role whose last statement is T2's last one, the ``NOTIFY`` of the new
+    ``webhook.send`` (spec §4.2). Bounded below the worker role's ``lock_timeout`` (5 s): past
+    it the UPDATE would fail.
     """
     deadline = time.monotonic() + seconds
     query = r"""
@@ -51,10 +53,14 @@ async def publisher_waits_for_t2(stack: Stack, seconds: float = 4.0) -> None:
           AND NOT EXISTS (
               SELECT 1 FROM pg_stat_activity AS blocker
               WHERE blocker.pid = ANY (pg_blocking_pids(waiter.pid))
-                AND blocker.state <> 'idle in transaction'
+                AND NOT (
+                    blocker.state = 'idle in transaction'
+                    AND blocker.usename = $1
+                    AND blocker.query ~ '^SELECT pg_notify\('
+                )
           )
     """
-    while (found := await stack.fetchval(query)) != 1:
+    while (found := await stack.fetchval(query, stack.db.worker)) != 1:
         assert time.monotonic() < deadline, f"{found} Publisher UPDATEs wait for T2"
         await asyncio.sleep(0.02)
 
