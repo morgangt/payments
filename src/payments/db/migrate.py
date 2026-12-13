@@ -9,6 +9,13 @@ other library loggers; instead every applied revision is one ``migration.applied
 its ``revision``, and any failure is one ``migration.failed`` line with the error type and
 frames (never the message, which may quote SQL), then exit code 1 without a plain-text
 traceback.
+
+``migration.applied`` means the revision ran and was stamped in ``alembic_version``, inside
+its own transaction (``transaction_per_migration``): Alembic calls the hook before that
+transaction commits. If the COMMIT itself fails, ``migration.failed`` follows the
+``migration.applied`` of the same revision, and that revision is not applied; the revisions
+before it are. The outcome of a run is its exit code; what the database holds afterwards is
+``alembic current`` (or ``/health/ready``).
 """
 
 from __future__ import annotations
@@ -60,7 +67,9 @@ def log_version(
 ) -> None:
     """Alembic ``on_version_apply`` hook: one line per revision, once it is stamped.
 
-    Alembic passes every argument by name, so the unused ones keep their names.
+    Stamped is not committed: the hook runs inside the revision's transaction (see the module
+    docstring for what a failed COMMIT logs). Alembic passes every argument by name, so the
+    unused ones keep their names.
     """
     action = "migration.applied" if step.is_upgrade else "migration.reverted"
     log.info(action, revision=step.up_revision_id)
