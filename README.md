@@ -1034,19 +1034,45 @@ read-only с корневой ФС у api, consumer и qa (migrate остаёт�
 
 `python -m payments.tools.diag` запускается в контейнере consumer и только читает: сводка по
 платежам и outbox, застрявшие строки, глубина DLQ (`--json`, `--log`), либо один платёж с
-цепочкой outbox (`--payment <id>`). По умолчанию CLI ходит в БД под read-only ролью
-`payments_diag`: только `SELECT` на `payments` и `outbox`, транзакции read-only по умолчанию,
-таймауты 5 с, не больше 3 соединений. Роль задают свои переменные `DIAG_DB_USER` и
-`DIAG_DB_PASSWORD_SECRET`, а не `DB_USER` воркера; в `compose.yaml` они выставлены у consumer:
+цепочкой outbox (`--payment <id>`). По умолчанию CLI ходит в БД под ролью `payments_diag`.
+Писать ей не дают права: только `SELECT` на `payments` и `outbox`, ни large objects, ни
+CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Read-only транзакции и
+таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL позволяет роли
+переопределить их и для себя (`ALTER ROLE ... SET`). Поэтому `tools/stack_check.sh` сверяет
+настройки ролей (`pg_db_role_setting`) с `tools/init-db.sh` и сообщает о любом расхождении.
+
+Роль задают свои переменные `DIAG_DB_USER` и `DIAG_DB_PASSWORD_SECRET`, а не `DB_USER` воркера;
+в `compose.yaml` они выставлены у consumer:
 
 ```bash
 docker compose exec consumer python -m payments.tools.diag
 ```
 
 Роль создаёт `tools/init-db.sh` при первом старте PostgreSQL (`DB_DIAG_ROLE=true`), пароль —
-секрет `db_diag_password` из bootstrap. Стенд, поднятый до появления роли, нужно догнать:
-повторный bootstrap создаст недостающий секрет, а роль появится только на новом томе
-(`docker compose down -v`). До этого diag можно запускать под ролью воркера:
+секрет `db_diag_password` из bootstrap. Скрипт работает только на пустом томе, поэтому стенд,
+поднятый раньше, нужно догнать.
+
+Если роль уже есть, но стенд старше лимита соединений и запрета large objects (`stack_check.sh`
+тогда падает на `rolconnlimit` и проверках large objects), хватит команд администратора, данные
+остаются:
+
+```bash
+docker compose exec -T postgres sh -c '
+  export PGPASSWORD="$(cat /run/secrets/db_admin_password)"
+  for db in postgres template1 payments; do
+    psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d "$db" -c "
+      REVOKE EXECUTE ON FUNCTION lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea),
+        lo_import(text), lo_import(text, oid), lo_open(oid, integer), lo_put(oid, bigint, bytea),
+        lowrite(integer, bytea), lo_truncate(integer, integer), lo_truncate64(integer, bigint),
+        lo_unlink(oid) FROM PUBLIC"
+  done
+  psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d payments \
+    -c "ALTER ROLE payments_diag CONNECTION LIMIT 3"'
+```
+
+Если роли нет совсем, повторный bootstrap создаст недостающий секрет, а сама роль появится
+только на новом томе (`docker compose down -v`). **Внимание:** `down -v` удаляет тома, то есть
+все платежи, outbox и очереди брокера. До этого diag можно запускать под ролью воркера:
 
 ```bash
 docker compose exec -e DIAG_DB_USER=payments_worker \
