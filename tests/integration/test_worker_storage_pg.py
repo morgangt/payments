@@ -166,9 +166,7 @@ async def test_engine_runs_as_the_worker_role_with_its_timeouts(
 async def test_default_application_name_and_pool_come_from_the_settings(
     worker_db: OutboxDatabase,
 ) -> None:
-    settings = pg_settings(
-        worker_db, worker_db.server.port, db_pool_size=2, db_pool_timeout_seconds=1.5
-    )
+    settings = pg_settings(worker_db, db_pool_size=2, db_pool_timeout_seconds=1.5)
     engine = worker_engine(settings, worker_db.worker_password)
     try:
         async with engine.connect() as connection:
@@ -543,7 +541,7 @@ async def test_silent_server_hits_the_client_bound(worker_db: OutboxDatabase) ->
 
 
 async def test_wrong_password_is_unavailable(worker_db: OutboxDatabase) -> None:
-    settings = pg_settings(worker_db, worker_db.server.port)
+    settings = pg_settings(worker_db)
     engine = worker_engine(settings, SecretStr("0" * 64))
     try:
         with pytest.raises(StorageUnavailable, match=r"^auth_failed$"):

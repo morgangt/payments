@@ -359,18 +359,20 @@ async def test_exhausted_pool_is_unavailable_within_the_pool_timeout(
     assert db_events(caplog.records)[-1]["error_code"] == "pool_timeout"
 
 
-async def _closed_port() -> int:
+async def _closed_address() -> tuple[str, int]:
+    """A local port that was just closed, with its host: closed there, not on the server's."""
     server = await asyncio.start_server(lambda r, w: None, pg.HOST, 0)
     port: int = server.sockets[0].getsockname()[1]
     server.close()
     await server.wait_closed()
-    return port
+    return pg.HOST, port
 
 
 async def test_unreachable_database_is_unavailable(
     pg_server: pg.PgServer, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine = _engine(api_settings_for(pg_server, db_port=await _closed_port()))
+    host, port = await _closed_address()
+    engine = _engine(api_settings_for(pg_server, db_host=host, db_port=port))
     down = PgPaymentRepository(engine)
     try:
         for call in (
