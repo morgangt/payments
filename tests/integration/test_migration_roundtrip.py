@@ -164,18 +164,58 @@ def portable(shot: Snapshot, roles: Mapping[str, str]) -> Snapshot:
     """
     parts = {**roles, PUBLIC: PUBLIC}
 
-    def part(value: Any) -> Any:
-        return sorted(parts[name] for name in value) if isinstance(value, list) else parts[value]
+    def part(role: str, section: str) -> str:
+        if role not in parts:
+            raise KeyError(f"unknown role {role} in {section}")
+        return parts[role]
 
     result: Snapshot = {}
-    for name, rows in shot.items():
-        columns = _ROLE_COLUMNS.get(name, ())
-        mapped = [
-            tuple(part(value) if i in columns else value for i, value in enumerate(row))
-            for row in rows
-        ]
-        result[name] = sorted(mapped, key=repr)  # the order by role name no longer holds
+    for section, rows in shot.items():
+        mapped = []
+        for row in rows:
+            values = list(row)
+            for i in _ROLE_COLUMNS.get(section, ()):
+                value = values[i]
+                values[i] = (
+                    sorted(part(role, section) for role in value)
+                    if isinstance(value, list)
+                    else part(value, section)
+                )
+            mapped.append(tuple(values))
+        result[section] = sorted(mapped, key=repr)  # the order by role name no longer holds
     return result
+
+
+# The parts of the two databases' roles. The session database has two API roles (§2.2 and
+# the slow one of the timeout tests); the throwaway database has none.
+THROWAWAY_PARTS = ("owner", "worker")
+SESSION_PARTS: Mapping[str, str] = {
+    pg.MIGRATOR_ROLE: "owner",
+    pg.WORKER_ROLE: "worker",
+    pg.API_ROLE: "api",
+    pg.SLOW_API_ROLE: "api_slow",
+}
+API_PARTS = frozenset({"api", "api_slow"})
+# Granted to the worker by the session harness's default privileges and revoked after the
+# migration by the throwaway one (``outbox_pg``): the harnesses differ, not the migration.
+HARNESS_GRANTS = frozenset(
+    ("alembic_version", "owner", "worker", privilege, False) for privilege in ("INSERT", "UPDATE")
+)
+
+
+def throwaway_parts(database: OutboxDatabase) -> dict[str, str]:
+    return dict(zip((database.migrator, database.worker), THROWAWAY_PARTS, strict=True))
+
+
+def without_harness_grants(session: Snapshot) -> Snapshot:
+    """The session snapshot without what only its harness grants: the API roles' grants
+    and the worker's INSERT and UPDATE on ``alembic_version``. Nothing else is dropped: the
+    worker's SELECT there and any grant to PUBLIC are compared.
+    """
+    privileges = session["privileges"]
+    assert set(privileges) >= HARNESS_GRANTS, "the session harness no longer grants these"
+    kept = [row for row in privileges if row[2] not in API_PARTS and row not in HARNESS_GRANTS]
+    return {**session, "privileges": kept}
 
 
 async def alembic(database: OutboxDatabase, secrets_dir: Path, *args: str) -> str:
@@ -258,50 +298,47 @@ async def test_downgrade_then_upgrade_reproduces_the_schema(
         await connection.close()
 
     # The same schema as the session database, migrated once from scratch by the CLI, with
-    # the same grants for the same parts. Two differences are the harnesses', not the
-    # migration's: the throwaway database has no API role, and its harness takes INSERT and
-    # UPDATE on ``alembic_version`` from the worker after migrating.
-    ours = portable(original, {throwaway.migrator: "owner", throwaway.worker: "worker"})
-    session = portable(
-        await snapshot(admin),
-        {
-            pg.MIGRATOR_ROLE: "owner",
-            pg.WORKER_ROLE: "worker",
-            pg.API_ROLE: "api",
-            pg.SLOW_API_ROLE: "api",
-        },
-    )
-    api_grants = {(row[0], row[3]) for row in session["privileges"] if row[2] == "api"}
+    # the same grants for the same parts, except what only the session harness grants.
+    ours = portable(original, throwaway_parts(throwaway))
+    session = portable(await snapshot(admin), SESSION_PARTS)
+    api_grants = {row for row in session["privileges"] if row[2] in API_PARTS}
     assert api_grants == {
-        (table, privilege)
+        (table, "owner", api, privilege, False)
         for table in ("alembic_version", *APPLICATION_TABLES)
+        for api in API_PARTS
         for privilege in ("INSERT", "SELECT")
     }
-    for shot in (ours, session):
-        shot["privileges"] = [
-            row
-            for row in shot["privileges"]
-            if row[2] != "api" and (row[0] != "alembic_version" or row[2] == "owner")
-        ]
-    assert ours == session
+    assert ours == without_harness_grants(session)
     assert {row[2] for row in ours["privileges"]} == {"owner", "worker"}
+    assert ("alembic_version", "owner", "worker", "SELECT", False) in ours["privileges"]
 
 
-# One change to each part of the catalog the snapshot reads beyond tables, columns,
-# constraints and indexes; each must show up there and nowhere else.
+def test_an_unknown_role_is_named_with_its_section() -> None:
+    shot: Snapshot = {"privileges": [("payments", "owner", "intruder", "SELECT", False)]}
+    with pytest.raises(KeyError, match="unknown role intruder in privileges"):
+        portable(shot, {"owner": "owner"})
+
+
+# Changes the migration could make, run as the schema owner; ``{worker}`` is the worker role.
+# Each must show up in its part of the snapshot and nowhere else, and still separate the
+# database from the session one after :func:`without_harness_grants`.
 _CHANGES = {
-    "comments": "COMMENT ON COLUMN payments.amount IS 'minor units'",
-    "relations": "ALTER TABLE outbox SET (fillfactor = 70)",
-    "column_privileges": "GRANT UPDATE (description) ON payments TO PUBLIC",
-    "policies": "CREATE POLICY own_rows ON payments USING (true)",
-    "types": "CREATE TYPE public.mood AS ENUM ('calm')",
+    "comment": ("comments", "COMMENT ON COLUMN payments.amount IS 'minor units'"),
+    "storage-option": ("relations", "ALTER TABLE outbox SET (fillfactor = 70)"),
+    "forced-row-security": ("relations", "ALTER TABLE payments FORCE ROW LEVEL SECURITY"),
+    "table-grant": ("privileges", "GRANT DELETE ON outbox TO {worker}"),
+    "alembic-version-to-public": ("privileges", "GRANT SELECT ON alembic_version TO PUBLIC"),
+    "alembic-version-to-worker": ("privileges", "GRANT DELETE ON alembic_version TO {worker}"),
+    "column-grant": ("column_privileges", "GRANT UPDATE (description) ON payments TO PUBLIC"),
+    "policy": ("policies", "CREATE POLICY own_rows ON payments USING (true)"),
+    "type": ("types", "CREATE TYPE public.mood AS ENUM ('calm')"),
 }
 
 
 @pytest.mark.case("DB-02")
-@pytest.mark.parametrize(("section", "ddl"), _CHANGES.items(), ids=list(_CHANGES))
+@pytest.mark.parametrize(("section", "ddl"), _CHANGES.values(), ids=list(_CHANGES))
 async def test_snapshot_sees_a_change_the_migration_could_make(
-    throwaway: OutboxDatabase, section: str, ddl: str
+    throwaway: OutboxDatabase, admin: Any, section: str, ddl: str
 ) -> None:
     connection = await throwaway.admin()
     try:
@@ -309,7 +346,8 @@ async def test_snapshot_sees_a_change_the_migration_could_make(
         tx = connection.transaction()
         await tx.start()
         try:
-            await connection.execute(ddl)
+            await connection.execute(f'SET LOCAL ROLE "{throwaway.migrator}"')
+            await connection.execute(ddl.format(worker=f'"{throwaway.worker}"'))
             changed = await snapshot(connection)
         finally:
             await tx.rollback()
@@ -318,3 +356,6 @@ async def test_snapshot_sees_a_change_the_migration_could_make(
         await connection.close()
 
     assert [name for name in original if changed[name] != original[name]] == [section]
+    ours = portable(changed, throwaway_parts(throwaway))
+    session = without_harness_grants(portable(await snapshot(admin), SESSION_PARTS))
+    assert [name for name in ours if ours[name] != session[name]] == [section]
