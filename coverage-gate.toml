@@ -19,13 +19,14 @@ critical = [
     "src/payments/application/tasks.py",            # ACK conditions: task checks, outcomes
     "src/payments/application/process_payment.py",  # T2: payment transitions applied
     "src/payments/application/send_webhook.py",     # T3: delivery transitions applied
+    "src/payments/worker/subscriber.py",            # ACK conditions: outcomes to broker actions
+    "src/payments/worker/quarantine.py",            # quarantine confirm, poison counter
 ]
 
 # Critical modules named by the plan that are not implemented yet. While a file is absent it is
 # reported as pending (and fails the gate with --strict); once it exists it is held to the same
 # 100%/100% as the list above and should be moved there.
 pending_critical = [
-    "src/payments/worker/subscriber.py",  # ACK conditions
     "src/payments/worker/publisher.py",   # confirm / basic.return / lease
 ]
 
@@ -40,6 +41,7 @@ required_cases = [
     "SEC-01", "SEC-02", "SEC-03",            # URL policy
     "QA-02",                                 # message schemas
     "MQ-03", "MQ-05", "MQ-08", "PAY-07",     # ACK conditions
+    "MQ-04", "MQ-06", "MQ-10", "FLT-10",     # quarantine and poison messages
     "PAY-03", "PAY-06", "RET-04", "RET-08",  # stage decisions
     "QA-03", "QA-04",                        # this gate
 ]
