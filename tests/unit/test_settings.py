@@ -234,6 +234,24 @@ def test_invalid_values_do_not_echo_input(
     with pytest.raises(ValidationError) as exc:
         ApiSettings(secrets_dir=secrets_dir)
     assert "SECRETVALUE" not in str(exc.value)
+    assert "SECRETVALUE" not in repr(exc.value)
+
+
+def test_validation_error_details_still_carry_the_input(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Why ConfigError's contract says never to log errors() or json(): hide_input_in_errors
+    # covers str() only. If pydantic ever changes this, the note can go.
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("DB_PORT", "not-a-port-SECRETVALUE")
+    with pytest.raises(ValidationError) as exc:
+        ApiSettings(secrets_dir=secrets_dir)
+    assert "SECRETVALUE" in str(exc.value.errors())
+    assert "SECRETVALUE" in exc.value.json()
+    safe = exc.value.errors(include_input=False, include_url=False)
+    assert "SECRETVALUE" not in str(safe)
+    assert [error["loc"] for error in safe] == [("db_port",)]
 
 
 MIGRATOR_PASSWORD = "f" * 64

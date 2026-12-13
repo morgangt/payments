@@ -29,7 +29,13 @@ _FORBIDDEN_MIGRATOR_USERS = frozenset(
 
 
 class ConfigError(RuntimeError):
-    """Invalid configuration. The message never contains secret values."""
+    """Invalid configuration. The message never contains secret values.
+
+    A pydantic ``ValidationError`` of the settings is different: ``hide_input_in_errors``
+    keeps the value out of ``str()`` only, ``errors()`` and ``json()`` still carry it under
+    ``input``. Neither is ever logged as is; callers log the exception class or the field
+    locations (``errors(include_input=False)``).
+    """
 
 
 def read_secret(directory: Path, name: str) -> SecretStr:
