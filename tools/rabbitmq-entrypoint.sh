@@ -10,7 +10,10 @@
 #
 #   AMQP_DEFINITIONS_TEMPLATE  template to render (default: the mounted one)
 #   AMQP_DEFINITIONS_DIR       tmpfs for the rendered file (default /run/rabbitmq-init)
-#   AMQP_TEST_USER=true        the template also has the test account (amqp_test_password)
+#   AMQP_TEST_USER=true        the template also has the test account (amqp_test_password),
+#                              and queues publish their counters every 250 ms instead of 5 s:
+#                              the integration suites read queue depths through the
+#                              management API (tests/integration/rabbit_support.py)
 #   SECRETS_DIR                where the secret files are (default /run/secrets)
 set -euo pipefail
 
@@ -65,6 +68,7 @@ case "${AMQP_TEST_USER:-false}" in
         password="$(read_secret amqp_test_password)"
         test_hash="$(hash_password "$password")"
         substitutions+=(-e "s|@AMQP_TEST_PASSWORD_HASH@|$test_hash|")
+        export RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS="${RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS:-} -rabbit collect_statistics_interval 250"
         ;;
     false) ;;
     *) fail "AMQP_TEST_USER must be true or false" ;;

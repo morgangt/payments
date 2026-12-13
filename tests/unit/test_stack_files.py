@@ -349,7 +349,11 @@ def _render(
     shell = shutil.which("sh")
     assert shell is not None
     (bin_dir / "docker-entrypoint.sh").symlink_to(shell)
-    (tmp_path / "rabbitmq-server").write_text('echo "handed over: $0 $*"\n', encoding="utf-8")
+    (tmp_path / "rabbitmq-server").write_text(
+        'echo "handed over: $0 $*"\n'
+        'printf %s "${RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS-}" > erl-args\n',
+        encoding="utf-8",
+    )
     return subprocess.run(
         ["bash", str(TOOLS / "rabbitmq-entrypoint.sh"), "rabbitmq-server"],
         cwd=tmp_path,
@@ -407,6 +411,33 @@ def test_rabbitmq_entrypoint_renders_the_test_account(tmp_path: Path) -> None:
     }
     assert _verify_rabbit_hash(users["payments"]["password_hash"], SECRET)
     assert _verify_rabbit_hash(users["payments_test"]["password_hash"], OTHER)
+
+
+@pytest.mark.parametrize(
+    ("env", "erl_args"),
+    [
+        ({}, ""),
+        (
+            {"AMQP_TEST_USER": "true", "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": "-kernel x 1"},
+            "-kernel x 1 -rabbit collect_statistics_interval 250",
+        ),
+        ({"RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": "-kernel x 1"}, "-kernel x 1"),
+    ],
+)
+def test_only_the_test_broker_publishes_counters_often(
+    tmp_path: Path, env: dict[str, str], erl_args: str
+) -> None:
+    """The integration suites read queue depths from the management API of the test stack's
+    broker; elsewhere the default interval stays."""
+    test = env.get("AMQP_TEST_USER") == "true"
+    result = _render(
+        tmp_path,
+        {"amqp_password": SECRET.encode(), "amqp_test_password": OTHER.encode()},
+        template="rabbitmq-definitions-test.json" if test else "rabbitmq-definitions.json",
+        **env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "erl-args").read_text(encoding="utf-8").strip() == erl_args
 
 
 @pytest.mark.case("SEC-09")
