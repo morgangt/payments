@@ -21,6 +21,7 @@ from typing import Any, Final
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.stats import status_by_exit_code
 
 from payments.tools import mutation_gate
@@ -680,6 +681,38 @@ def test_repository_configuration_matches_the_plan() -> None:
     with (REPO / "pyproject.toml").open("rb") as stream:
         table = tomllib.load(stream)["tool"]["mutmut"]
     assert setup.test_selection == tuple(table["pytest_add_cli_args_test_selection"])
+
+
+def test_selected_meta_checks_pass_on_mutmuts_view_of_the_sources(tmp_path: Path) -> None:
+    """mutmut's clean run must pass: no selected meta check may trip over the mutants.
+
+    In mutmut's copy every critical module holds all of its mutants side by side, each a
+    function of its own behind a trampoline (``x_f__mutmut_1``, ...), and only the one under
+    test runs. A check that reads the sources as text or a syntax tree sees them all at once,
+    whichever is active: it kills no mutant, and the first mutant that breaks its rule (a log
+    call whose action became ``None``) fails the stats run, and with it ``qa mutation``,
+    after the long wait for mutmut. Such checks are in ``tests/meta`` (``support.py`` scans
+    the code base), so the selection's part of ``tests/meta`` runs here on a copy whose
+    critical modules were rewritten by mutmut's own generator. A check that fails here
+    belongs in the ``--ignore`` list of ``[tool.mutmut]``.
+    """
+    project = tmp_path / "project"
+    copy_project(REPO, project)
+    setup = load_setup(REPO, MARKERS, REPO / "mutation-gate.toml", REPO / "coverage-gate.toml")
+    for module in setup.critical:
+        path = project / module
+        mutated = mutate_file_contents(module, path.read_text(encoding="utf-8")).code
+        assert "__mutmut_orig" in mutated, module  # the copy is what mutmut's runs see
+        path.write_text(mutated, encoding="utf-8")
+    args = ["tests/meta" if arg == "tests" else arg for arg in setup.test_selection]
+    assert args != list(setup.test_selection)
+
+    run = run_tests(project, args, python=sys.executable, base_env=os.environ)
+
+    failed = sorted(node for node, outcome in run.outcomes.items() if outcome != "passed")
+    log = (tmp_path / "project.out" / "pytest.log").read_text(encoding="utf-8")
+    assert (run.exit_code, failed) == (0, []), log[-3000:]
+    assert any(node.startswith("tests/meta/") for node in run.outcomes)
 
 
 @pytest.mark.parametrize(("source", "count"), [("x = 1\n", 0), ("a + b\na + b\n", 2)])
