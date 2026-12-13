@@ -17,7 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -544,7 +544,7 @@ def _plant(root: Path) -> Path:
 
 
 def _scan(
-    root: Path, log: Path, *options: str, path: str | None = None
+    root: Path, log: Path, *options: str, fakes: Mapping[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(SCRIPT), "--scan-secrets", *options, str(root), str(log)],
@@ -552,7 +552,7 @@ def _scan(
         text=True,
         check=False,
         timeout=30,
-        env={"PATH": path or os.environ["PATH"]},
+        env={"PATH": os.environ["PATH"], **(fakes or {})},
         stdin=subprocess.DEVNULL,
     )
 
@@ -706,12 +706,17 @@ def test_scan_fails_on_a_missing_target(tmp_path: Path, missing: str, container:
     assert result.stderr == f"secret scan target is missing: {root / missing}\n"
 
 
-def _fake(directory: Path, name: str, text: str) -> str:
+def _fake(directory: Path, name: str, interpreter: str, text: str) -> dict[str, str]:
+    """The environment in which the script's ``name`` runs ``text`` instead.
+
+    Not an executable on ``PATH``: /tmp of the qa container is noexec. The script is bash, so
+    an exported function of that name takes precedence over any program; it hands its
+    arguments and stdin to ``interpreter`` with the fake's file.
+    """
     directory.mkdir(exist_ok=True)
     program = directory / name
     program.write_text(text, encoding="utf-8")
-    program.chmod(0o755)
-    return f"{directory}:{os.environ['PATH']}"
+    return {f"BASH_FUNC_{name}%%": f"() {{ '{interpreter}' '{program}' \"$@\"; }}"}
 
 
 def test_scan_gives_grep_the_values_on_stdin_never_in_argv(tmp_path: Path) -> None:
@@ -722,13 +727,20 @@ def test_scan_gives_grep_the_values_on_stdin_never_in_argv(tmp_path: Path) -> No
     log.write_text(f"token {FAKE_SECRET}\n", encoding="utf-8")
     grep = shutil.which("grep")
     assert grep is not None
-    path = _fake(
+    bash = shutil.which("bash")
+    assert bash is not None
+    fakes = _fake(
         tmp_path / "bin",
         "grep",
-        f"#!/bin/sh\nprintf '%s\\n' \"$@\" >>'{record}/argv'\n"
+        bash,
+        f"printf '%s\\n' \"$@\" >>'{record}/argv'\n"
         f"cat >'{record}/stdin.'$$\nexec '{grep}' \"$@\" <'{record}/stdin.'$$\n",
     )
-    result = _scan(root, log, path=path)
+    # The scan itself runs in `sh -c`, which takes no exported function unless it is bash:
+    # here `sh` is a link to bash (in POSIX mode by that name), on an executable mount.
+    (tmp_path / "bin" / "sh").symlink_to(bash)
+    fakes["PATH"] = f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"
+    result = _scan(root, log, fakes=fakes)
     assert result.returncode == 1
     assert result.stderr == f"secret value found in {log}\n"
     argv = (record / "argv").read_text(encoding="ascii")
@@ -768,8 +780,8 @@ sys.exit(run.returncode)
 
 
 def _scan_in_container(root: Path, log: Path) -> subprocess.CompletedProcess[str]:
-    path = _fake(root.parent / "bin", "docker", f"#!{sys.executable}\n{FAKE_DOCKER}")
-    return _scan(root, log, "--container", path=path)
+    fakes = _fake(root.parent / "bin", "docker", sys.executable, FAKE_DOCKER)
+    return _scan(root, log, "--container", fakes=fakes)
 
 
 def _docker_call(root: Path) -> Any:
