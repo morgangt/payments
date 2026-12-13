@@ -122,6 +122,10 @@ class _Base(BaseSettings):
 
 class ApiSettings(_Base):
     db_user: str = "payments_api"
+    # Loopback unless told otherwise; the container sets API_HOST=0.0.0.0 and the host
+    # publishes only 127.0.0.1:8000 (spec §8.1).
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=8000, ge=1, le=65535)
 
     def load_api_key(self) -> SecretStr:
         return read_secret(self.secrets_dir, "api_key")
