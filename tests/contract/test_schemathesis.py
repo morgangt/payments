@@ -6,7 +6,7 @@ import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid7
 
 import httpx
 import jsonschema
@@ -82,9 +82,18 @@ def _seed(key: str, **changes: Any) -> str:
 _NOW = datetime(2026, 12, 11, 12, 0, 1, 250000, tzinfo=UTC)
 STATES: dict[str, dict[str, Any]] = {
     "pending": {},
+    "succeeded-retry": {
+        "status": PaymentStatus.SUCCEEDED,
+        "processed_at": _NOW,
+        "event_id": uuid7(),
+        "webhook_status": WebhookStatus.RETRY,
+        "webhook_attempts": 1,
+        "next_attempt_at": _NOW,
+    },
     "succeeded-delivered": {
         "status": PaymentStatus.SUCCEEDED,
         "processed_at": _NOW,
+        "event_id": uuid7(),
         "webhook_status": WebhookStatus.DELIVERED,
         "webhook_attempts": 1,
         "delivered_at": _NOW,
@@ -93,6 +102,7 @@ STATES: dict[str, dict[str, Any]] = {
         "status": PaymentStatus.FAILED,
         "failure_code": FailureCode.PROCESSING_EXHAUSTED,
         "processed_at": _NOW,
+        "event_id": uuid7(),
         "webhook_status": WebhookStatus.DEAD_LETTER,
         "webhook_attempts": 3,
     },

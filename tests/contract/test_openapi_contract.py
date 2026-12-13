@@ -78,3 +78,47 @@ def test_docs_endpoints_are_not_routed() -> None:
     app, _ = build()
     paths = {getattr(route, "path", None) for route in app.app.routes}  # type: ignore[attr-defined]
     assert not paths & {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d["components"]["schemas"]["Payment"]["properties"]["payment_id"].update(
+            maxLength=5
+        ),
+        lambda d: d["components"]["schemas"]["Payment"]["properties"]["webhook"].update(
+            default=None
+        ),
+        lambda d: d["components"]["schemas"]["Amount"].update(multipleOf=0.01),
+        lambda d: d["components"]["schemas"]["Problem"]["properties"]["errors"].update(minItems=1),
+        lambda d: d.update(jsonSchemaDialect="https://example.com/dialect"),
+        lambda d: d["paths"]["/api/v1/payments/{payment_id}"].update(
+            parameters=[
+                {"name": "X-Extra", "in": "header", "required": True, "schema": {"type": "string"}}
+            ]
+        ),
+    ],
+)
+def test_normalizer_sees_real_differences(
+    contract: dict[str, Any], generated: dict[str, Any], mutate: Any
+) -> None:
+    import copy
+
+    mutated = copy.deepcopy(contract)
+    mutate(mutated)
+    assert normalize(mutated) != normalize(generated)
+
+
+def test_normalizer_rejects_unknown_keys(contract: dict[str, Any]) -> None:
+    import copy
+
+    from tests.contract.openapi_norm import UnknownKeyError
+
+    for mutate in (
+        lambda d: d["components"]["schemas"]["Amount"].update({"x-strict": True}),
+        lambda d: d["paths"]["/api/v1/payments"]["post"]["parameters"][0].update(required=False),
+    ):
+        mutated = copy.deepcopy(contract)
+        mutate(mutated)
+        with pytest.raises(UnknownKeyError):
+            normalize(mutated)

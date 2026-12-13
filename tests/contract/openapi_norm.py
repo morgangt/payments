@@ -93,7 +93,18 @@ class Normalizer:
                 raise ValueError("ref cycle")
         return node
 
+    def reference(self, node: Any, where: str) -> Any:
+        """Resolve a Reference Object, which may only carry annotations next to ``$ref``."""
+        if isinstance(node, dict) and "$ref" in node:
+            _check(node, frozenset(), f"{where} reference")
+        return self.resolve(node)
+
     def schema(self, node: Any) -> Any:
+        if isinstance(node, dict) and "$ref" in node:
+            siblings = {k: v for k, v in node.items() if k != "$ref" and k not in _ANNOTATIONS}
+            if siblings:
+                # JSON Schema 2020-12: keywords next to $ref apply together with the target.
+                return self.schema({"allOf": [{"$ref": node["$ref"]}, siblings]})
         node = self.resolve(node)
         if isinstance(node, bool):
             return node
@@ -120,7 +131,7 @@ class Normalizer:
         return out
 
     def parameter(self, node: Any) -> dict[str, Any]:
-        node = self.resolve(node)
+        node = self.reference(node, "parameter")
         known = frozenset(
             {
                 "name",
@@ -156,7 +167,7 @@ class Normalizer:
         return out
 
     def header(self, node: Any) -> dict[str, Any]:
-        node = self.resolve(node)
+        node = self.reference(node, "header")
         known = frozenset(
             {"required", "schema", "deprecated", "style", "explode", "example", "examples"}
         )
@@ -240,6 +251,7 @@ class Normalizer:
             },
             "paths": {path: self.path_item(item) for path, item in self.doc["paths"].items()},
             "webhooks": self.doc.get("webhooks"),
+            "jsonSchemaDialect": self.doc.get("jsonSchemaDialect"),
         }
 
 
