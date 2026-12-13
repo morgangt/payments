@@ -4,8 +4,9 @@
 * no coverage pragmas and no exclusions in the coverage configuration;
 * no automatic re-run of failed tests, ``xfail`` would be strict anyway, markers are strict.
 
-The checks read the syntax tree and the comment tokens, not raw text, so the names quoted in
-this file do not trip them.
+The checks read the syntax tree and the comment tokens, so the names quoted in this file do
+not trip them. The one exception is the code coverage measures: coverage matches its pragma
+patterns against raw lines, a string included, so those files are read the same way.
 """
 
 from __future__ import annotations
@@ -97,14 +98,30 @@ def hiding_names(tree: ast.AST) -> list[tuple[int, str]]:
     return sorted(found)
 
 
-def pragmas(source: str) -> list[int]:
+def _pragma(text: str) -> bool:
+    return any(pattern.search(text) for pattern in PRAGMAS)
+
+
+def pragmas(source: str, *, measured: bool) -> list[int]:
+    """Lines carrying a coverage pragma.
+
+    In a ``measured`` file (under the coverage source) every raw line counts, exactly as
+    coverage reads it: ``y = "# pragma: no cover"`` excludes its line too. Elsewhere only
+    comments count, so tests may quote the pragmas in strings.
+    """
+    if measured:
+        return [number for number, line in enumerate(source.split("\n"), 1) if _pragma(line)]
     tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     return [
         token.start[0]
         for token in tokens
-        if token.type == tokenize.COMMENT
-        and any(pattern.search(token.string) for pattern in PRAGMAS)
+        if token.type == tokenize.COMMENT and _pragma(token.string)
     ]
+
+
+def is_measured(path: Path) -> bool:
+    sources = pyproject()["tool"]["coverage"]["run"]["source"]
+    return any(path.is_relative_to(ROOT / source) for source in sources)
 
 
 def pyproject() -> dict[str, Any]:
@@ -123,13 +140,15 @@ def test_no_skip_or_xfail_anywhere() -> None:
 
 
 def test_no_coverage_pragmas_anywhere() -> None:
+    files = python_files()
     found = [
         f"{relative(path)}:{line}"
-        for path in python_files()
-        for line in pragmas(path.read_text(encoding="utf-8"))
+        for path in files
+        for line in pragmas(path.read_text(encoding="utf-8"), measured=is_measured(path))
     ]
 
     assert found == []
+    assert len([path for path in files if is_measured(path)]) > 30
 
 
 def test_no_test_is_hidden_from_collection() -> None:
@@ -217,15 +236,47 @@ def test_skip_scanner(source: str, expected: list[tuple[int, str]]) -> None:
         "# x = 1  # pragma: no cover",
     ],
 )
-def test_pragma_scanner_matches_every_spelling_coverage_accepts(comment: str) -> None:
-    assert pragmas(f"x = 1\nif x:  {comment}\n    y = 2\n") == [2]
+@pytest.mark.parametrize("measured", [True, False])
+def test_pragma_scanner_matches_every_spelling_coverage_accepts(
+    comment: str, measured: bool
+) -> None:
+    assert pragmas(f"x = 1\nif x:  {comment}\n    y = 2\n", measured=measured) == [2]
 
 
-def test_pragma_scanner_ignores_strings_and_other_pragmas() -> None:
-    source = "y = 'pragma: no cover'\n# a pragma for something else\nz = 1  # pragma: no mutate\n"
+@pytest.mark.parametrize(
+    "line",
+    [
+        'y = "# pragma: no cover"',
+        'f"{x}#pragma no cover"',
+        'def g(): "# pragma: no cover"; return 1',
+        "z = '#PRAGMA NO BRANCH'",
+    ],
+)
+def test_measured_code_is_read_like_coverage_reads_it(line: str) -> None:
+    source = f"x = 1\n{line}\n"
 
-    assert pragmas(source) == []
+    # Coverage excludes these lines although the pragma sits in a string.
+    assert pragmas(source, measured=True) == [2]
+    # Tests are not measured and may quote it.
+    assert pragmas(source, measured=False) == []
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_pragma_scanner_ignores_other_pragmas(measured: bool) -> None:
+    source = (
+        "y = 'pragma: no cover'\n"  # no "#": coverage does not match it either
+        "# a pragma for something else\n"
+        "z = 1  # pragma: no mutate\n"
+    )
+
+    assert pragmas(source, measured=measured) == []
     assert len(PRAGMAS) == 2  # coverage still ships both patterns
+
+
+def test_only_the_coverage_source_is_measured() -> None:
+    assert is_measured(ROOT / "src" / "payments" / "observability.py")
+    assert not is_measured(Path(__file__).resolve())
+    assert not is_measured(ROOT / "mock" / "webhook_mock" / "app.py")
 
 
 @pytest.mark.parametrize(

@@ -71,6 +71,25 @@ def test_a_skip_fails_the_session(exitstatus: pytest.ExitCode, expected: pytest.
 
 
 @pytest.mark.usefixtures("isolated")
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [("skipped", ["tests/t_mod.py (collect): skipped"]), ("passed", []), ("failed", [])],
+)
+def test_a_module_skipped_at_collection_fails_the_session(
+    outcome: Literal["passed", "failed", "skipped"], expected: list[str]
+) -> None:
+    longrepr = ("tests/t_mod.py", 3, "Skipped: later") if outcome == "skipped" else None
+    report = pytest.CollectReport("tests/t_mod.py", outcome, longrepr, [])
+    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
+
+    noskip.pytest_collectreport(report)
+    noskip.pytest_sessionfinish(cast(pytest.Session, session), pytest.ExitCode.OK)
+
+    assert noskip.offences() == expected
+    assert session.exitstatus == (pytest.ExitCode.TESTS_FAILED if expected else pytest.ExitCode.OK)
+
+
+@pytest.mark.usefixtures("isolated")
 def test_a_clean_run_keeps_its_status() -> None:
     noskip.pytest_runtest_logreport(_report("passed"))
     session = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
