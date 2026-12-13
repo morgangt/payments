@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import secrets
+import signal
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid7
 
@@ -25,6 +29,8 @@ from tests.api_support import post as _post
 API_KEY = secrets.token_hex(32)
 AUTH = {"X-API-Key": API_KEY}
 HEADERS = {**AUTH, "Content-Type": "application/json"}
+LOOPBACK = "127.0.0.1"
+START_DEADLINE_SECONDS = 20.0
 
 
 async def post(
@@ -197,3 +203,48 @@ def db_events(records: list[Any], action: str = "db.unavailable") -> list[dict[s
         for record in records
         if record.getMessage() == action and isinstance(getattr(record, "fields", None), dict)
     ]
+
+
+def free_port(host: str = LOOPBACK) -> int:
+    """A port nobody listens on right now, for the process the test starts next."""
+    with socket.socket() as sock:
+        sock.bind((host, 0))
+        port: int = sock.getsockname()[1]
+        return port
+
+
+def log_tail(log: Path) -> str:
+    return log.read_text(errors="replace")[-2000:]
+
+
+async def wait_live(
+    base_url: str, process: asyncio.subprocess.Process, log: Path | None = None
+) -> None:
+    """Poll ``/health/live`` until the API answers 200; fail if the process exits first."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + START_DEADLINE_SECONDS
+    async with httpx.AsyncClient(base_url=base_url) as c:
+        while True:
+            exited = log_tail(log) if log is not None else "the API process exited during start"
+            assert process.returncode is None, exited
+            with contextlib.suppress(httpx.TransportError):  # not listening yet
+                if (await c.get("/health/live", headers=AUTH)).status_code == 200:
+                    return
+            assert loop.time() < deadline, "the API did not start"
+            await asyncio.sleep(0.1)
+
+
+async def stop_process(process: asyncio.subprocess.Process, deadline_seconds: float) -> None:
+    """SIGTERM and wait; a process still running at the deadline is killed and reaped.
+
+    The test then fails on the hang instead of leaving the process behind with its port and
+    database sessions, where it would disturb every test after it.
+    """
+    if process.returncode is None:
+        process.send_signal(signal.SIGTERM)
+    try:
+        await asyncio.wait_for(process.wait(), deadline_seconds)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        raise AssertionError(f"still running {deadline_seconds} s after SIGTERM") from None
