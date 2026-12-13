@@ -32,8 +32,10 @@ Wiring of the real components (``worker/main.py``)::
     supervisor.add("heartbeat", heartbeat.run, stop=heartbeat.stop)
     supervisor.on_close("broker", broker.stop)  # after every component has ended
 
-Any component that raises or returns on its own triggers the same full shutdown: a worker
-without its subscriber or its Publisher must not look alive. The exit code is
+Any end of a component the supervisor did not ask for — a return, an exception, or a
+cancellation it did not issue — is a crash: logged by class name only, it triggers the same
+full shutdown (``TaskGroup`` alone would not, a child ending cancelled does not fail the
+group). A worker without its subscriber or its Publisher must not look alive. The exit code is
 :attr:`ExitCode.OK` after a requested stop and :attr:`ExitCode.FAILED` when a component
 failed; ``restart: unless-stopped`` then starts a fresh process.
 """
@@ -113,6 +115,7 @@ class Supervisor:
         self._stop_requested = asyncio.Event()
         self._force = asyncio.Event()
         self._stoppers: set[asyncio.Task[None]] = set()
+        self._cancelled: set[asyncio.Task[None]] = set()
         self._stopping = False
         self._failed = False
 
@@ -196,43 +199,61 @@ class Supervisor:
         return code
 
     def _settle(self, task: asyncio.Task[None], component: _Component) -> None:
-        """Log how a component ended; anything but a requested stop is a failure."""
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            self._log.info("worker.component_cancelled", component=component.name)
-        except Exception:  # noqa: BLE001 - any failure of a component stops the worker
-            self._failed = True
-            self._log.error("worker.component_failed", exc=True, component=component.name)
-        else:
-            if self._stopping:
-                self._log.info("worker.component_stopped", component=component.name)
+        """Log how a component ended; any end the supervisor did not ask for is a crash.
+
+        A normal return, an exception and a cancellation the supervisor did not issue are
+        treated alike: logged by class name only, the worker shuts down and exits non-zero.
+        """
+        if task.cancelled():
+            if task in self._cancelled:
+                self._log.info("worker.component_cancelled", component=component.name)
             else:
-                self._failed = True
-                self._log.error(
-                    "worker.component_exited", component=component.name, reason="returned"
-                )
+                self._crashed(component, "cancelled", "CancelledError")
+            return
+        error = task.exception()
+        if error is not None:
+            self._crashed(component, "raised", type(error).__name__)
+        elif self._stopping:
+            self._log.info("worker.component_stopped", component=component.name)
+        else:
+            self._crashed(component, "returned", None)
+
+    def _crashed(self, component: _Component, reason: str, error_code: str | None) -> None:
+        self._failed = True
+        fields: dict[str, Any] = {"component": component.name, "reason": reason}
+        if error_code is not None:
+            fields["error_code"] = error_code
+        self._log.error("worker.component_failed", **fields)
+
+    def _cancel_task(self, task: asyncio.Task[None]) -> None:
+        """Cancel on the supervisor's own initiative; such an end is not a crash."""
+        self._cancelled.add(task)
+        task.cancel()
 
     async def _stop_one(self, component: _Component, stop: Stop, task: asyncio.Task[None]) -> None:
         try:
             result = stop()
             if inspect.isawaitable(result):
                 await result
-        except Exception:  # noqa: BLE001 - reported, then the component is cancelled
+        except Exception as exc:  # noqa: BLE001 - reported, then the component is cancelled
             # No graceful path left for this one: cancel it instead of waiting for the deadline.
             self._failed = True
-            self._log.error("worker.component_stop_failed", exc=True, component=component.name)
-            task.cancel()
+            self._log.error(
+                "worker.component_stop_failed",
+                component=component.name,
+                error_code=type(exc).__name__,
+            )
+            self._cancel_task(task)
             return
         if component.cancel_after_stop:
-            task.cancel()
+            self._cancel_task(task)
 
     async def _drain(self, running: dict[asyncio.Task[None], _Component]) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.shutdown_seconds
         for task, component in running.items():
             if component.stop is None:
-                task.cancel()
+                self._cancel_task(task)
             else:
                 stopper = self._stop_one(component, component.stop, task)
                 self._stoppers.add(asyncio.create_task(stopper))
@@ -262,7 +283,7 @@ class Supervisor:
         for name in late:
             self._log.warning("worker.shutdown_deadline", component=name)
         for task in waiting:
-            task.cancel()
+            self._cancel_task(task)
         done, pending = await asyncio.wait(waiting, timeout=self.cancel_seconds)
         for task in done:
             if task in running:

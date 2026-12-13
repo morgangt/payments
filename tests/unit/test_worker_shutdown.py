@@ -269,8 +269,13 @@ async def test_crashed_component_stops_the_whole_worker(caplog: pytest.LogCaptur
     assert journal == ["publisher.stop", "publisher.ack", "close.broker"]
     failed = [r for r in caplog.records if r.getMessage() == "worker.component_failed"]
     assert len(failed) == 1
-    assert failed[0].exc_info is not None
-    assert getattr(failed[0], "fields", {}) == {"component": "subscriber"}
+    assert getattr(failed[0], "fields", {}) == {
+        "component": "subscriber",
+        "reason": "raised",
+        "error_code": "RuntimeError",
+    }
+    assert not failed[0].exc_info  # the class name only
+    assert "secret" not in caplog.text
     logged = actions(caplog)
     assert ("worker.shutdown_on_failure", {"reason": "component_failed"}) in logged
     assert logged[-1] == ("worker.stopped", {"exit_code": 1})
@@ -287,9 +292,66 @@ async def test_component_that_returns_on_its_own_is_a_failure(
     supervisor.add("subscriber", subscriber.run, stop=subscriber.stop)
     assert await supervisor.run() is ExitCode.FAILED
     assert journal == ["subscriber.stop", "subscriber.ack"]
-    assert ("worker.component_exited", {"component": "publisher", "reason": "returned"}) in (
+    assert ("worker.component_failed", {"component": "publisher", "reason": "returned"}) in (
         actions(caplog)
     )
+
+
+async def test_component_cancelled_by_someone_else_is_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    journal: list[str] = []
+
+    async def cancelled_from_inside() -> None:
+        raise asyncio.CancelledError  # e.g. a library cancelling its own task
+
+    subscriber = Fake("subscriber", journal)
+    supervisor = Supervisor(5)
+    supervisor.add("publisher", cancelled_from_inside)
+    supervisor.add("subscriber", subscriber.run, stop=subscriber.stop)
+    assert await supervisor.run() is ExitCode.FAILED
+    assert journal == ["subscriber.stop", "subscriber.ack"]
+    logged = actions(caplog)
+    assert (
+        "worker.component_failed",
+        {"component": "publisher", "reason": "cancelled", "error_code": "CancelledError"},
+    ) in logged
+    assert ("worker.shutdown_on_failure", {"reason": "component_failed"}) in logged
+    assert logged[-1] == ("worker.stopped", {"exit_code": 1})
+
+
+async def test_foreign_cancellation_while_draining_is_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    journal: list[str] = []
+    victim = Fake("subscriber", journal, drain=60)
+    supervisor = Supervisor(20)
+    supervisor.add("subscriber", victim.run, stop=victim.stop)
+    task = asyncio.create_task(supervisor.run())
+    await started(victim)
+    (component,) = [t for t in asyncio.all_tasks() if t.get_name() == "subscriber"]
+    supervisor.request_stop()
+    await asyncio.sleep(0.02)
+    component.cancel()  # not the supervisor's doing
+    assert await task is ExitCode.FAILED
+    assert (
+        "worker.component_failed",
+        {"component": "subscriber", "reason": "cancelled", "error_code": "CancelledError"},
+    ) in actions(caplog)
+
+
+async def test_cancellation_by_the_supervisor_is_not_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    journal: list[str] = []
+    listen = Fake("listen", journal)
+    supervisor = Supervisor(5)
+    supervisor.add("listen", listen.run)  # stopped by cancellation
+    task = asyncio.create_task(supervisor.run())
+    await started(listen)
+    supervisor.request_stop()
+    assert await task is ExitCode.OK
+    assert ("worker.component_cancelled", {"component": "listen"}) in actions(caplog)
 
 
 async def test_signal_after_a_failure_does_not_wait() -> None:
@@ -323,7 +385,10 @@ async def test_failure_while_draining(caplog: pytest.LogCaptureFixture) -> None:
     await started(failing)
     supervisor.request_stop()
     assert await task is ExitCode.FAILED
-    assert ("worker.component_failed", {"component": "subscriber"}) in actions(caplog)
+    assert (
+        "worker.component_failed",
+        {"component": "subscriber", "reason": "raised", "error_code": "RuntimeError"},
+    ) in actions(caplog)
 
 
 async def test_failing_stop_cancels_the_component(caplog: pytest.LogCaptureFixture) -> None:
@@ -338,7 +403,10 @@ async def test_failing_stop_cancels_the_component(caplog: pytest.LogCaptureFixtu
     assert await task is ExitCode.FAILED
     assert time.monotonic() - began < 1  # not the 20 s deadline
     assert journal == ["subscriber.stop", "subscriber.cancelled"]
-    assert ("worker.component_stop_failed", {"component": "subscriber"}) in actions(caplog)
+    assert (
+        "worker.component_stop_failed",
+        {"component": "subscriber", "error_code": "RuntimeError"},
+    ) in actions(caplog)
 
 
 async def test_component_ignoring_cancellation_is_abandoned(
@@ -544,4 +612,7 @@ async def test_failing_synchronous_stop(caplog: pytest.LogCaptureFixture) -> Non
     supervisor.request_stop()
     assert await task is ExitCode.FAILED
     assert journal == ["subscriber.cancelled"]
-    assert ("worker.component_stop_failed", {"component": "subscriber"}) in actions(caplog)
+    assert (
+        "worker.component_stop_failed",
+        {"component": "subscriber", "error_code": "RuntimeError"},
+    ) in actions(caplog)

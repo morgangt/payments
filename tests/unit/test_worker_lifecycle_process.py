@@ -144,6 +144,7 @@ async def test_crash_stops_the_process_with_an_error_code(tmp_path: Path) -> Non
     assert worker.events == ["delivered m1", "inflight m1", "closed unacked=m1"]
     failed = next(e for e in worker.logs if e["action"] == "worker.component_failed")
     assert failed["component"] == "subscriber"
-    assert failed["error_type"] == "RuntimeError"
+    assert failed["error_code"] == "RuntimeError"
+    assert "error_type" not in failed  # the class name only, no frames
     assert "handler bug" not in json.dumps(worker.logs)  # exception texts stay out of logs
     assert not heartbeat.exists()
