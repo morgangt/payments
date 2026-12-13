@@ -97,6 +97,7 @@ class PublishFailure(StrEnum):
 
     NACK = "publish_nack"
     RETURNED = "publish_returned"
+    NO_EXCHANGE = "publish_no_exchange"
     TIMEOUT = "publish_timeout"
     UNCONFIRMED = "publish_unconfirmed"
     BROKER_UNAVAILABLE = "broker_unavailable"
@@ -275,6 +276,11 @@ class OutboxStore:
         self._lease_seconds = lease_seconds
         self._jitter_ms = jitter_ms
         self._log = logger
+
+    @property
+    def lease_seconds(self) -> int:
+        """``OUTBOX_LEASE_SECONDS``: how long a claimed row stays ours."""
+        return self._lease_seconds
 
     async def _transaction[T](self, work: Callable[[AsyncConnection], Awaitable[T]]) -> T:
         try:
