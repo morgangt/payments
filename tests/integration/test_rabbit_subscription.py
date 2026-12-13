@@ -243,3 +243,62 @@ async def test_subscription_requires_declared_queue(
             await broker.start()
     finally:
         await broker.stop()
+
+
+async def test_subscription_ready_follows_the_consumer_and_its_channel(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """The heartbeat probe of the subscriber (spec §8.1): consumer registered, channel open."""
+    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    subscription = rabbit.subscribe_work_queue(broker, Recorder())
+    assert not rabbit.subscription_ready(subscription)
+    await broker.start()
+    try:
+        assert rabbit.subscription_ready(subscription)
+
+        await subscription.stop()  # a pause of the subscriber: basic.cancel
+        assert not rabbit.subscription_ready(subscription)
+        await subscription.start()
+        assert rabbit.subscription_ready(subscription)
+
+        rabbit_server.close_connections(vhost)
+        await _eventually(lambda: not rabbit.subscription_ready(subscription))
+        # aio-pika restores the channel and the consumer by itself.
+        await _eventually(lambda: rabbit.subscription_ready(subscription), seconds=30)
+        await _eventually(lambda: rabbit_server.queues(vhost)["payments.new"]["consumers"] == 1)
+    finally:
+        await broker.stop()
+    assert not rabbit.subscription_ready(subscription)
+
+
+async def test_stop_broker_does_not_wait_for_a_handler_again(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """The broker closer: a handler that outlived the drain is not waited for again, and the
+    delivery it holds goes back to the queue as soon as the connection closes (§6.1)."""
+    release = asyncio.Event()
+
+    async def hang(_message: RabbitMessage) -> None:
+        await release.wait()
+
+    recorder = Recorder(action=hang)
+    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    rabbit.subscribe_work_queue(broker, recorder)
+    await broker.start()
+    try:
+        await _send(topology, b"held")
+        await recorder.wait(1)
+        started = time.monotonic()
+        await rabbit.stop_broker(broker, 0.1)
+        elapsed = time.monotonic() - started
+        await _eventually(lambda: _counts(rabbit_server, vhost) == (1, 0))
+    finally:
+        release.set()
+    assert elapsed < 2
+    assert worker_settings.shutdown_seconds > 2  # the graceful timeout it replaced

@@ -635,3 +635,63 @@ def test_error_codes_fit_the_outbox_column() -> None:
     for code in PublishErrorCode:
         assert len(code.value) <= 64
         assert code.value.replace("_", "").isalnum()
+
+
+# --- subscription readiness and the broker closer (spec §8.1, §6.1) -----------------------
+
+
+class _ReadyChannel:
+    def __init__(self, closed: bool) -> None:
+        self.is_closed = closed
+
+
+class _ReadyQueue:
+    def __init__(self, closed: bool) -> None:
+        self.channel = _ReadyChannel(closed)
+
+
+async def _noop(_message: RabbitMessage) -> None:
+    return None
+
+
+def _subscription(
+    *, running: bool = True, queue: bool = True, tag: bool = True, closed: bool = False
+) -> Any:
+    broker = RabbitBroker("amqp://localhost/")
+    subscription: Any = rabbit.subscribe_work_queue(broker, _noop)
+    subscription.running = running
+    subscription._queue_obj = _ReadyQueue(closed) if queue else None
+    subscription._consumer_tag = "ctag" if tag else None
+    return subscription
+
+
+def test_subscription_is_ready_with_a_consumer_on_an_open_channel() -> None:
+    assert rabbit.subscription_ready(_subscription())
+
+
+@pytest.mark.parametrize(
+    "state",
+    [{"running": False}, {"queue": False}, {"tag": False}, {"closed": True}],
+    ids=["stopped", "not_started", "no_consumer", "channel_closed"],
+)
+def test_subscription_is_not_ready(state: dict[str, bool]) -> None:
+    assert not rabbit.subscription_ready(_subscription(**state))
+
+
+def test_new_subscription_is_not_ready() -> None:
+    broker = RabbitBroker("amqp://localhost/")
+    assert not rabbit.subscription_ready(rabbit.subscribe_work_queue(broker, _noop))
+
+
+async def test_stop_broker_shortens_the_graceful_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = WorkerSettings()
+    broker = rabbit.create_broker(settings, SecretStr("x" * 64))
+    assert broker.config.broker_config.graceful_timeout == settings.shutdown_seconds
+    seen: list[float | None] = []
+
+    async def stop() -> None:
+        seen.append(broker.config.broker_config.graceful_timeout)
+
+    monkeypatch.setattr(broker, "stop", stop)
+    await rabbit.stop_broker(broker, 0.1)
+    assert seen == [0.1]
