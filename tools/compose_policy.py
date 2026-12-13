@@ -264,7 +264,6 @@ OUR_CODE: Final = frozenset({"migrate", "api", "consumer", "webhook-mock", "smok
 TMPFS: Final[Mapping[str, frozenset[str]]] = {
     "postgres": frozenset({TMP, "/var/run/postgresql"}),
     "rabbitmq": frozenset({TMP, "/run/rabbitmq-init"}),
-    "qa": frozenset({TMP, "/app/mutants"}),
 }
 # Networks of each stack and what `internal` may be: data, delivery and ingress a literal true,
 # egress true or the EGRESS_INTERNAL interpolation defaulting to true, edge never internal.

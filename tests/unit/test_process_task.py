@@ -520,3 +520,106 @@ def test_event_needs_a_final_outcome(status: PaymentStatus, failure_code: Failur
     )
     with pytest.raises(InvalidTransition, match="final outcome"):
         payment.event()
+
+
+# --- what the handler logs (§8.4: action, reason and ids, never the body) ----------------
+
+
+def logged(buffer: io.StringIO) -> list[dict[str, Any]]:
+    """Log entries without the fields that change on every run."""
+    return [
+        {k: v for k, v in entry.items() if k not in {"ts", "service", "logger"}}
+        for entry in entries(buffer)
+    ]
+
+
+def _process_envelope(attempt: int = 2) -> PaymentProcessEnvelope:
+    envelope = build_envelope(
+        kind=TaskKind.PAYMENT_PROCESS,
+        message_id=str(uuid7()),
+        payment_id=str(uuid7()),
+        attempt=attempt,
+    )
+    assert isinstance(envelope, PaymentProcessEnvelope)
+    return envelope
+
+
+def _task_fields(envelope: PaymentProcessEnvelope) -> dict[str, Any]:
+    return {
+        "message_id": envelope.message_id,
+        "payment_id": envelope.payment_id,
+        "kind": "payment.process",
+        "attempt": envelope.attempt,
+    }
+
+
+@pytest.mark.parametrize(
+    "reason", [QuarantineReason.INCONSISTENT_STATE, QuarantineReason.UNKNOWN_MESSAGE]
+)
+def test_settled_quarantine_is_logged_with_the_task(
+    stream: io.StringIO, reason: QuarantineReason
+) -> None:
+    envelope = _process_envelope()
+    settle(reason, envelope, "0" * 64)
+    assert logged(stream) == [
+        {"level": "ERROR", "action": "task.quarantined", "reason": reason.value}
+        | _task_fields(envelope)
+    ]
+
+
+@pytest.mark.parametrize("verdict", [TaskVerdict.ALREADY_HANDLED, TaskVerdict.STALE])
+def test_settled_duplicate_is_logged_with_the_task(
+    stream: io.StringIO, verdict: TaskVerdict
+) -> None:
+    envelope = _process_envelope()
+    outcome = settle(verdict, envelope, "0" * 64)
+    assert outcome == TaskOutcome(Disposition.ACK, verdict.value, UUID(envelope.message_id))
+    assert logged(stream) == [
+        {"level": "INFO", "action": "task.duplicate", "reason": verdict.value}
+        | _task_fields(envelope)
+    ]
+
+
+def test_settle_names_the_refused_verdict_exactly() -> None:
+    with pytest.raises(ValueError, match=r"^a task that may proceed is not settled$"):
+        settle(TaskVerdict.PROCEED, _process_envelope(), "0" * 64)
+
+
+async def test_rejected_properties_log_only_the_reason(worker: Worker, stream: io.StringIO) -> None:
+    row = worker.storage.add_payment()
+    await worker.handle(replace(message_for(row), type="webhook.send"))
+    assert logged(stream) == [
+        {"level": "ERROR", "action": "task.quarantined", "reason": "invalid_envelope"}
+    ]
+
+
+async def test_storage_outage_is_logged_with_the_message_id(
+    worker: Worker, stream: io.StringIO
+) -> None:
+    row = worker.storage.add_payment()
+    worker.storage.unavailable = True
+    await worker.run(row)
+    assert logged(stream) == [
+        {
+            "level": "WARNING",
+            "action": "task.storage_unavailable",
+            "message_id": str(row.message_id),
+        }
+    ]
+
+
+async def test_handler_error_outcome_and_log_name_the_message(
+    worker: Worker, stream: io.StringIO
+) -> None:
+    row = worker.storage.add_payment()
+    worker.gateway.error = RuntimeError("boom")
+    outcome = await worker.run(row)
+    assert (outcome.reason, outcome.message_id) == ("handler_error", row.message_id)
+    [entry] = [e for e in logged(stream) if e["action"] == "task.handler_error"]
+    assert entry.pop("frames")  # exc=True: where it failed, never the message
+    assert entry == {
+        "level": "ERROR",
+        "action": "task.handler_error",
+        "message_id": str(row.message_id),
+        "error_type": "RuntimeError",
+    }

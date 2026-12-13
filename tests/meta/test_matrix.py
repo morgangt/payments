@@ -110,6 +110,23 @@ def test_tests_cite_only_literal_ids_from_the_matrix() -> None:
     assert cited > 400  # the scan sees the suite, not an empty directory
 
 
+# IDs a qa step records from its own verdict, never a test: a test citing one would pass it in
+# a run where the step was blocked or skipped.
+STEP_OWNED: Final = {"QA-05": "the mutation gate (payments.tools.mutation_gate gate --cases)"}
+
+
+def test_step_owned_ids_are_cited_by_no_test() -> None:
+    known = {case["id"] for case in matrix()["cases"]}
+    assert set(STEP_OWNED) <= known
+    citing = [
+        f"{relative(path)}:{line}: {value}"
+        for path in python_files("tests")
+        for line, value in cited_ids(path)
+        if value in STEP_OWNED
+    ]
+    assert citing == []
+
+
 def test_scan_finds_bad_citations(tmp_path: Path) -> None:
     sample = tmp_path / "test_sample.py"
     sample.write_text(

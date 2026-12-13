@@ -1,0 +1,90 @@
+# Named mutants of the mutation gate (test plan §9.4, §9.5; QA-05), read by
+# payments.tools.mutation_gate. mutmut itself is configured in pyproject.toml [tool.mutmut].
+#
+# Each mutant replaces `original`, which must occur exactly once in `file`, with `mutated` in a
+# copy of the project. It is killed when every test in `detected_by` fails on the copy and passes
+# without the mutant; these are the tests the README cites. `mutation_gate named --full` runs the
+# whole `qa unit` suite against each mutant and lists every test that detects it.
+# Snippets are TOML literal strings: the newline right after the opening ''' is dropped.
+
+[[named]]
+id = "no-request-hash-check"
+title = "the request hash check is deleted: a replay with another body reuses the payment"
+file = "src/payments/application/create_payment.py"
+original = '''
+        if not hmac.compare_digest(match.request_hash, digest):
+            raise IdempotencyConflict
+'''
+mutated = ""
+detected_by = [
+    "tests/unit/test_create_payment.py::test_lost_race_with_other_request_is_a_conflict",
+    "tests/contract/test_api.py::TestIdempotency::test_conflict[change0]",
+    "tests/contract/test_api.py::TestIdempotency::test_conflict[change4]",
+]
+
+[[named]]
+id = "final-status-transition"
+title = "a final payment status accepts another process outcome"
+file = "src/payments/domain/transitions.py"
+original = '''
+    if state.status is not PaymentStatus.PENDING:
+        raise InvalidTransition("payment outcome is immutable")
+'''
+mutated = ""
+detected_by = [
+    "tests/unit/test_transitions.py::test_final_outcome_is_immutable[succeeded]",
+    "tests/unit/test_transitions.py::test_final_outcome_is_immutable[declined]",
+    "tests/unit/test_transitions.py::test_final_outcome_is_immutable[transient_error]",
+    "tests/property/test_transitions_props.py::test_terminal_outcome_never_changes",
+]
+
+[[named]]
+id = "http-500-is-success"
+title = "HTTP 500 from the receiver counts as a delivered webhook"
+file = "src/payments/adapters/http_transport.py"
+original = '''
+    if 200 <= status_code <= 299:
+'''
+mutated = '''
+    if 200 <= status_code <= 299 or status_code == 500:
+'''
+detected_by = [
+    "tests/unit/test_http_transport.py::test_status_classification[500-http_5xx]",
+    "tests/unit/test_http_transport_local.py::test_error_statuses_are_classified[500-http_5xx]",
+    "tests/unit/test_send_webhook.py::test_non_2xx_schedules_a_delayed_retry[500-http_5xx]",
+]
+
+[[named]]
+id = "fourth-attempt"
+title = "a stage gets a fourth attempt instead of the dead-letter queue"
+file = "src/payments/domain/retry.py"
+original = '''
+    if attempt >= MAX_ATTEMPTS:
+'''
+mutated = '''
+    if attempt > MAX_ATTEMPTS:
+'''
+detected_by = [
+    "tests/unit/test_retry.py::test_stage_schedule_is_2_then_4_then_dlq",
+    "tests/unit/test_transitions.py::test_transient_errors_schedule_2_and_4_seconds_then_dead",
+    "tests/unit/test_transitions.py::test_delivery_retries_then_dead_letter",
+    "tests/unit/test_process_payment.py::test_three_technical_errors_exhaust_the_stage",
+    "tests/unit/test_send_webhook.py::test_three_failures_end_in_one_dead_letter",
+    "tests/property/test_worker_props.py::test_attempts_never_exceed_the_budget",
+]
+
+[[named]]
+id = "basic-return-ignored"
+title = "basic.return is ignored: an unroutable publish counts as published"
+file = "src/payments/adapters/rabbit.py"
+original = '''
+            except PublishError:
+                raise PublishFailed(PublishErrorCode.RETURNED) from None
+'''
+mutated = '''
+            except PublishError:
+                return
+'''
+detected_by = [
+    "tests/unit/test_rabbit.py::test_every_other_outcome_is_a_failure[outcome0-amqp_returned]",
+]

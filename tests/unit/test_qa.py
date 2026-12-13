@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from _pytest.config import get_config
 
-from payments.tools import qa, run_report
+from payments.tools import cases_report, mutation_gate, qa, run_report
 from payments.tools.qa import (
     BLOCKED,
     COMMANDS,
@@ -164,7 +164,8 @@ def test_check_runs_every_static_step(root: Path, env: dict[str, str]) -> None:
     assert argvs[6][:5] == (py, "-m", "pytest", "--collect-only", "-q")
     assert argvs[6][5:] == (
         "-m",
-        "not (unit or property or contract or integration or concurrency or fault or e2e)",
+        "not (unit or property or contract or integration or concurrency or fault or e2e"
+        " or mutation)",
     )
     assert {call.cwd for call in fake.calls} == {root}
 
@@ -520,14 +521,148 @@ def test_mutation_config_must_be_a_table(root: Path, env: dict[str, str], conten
     assert not qa.mutation_configured(root)
 
 
-def test_mutation_runs_mutmut_when_configured(root: Path, env: dict[str, str]) -> None:
-    (root / "pyproject.toml").write_text("[tool.mutmut]\npaths_to_mutate = ['src/']\n")
+def test_mutation_runs_the_gate_when_configured(root: Path, env: dict[str, str]) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\nsource_paths = ['src']\n")
     fake = FakeExecute()
-    assert _qa(root, env, fake, "mutation") == 0
-    assert [call.argv[1:] for call in fake.calls] == [
-        ("-m", "mutmut", "run"),
-        ("-m", "mutmut", "results"),
+    outer = {**env, "QA_RUN_ID": "r1", mutation_gate.SELECTION_ENV: "1"}
+    assert _qa(root, outer, fake, "mutation") == 0
+    artifacts = root / "artifacts"
+    work = artifacts / "mutation"
+    py = sys.executable
+    common = ("--root", str(root), "--work", str(work), "--markers", qa.SUITES["unit"].markers)
+    assert fake.steps() == [
+        "mutation.prepare",
+        "mutation.named",
+        "mutation.mutmut-run",
+        "mutation.gate",
     ]
+    prepare, named, mutmut, gate = fake.calls
+    assert prepare.argv == (py, "-m", "payments.tools.mutation_gate", "prepare", *common)
+    assert named.argv == (
+        *(py, "-m", "pytest", "-m", "mutation"),
+        f"--junitxml={artifacts}/junit/mutation.xml",
+        f"--basetemp={work}/named-tests",
+    )
+    assert mutmut.argv == (py, "-m", "mutmut", "run")
+    # The report run_report expects for tier P1, and QA-05 from the gate's own verdict.
+    assert ("mutation", "mutation.json", "P1") in run_report.REPORTS
+    assert gate.argv == (
+        *(py, "-m", "payments.tools.mutation_gate", "gate", *common),
+        *("--out", f"{artifacts}/mutation.json", "--cases", f"{artifacts}/cases"),
+    )
+    # mutmut runs in the fresh copy; the steps start in the project root.
+    assert mutmut.cwd == work / "project"
+    assert {prepare.cwd, named.cwd, gate.cwd} == {root}
+    # Only the named-mutant tests record cases for the run; mutmut's and the gate's pytest
+    # runs, which fail on purpose, write into the work directory instead.
+    assert (named.env["QA_SUITE"], named.env["ARTIFACTS_DIR"]) == ("mutation", str(artifacts))
+    for call in (mutmut, gate):
+        assert call.env["ARTIFACTS_DIR"] == str(work / "pytest")
+        assert call.env["COVERAGE_FILE"] == str(work / ".coverage")
+        assert "QA_SUITE" not in call.env
+    # Only mutmut's own runs may use the --ignore options of [tool.mutmut]; Hypothesis is
+    # derandomized there, so the clean run and every mutant see the same examples.
+    assert mutmut.env[mutation_gate.SELECTION_ENV] == "1"
+    assert mutmut.env["HYPOTHESIS_PROFILE"] == "ci"
+    for call in (prepare, named, gate):
+        assert mutation_gate.SELECTION_ENV not in call.env
+    for call in fake.calls:
+        assert not {"COVERAGE_PROCESS_START", "PYTEST_ADDOPTS"} & set(call.env)
+
+
+def test_mutation_gate_waits_for_mutmut(root: Path, env: dict[str, str]) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    fake = FakeExecute(code=_fail_on("run"))
+    assert _qa(root, env, fake, "mutation") == 1
+    statuses = {s["step"]: s["status"] for s in _summary(root)["invocations"][0]["steps"]}
+    assert statuses == {
+        "prepare": PASSED,
+        "named": PASSED,
+        "mutmut-run": FAILED,
+        "gate": BLOCKED,
+    }
+
+
+def test_failed_prepare_blocks_every_mutation_step(root: Path, env: dict[str, str]) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    fake = FakeExecute(code=_fail_on("prepare"))
+    assert _qa(root, env, fake, "mutation") == 1
+    assert fake.steps() == ["mutation.prepare"]
+
+
+def test_stale_mutation_outputs_are_removed(root: Path, env: dict[str, str]) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    artifacts = root / "artifacts"
+    assert _qa(root, env, FakeExecute(), "mutation") == 0
+    stale = [
+        artifacts / "mutation.json",
+        artifacts / "cases" / "mutation-gate.json",
+        artifacts / "junit" / "mutation.xml",
+        artifacts / "cases" / "mutation-1.json",
+    ]
+    for path in stale:
+        path.write_text("{}", encoding="utf-8")
+    assert _qa(root, env, FakeExecute(code=_fail_on("prepare")), "mutation") == 1
+    # The gate's report and its QA-05 result go with prepare, so a failed prepare leaves none.
+    assert not any(path.exists() for path in stale[:2])
+    assert all(path.exists() for path in stale[2:])  # named did not run, nothing replaced
+    assert _qa(root, env, FakeExecute(), "mutation") == 0
+    assert not any(path.exists() for path in stale[2:])
+
+
+@dataclass
+class GateRecordsQa05(FakeExecute):
+    """Like the real gate step, a passing ``gate`` writes QA-05 as passed into ``--cases``."""
+
+    def __call__(self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log: Path) -> int:
+        code = super().__call__(argv, cwd=cwd, env=env, log=log)
+        if "--cases" in argv and code == 0:
+            cases = Path(argv[list(argv).index("--cases") + 1])
+            record = mutation_gate.case_result(passed=True, run_id=env["QA_RUN_ID"])
+            (cases / mutation_gate.CASES_FILE).write_text(json.dumps(record), encoding="utf-8")
+        return code
+
+
+def _qa05(root: Path) -> tuple[str, list[str]]:
+    """QA-05's status in the run's ``cases.json`` for tier P2, and the IDs that block it."""
+    run_id, results = cases_report.load_results(root / "artifacts" / "cases")
+    matrix = cases_report.parse_matrix(
+        json.loads((REPO / "tests" / "matrix.json").read_text(encoding="utf-8"))
+    )
+    report = cases_report.build_report(matrix, results, "P2", run_id=run_id)
+    [status] = [case["status"] for case in report["cases"] if case["id"] == "QA-05"]
+    return status, report["gate"]["blocking"]
+
+
+def test_a_passing_gate_is_what_passes_qa05(root: Path, env: dict[str, str]) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    assert _qa(root, env, GateRecordsQa05(), "mutation") == 0
+    status, blocking = _qa05(root)
+    assert (status, "QA-05" in blocking) == ("pass", False)
+
+
+@pytest.mark.parametrize("failing", ["prepare", "run"])
+def test_qa05_is_not_a_pass_when_the_gate_does_not_run(
+    root: Path, env: dict[str, str], failing: str
+) -> None:
+    """A failed prepare or mutmut run blocks the gate: QA-05 stays missing, and blocks P2."""
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    fake = GateRecordsQa05(code=_fail_on(failing))
+    assert _qa(root, env, fake, "mutation") == 1
+    assert "mutation.gate" not in fake.steps()
+    status, blocking = _qa05(root)
+    assert status == "missing"
+    assert "QA-05" in blocking
+
+
+def test_qa05_is_not_a_pass_when_mutation_is_skipped(root: Path, env: dict[str, str]) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    fake = GateRecordsQa05(code=lambda argv: 5 if "--collect-only" in argv else 0)
+    assert _qa(root, env, fake, "all", "--tier", "P2", "--skip", "mutation") == 0
+    assert not any(step.startswith("mutation.") for step in fake.steps())
+    status, blocking = _qa05(root)
+    assert status == "missing"
+    assert "QA-05" in blocking
 
 
 def test_mutation_config_missing_pyproject(tmp_path: Path) -> None:

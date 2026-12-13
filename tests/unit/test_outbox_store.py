@@ -113,7 +113,26 @@ def _process_payload(**changes: Any) -> dict[str, Any]:
         _process_payload(event_id=EVENT_ID),
         {k: v for k, v in _process_payload().items() if k != "version"},
     ],
-    ids=lambda value: repr(value)[:60],
+    # The payloads hold fresh UUIDs; IDs must be the same in every process (mutmut).
+    ids=[
+        "none",
+        "list",
+        "string",
+        "empty",
+        "extra-field",
+        "version-2",
+        "version-float",
+        "version-bool",
+        "attempt-bool",
+        "attempt-float",
+        "attempt-string",
+        "other-kind",
+        "uppercase-message-id",
+        "other-message-id",
+        "other-payment-id",
+        "event-id",
+        "no-version",
+    ],
 )
 def test_payload_that_differs_from_the_envelope_is_rejected(payload: object) -> None:
     with pytest.raises(InvalidTask):

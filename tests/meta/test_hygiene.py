@@ -13,15 +13,18 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import tokenize
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
 import pytest
 from coverage.config import DEFAULT_EXCLUDE, DEFAULT_PARTIAL
 
+from payments.tools.mutation_gate import SELECTION_ENV, ignored_modules
 from tests import barriers
 from tests.meta.support import ROOT, dotted, parse, python_files, relative
 
@@ -185,6 +188,47 @@ _DEFAULT_COLLECTION: Final = {
 }
 
 
+def _allowed_ignores(env: Mapping[str, str]) -> list[list[str] | None]:
+    """``--ignore`` values a run may have: none, or in mutmut's run exactly its own.
+
+    mutmut runs the ``qa unit`` selection of ``[tool.mutmut]``, which leaves a few test modules
+    out by name (the mutation gate checks they are only test modules); ``qa mutation`` marks
+    those runs with ``MUTATION_GATE_SELECTION=1``. Any other ignore, or one in a normal run,
+    still fails.
+    """
+    allowed: list[list[str] | None] = [None, []]
+    if env.get(SELECTION_ENV) == "1":
+        selection = pyproject()["tool"]["mutmut"]["pytest_add_cli_args_test_selection"]
+        allowed.append(ignored_modules(selection))
+    return allowed
+
+
+@pytest.mark.parametrize(
+    ("env", "ignore", "accepted"),
+    [
+        ({}, None, True),
+        ({}, ["tests/unit/test_mutation_gate.py"], False),
+        ({SELECTION_ENV: "0"}, ["tests/unit/test_mutation_gate.py"], False),
+        ({SELECTION_ENV: "1"}, ["tests/unit/test_mutation_gate.py"], False),
+        ({SELECTION_ENV: "1"}, ["tests/unit/test_hygiene_other.py"], False),
+        ({SELECTION_ENV: "1"}, None, True),
+    ],
+)
+def test_only_mutmut_runs_may_leave_out_its_own_modules(
+    env: dict[str, str], ignore: list[str] | None, accepted: bool
+) -> None:
+    assert (ignore in _allowed_ignores(env)) is accepted
+
+
+def test_mutmut_run_accepts_exactly_the_configured_ignores() -> None:
+    selection = pyproject()["tool"]["mutmut"]["pytest_add_cli_args_test_selection"]
+    configured = ignored_modules(selection)
+    assert configured
+    assert configured in _allowed_ignores({SELECTION_ENV: "1"})
+    assert configured not in _allowed_ignores({})
+    assert configured[:-1] not in _allowed_ignores({SELECTION_ENV: "1"})
+
+
 def test_this_run_collects_with_the_checked_configuration(pytestconfig: pytest.Config) -> None:
     """The checks above read pyproject.toml; this one reads what the running pytest uses.
 
@@ -201,7 +245,7 @@ def test_this_run_collects_with_the_checked_configuration(pytestconfig: pytest.C
         assert not path.exists() or section not in path.read_text(encoding="utf-8"), name
     for key, default in _DEFAULT_COLLECTION.items():
         assert pytestconfig.getini(key) == default, key
-    assert not pytestconfig.getoption("ignore")
+    assert pytestconfig.getoption("ignore") in _allowed_ignores(os.environ)
     assert not pytestconfig.getoption("ignore_glob")
     assert not pytestconfig.getoption("deselect")
     assert not pytestconfig.getoption("continue_on_collection_errors")

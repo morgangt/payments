@@ -1055,3 +1055,51 @@ docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_passw
 `--payment` ищет по `payment_id`, `message_id` и `event_id` по индексам; `request_id` индекса не
 имеет, поэтому outbox сканируется только если по остальным ID ничего не нашлось. Показывается
 не больше 10 платежей; если совпало больше, вывод об этом сообщает (`truncated` в JSON).
+
+## Мутационное тестирование (`qa mutation`)
+
+`python -m payments.tools.qa mutation` — тест-план §9.4–9.5, кейс QA-05. Шаги:
+
+1. `prepare` — проверяет конфигурацию и копирует проект (код, тесты, конфиги, без кешей) в `artifacts/<прогон>/mutation/project`. mutmut работает только в этой копии, поэтому мутанты и его кеш (`mutants/`) остаются в артефактах прогона и в следующий прогон не переносятся.
+2. `named` — `pytest -m mutation` (`tests/mutation/test_named_mutants.py`): пять именованных мутантов на настоящих копиях проекта. `mutation` — отдельный уровень тестов (ровно один уровень у каждого теста, §9.2), по умолчанию не выбирается: прогон занимает десятки секунд.
+3. `mutmut-run` — `mutmut run` в копии; Hypothesis с профилем `ci` (детерминированные примеры).
+4. `gate` — ещё раз пять именованных мутантов, разбор результатов mutmut и отчёт `artifacts/<прогон>/mutation.json`. Шаг падает, если выжил хотя бы один именованный мутант или score ниже 85%. Итог шага — единственный источник QA-05 (`cases/mutation-gate.json`): ни один тест этот кейс не отмечает. Если gate не дошёл до вердикта (`prepare` или `mutmut-run` упали, `mutation` пропущен через `--skip`), QA-05 в `cases.json` остаётся `missing` и блокирует тир P2. Если gate упал с ошибкой, даже непредвиденной, он всё равно пишет `mutation.json` с полем `error` и QA-05 как `failed`.
+
+Копии именованных мутантов удаляются после прохода, логи pytest остаются в `mutation/named/<id>.out/`; копия выжившего мутанта сохраняется для разбора. Временные каталоги тестов шага `named` лежат в `mutation/named-tests/`.
+
+**Конфигурация.** mutmut 3 читает настройки только из `[tool.mutmut]` в `pyproject.toml` (или `setup.cfg`), поэтому `mutmut.toml` из плана реализации не заведён. `only_mutate` — список `critical` из `coverage-gate.toml`. Тесты — набор `qa unit` (маркеры `unit or property or contract`) без трёх модулей:
+
+- `tests/unit/test_coverage_processes.py` и `tests/unit/test_mutation_gate.py` проверяют сами инструменты и в копии mutmut пройти не могут: первый ждёт пакет из `src/` проекта, второй — что фрагменты именованных мутантов встречаются в исходниках ровно один раз, а mutmut исходники переписывает;
+- `tests/contract/test_schemathesis.py` генерирует тесты во время прогона, и их нельзя выбрать по node ID, а mutmut запускает тесты мутанта именно так: все мутанты, до которых он доходит, стали бы `suspicious`. Код API, который он задевает, покрыт unit- и contract-тестами.
+
+Проверка гигиены (`tests/meta/test_hygiene.py`) по-прежнему запрещает `--ignore` в любом прогоне. Исключение одно: прогон набора mutmut, помеченный `MUTATION_GATE_SELECTION=1`, может исключить ровно эти модули из `[tool.mutmut]`. Метку ставит `qa mutation` на шаге `mutmut-run` и `mutation_gate` для своих прогонов этого набора (`named --full`); `qa` убирает её из окружения всех остальных шагов.
+
+`also_copy` перечисляет всё, что читают тесты в корне проекта: compose-файлы, `Dockerfile`, `.dockerignore`, `.gitignore`, `.env.example`, `README.md`, каталоги `docs/`, `contracts/` и другие. Unit-тест проверяет, что каждый файл корня, который упоминают тесты, попадает и в копию gate, и в копию mutmut.
+
+`payments.tools.mutation_gate` не запускается, если:
+
+- в `[tool.mutmut]` есть ключ вне разрешённого списка;
+- `only_mutate` расходится с критическим набором;
+- выбор тестов отличается от `-m <маркеры qa unit> tests` плюс `--ignore=tests/…py`;
+- в `also_copy` не хватает файла из копии;
+- в критическом модуле стоит `# pragma: no mutate`.
+
+Функции, которые mutmut 3 не мутирует сам (с декораторами вроде `@property`, методы `Protocol`), перечислены в `not_mutated` отчёта, чтобы код без мутантов был виден.
+
+**Score** — убитые / все мутанты критического набора; `timeout` и `suspicious` в числитель не входят. Выжившие перечислены в `survivors` отчёта `mutation.json`: путь, строка, статус и имя мутанта (`mutmut show <имя>` в `artifacts/<прогон>/mutation/project` покажет diff). CI публикует этот файл.
+
+**Пять именованных мутантов** заданы в `mutation-gate.toml` данными: файл, исходный фрагмент и замена. Фрагмент должен встречаться в файле ровно один раз, иначе gate падает с ошибкой, поэтому рефакторинг не превратит мутанта в пустышку. Мутант убит, если все тесты из его `detected_by` падают на копии с мутантом и проходят на той же копии без него.
+
+Какие тесты обнаруживают каждый мутант, установлено реальным прогоном `python -m payments.tools.mutation_gate named --full`: на каждой копии с мутантом выполняется весь набор тестов mutmut, и в отчёт попадают все упавшие тесты. В `detected_by` вынесены тесты, которые проверяют именно это правило. Прогон сделан до тестов на логи, добавленных вместе с gate; они проверяют логи и в таблицу не входят.
+
+| Мутант | Изменение | Обнаруживают тесты |
+|---|---|---|
+| `no-request-hash-check` | `application/create_payment.py:83`: удалена проверка `hmac.compare_digest(match.request_hash, digest)`, повтор с другим телом получает существующий платёж | `test_create_payment.py::test_lost_race_with_other_request_is_a_conflict`; `contract/test_api.py::TestIdempotency::test_conflict[change0…change4]` (все пять); ещё 27 тестов `test_smoke.py` |
+| `final-status-transition` | `domain/transitions.py:96`: удалён запрет менять конечный статус | `test_transitions.py::test_final_outcome_is_immutable[succeeded/declined/transient_error]`; `property/test_transitions_props.py::test_terminal_outcome_never_changes` и `::test_every_reachable_state_satisfies_invariants` |
+| `http-500-is-success` | `adapters/http_transport.py:133`: HTTP 500 считается доставкой | `test_http_transport.py::test_status_classification[500-http_5xx]`; `test_http_transport_local.py::test_error_statuses_are_classified[500-http_5xx]`; `test_send_webhook.py::test_non_2xx_schedules_a_delayed_retry[500-http_5xx]` и ещё 5 тестов `test_send_webhook.py` |
+| `fourth-attempt` | `domain/retry.py:21`: `attempt >= MAX_ATTEMPTS` → `attempt > MAX_ATTEMPTS`, у этапа появляется четвёртая попытка | `test_retry.py::test_stage_schedule_is_2_then_4_then_dlq`; `test_transitions.py::test_transient_errors_schedule_2_and_4_seconds_then_dead`, `::test_delivery_retries_then_dead_letter`; `test_process_payment.py::test_three_technical_errors_exhaust_the_stage`; `test_send_webhook.py::test_three_failures_end_in_one_dead_letter`; `property/test_worker_props.py::test_attempts_never_exceed_the_budget`; ещё 8 unit- и property-тестов |
+| `basic-return-ignored` | `adapters/rabbit.py:505`: `PublishError` от `basic.return` проглатывается, публикация считается успешной | только `test_rabbit.py::test_every_other_outcome_is_a_failure[outcome0-amqp_returned]` |
+
+`http_transport.py` и `rabbit.py` не входят в критический набор, но эти мутанты по §9.4 обязательны и проверяются так же.
+
+**Последний полный прогон** (`qa mutation`, 2572 мутанта): score 93,58% (2407 убито), 131 выжил, 34 по тайм-ауту (бесконечный цикл или ожидание, которое тест не дождался; по §9.5 в числитель не входят), все пять именованных мутантов убиты. Больше всего выживших в `adapters/urlpolicy.py` (46) и `domain/jsonparse.py` (26). На загруженной машине прогон занял около 50 минут, `mutmut-run` из них около 48.
