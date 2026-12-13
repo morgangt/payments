@@ -922,12 +922,31 @@ BOOTSTRAP_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         "bootstrap: the only mount must be the bind of ./.secrets",
     ),
     "named volume": (
-        _set("bootstrap-test", "volumes", ["secrets:/secrets"]),
-        "bootstrap-test: the only mount must be the bind of ./.secrets-test",
+        _set("bootstrap-test", "volumes", ["secrets:/secrets", "./artifacts:/artifacts"]),
+        "bootstrap-test: the mounts must be exactly the binds of ./.secrets-test at /secrets, "
+        "./artifacts at /artifacts",
     ),
     "directories swapped": (
-        _set("bootstrap-test", "volumes", ["./.secrets:/secrets"]),
-        "bootstrap-test: the only mount must be the bind of ./.secrets-test",
+        _set("bootstrap-test", "volumes", ["./.secrets:/secrets", "./artifacts:/artifacts"]),
+        "bootstrap-test: the mounts must be exactly the binds of ./.secrets-test at /secrets, "
+        "./artifacts at /artifacts",
+    ),
+    "no run directory": (
+        _set("bootstrap-test", "volumes", ["./.secrets-test:/secrets"]),
+        "bootstrap-test: the mounts must be exactly the binds of ./.secrets-test at /secrets, "
+        "./artifacts at /artifacts",
+    ),
+    "run directory first": (
+        _set("bootstrap-test", "volumes", ["./artifacts:/artifacts", "./.secrets-test:/secrets"]),
+        "bootstrap-test: the mounts must be exactly",
+    ),
+    "run directory elsewhere": (
+        _set("bootstrap-test", "volumes", ["./.secrets-test:/secrets", "./out:/artifacts"]),
+        "bootstrap-test: the mounts must be exactly",
+    ),
+    "extra mount of the test stack": (
+        _add_volume("bootstrap-test", "./tools:/tools:ro"),
+        "bootstrap-test: the mounts must be exactly",
     ),
     "no mount": (_drop("bootstrap", "volumes"), "bootstrap: the only mount must be"),
     "joins a network": (

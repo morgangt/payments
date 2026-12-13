@@ -18,7 +18,7 @@ from faststream.rabbit.subscriber import RabbitSubscriber
 
 from payments.adapters import rabbit
 from payments.settings import WorkerSettings
-from tests.integration.rabbit_support import RabbitServer
+from tests.integration.rabbit_support import BrokerOutage, RabbitServer
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
@@ -87,14 +87,28 @@ async def _send(connection: AbstractRobustConnection, *bodies: bytes) -> None:
     await publisher.close()
 
 
-def _counts(server: RabbitServer, vhost: str, queue: str = "payments.new") -> tuple[int, int]:
-    row = server.queues(vhost)[queue]
+async def _counts(server: RabbitServer, vhost: str, queue: str = "payments.new") -> tuple[int, int]:
+    row = (await server.queues(vhost))[queue]
     return row["messages_ready"], row["messages_unacknowledged"]
 
 
-async def _eventually(check: Callable[[], bool], seconds: float = 10) -> None:
+async def _counts_are(
+    server: RabbitServer, vhost: str, expected: tuple[int, int], queue: str = "payments.new"
+) -> bool:
+    return await _counts(server, vhost, queue) == expected
+
+
+async def _consumers_are(server: RabbitServer, vhost: str, expected: int) -> bool:
+    return int((await server.queues(vhost))["payments.new"]["consumers"]) == expected
+
+
+async def _eventually(check: Callable[[], bool | Awaitable[bool]], seconds: float = 10) -> None:
+    """Wait for ``check``, awaited when it reads the broker's counters."""
     deadline = time.monotonic() + seconds
-    while not check():
+    while True:
+        result = check()
+        if result if isinstance(result, bool) else await result:
+            return
         assert time.monotonic() < deadline
         await asyncio.sleep(0.1)
 
@@ -111,9 +125,9 @@ async def test_malformed_body_reaches_raw_handler_and_stays_unacked(
         await recorder.wait(1)
         await asyncio.sleep(0.3)
         assert recorder.deliveries == [(b"{not json", False)]
-        assert _counts(rabbit_server, vhost) == (0, 1)
+        assert await _counts(rabbit_server, vhost) == (0, 1)
     # Stopping the broker closes the channel: the unacked delivery goes back to the queue.
-    assert _counts(rabbit_server, vhost) == (1, 0)
+    assert await _counts(rabbit_server, vhost) == (1, 0)
 
     async def ack(message: RabbitMessage) -> None:
         await message.ack()
@@ -121,7 +135,7 @@ async def test_malformed_body_reaches_raw_handler_and_stays_unacked(
     recorder = Recorder(action=ack)
     async with _running(worker_settings, rabbit_server, recorder):
         await recorder.wait(1)
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
     assert recorder.deliveries == [(b"{not json", True)]
 
 
@@ -143,7 +157,7 @@ async def test_malformed_json_body_is_not_decoded_before_the_handler(
     await publisher.close()
     async with _running(worker_settings, rabbit_server, recorder):
         await recorder.wait(1)
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
     assert recorder.deliveries == [(b"{not json", False)]
 
 
@@ -163,8 +177,8 @@ async def test_handler_exception_neither_acks_nor_requeues(
         await asyncio.sleep(0.5)
         # prefetch=1: the failed delivery stays unacked and blocks the next one.
         assert recorder.deliveries == [(b"first", False)]
-        assert _counts(rabbit_server, vhost) == (1, 1)
-    assert _counts(rabbit_server, vhost) == (2, 0)
+        assert await _counts(rabbit_server, vhost) == (1, 1)
+    assert await _counts(rabbit_server, vhost) == (2, 0)
 
 
 async def test_ack_settles_once(
@@ -181,7 +195,7 @@ async def test_ack_settles_once(
     async with _running(worker_settings, rabbit_server, recorder):
         await _send(topology, b"one", b"two")
         await recorder.wait(2)
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
     assert recorder.deliveries == [(b"one", False), (b"two", False)]
 
 
@@ -200,8 +214,8 @@ async def test_nack_without_requeue_is_not_dead_lettered(
     async with _running(worker_settings, rabbit_server, recorder):
         await _send(topology, b"dropped")
         await recorder.wait(1)
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
-    assert _counts(rabbit_server, vhost, "payments.dlq") == (0, 0)
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
+    assert await _counts(rabbit_server, vhost, "payments.dlq") == (0, 0)
 
 
 async def test_reject_with_requeue_redelivers_with_flag(
@@ -220,7 +234,7 @@ async def test_reject_with_requeue_redelivers_with_flag(
     async with _running(worker_settings, rabbit_server, recorder):
         await _send(topology, b"again")
         await recorder.wait(2)
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
     assert recorder.deliveries == [(b"again", False), (b"again", True)]
 
 
@@ -238,9 +252,9 @@ async def test_connection_loss_requeues_and_subscription_recovers(
     async with _running(worker_settings, rabbit_server, recorder):
         await _send(topology, b"in flight")
         await recorder.wait(1)
-        await asyncio.to_thread(rabbit_server.close_connections, vhost)
+        await rabbit_server.close_connections(vhost)
         await recorder.wait(2, seconds=20)
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
     assert recorder.deliveries == [(b"in flight", False), (b"in flight", True)]
 
 
@@ -268,17 +282,10 @@ async def test_both_worker_connections_carry_their_names(
     rabbit.subscribe_work_queue(broker, Recorder())
     await broker.start()
     try:
-        rows = await asyncio.to_thread(
-            rabbit_server.ctl_json, "list_connections", "-p", vhost, "client_properties"
-        )
+        await _eventually(lambda: len(rabbit_server.connection_names(vhost)) >= 2)
+        names = rabbit_server.connection_names(vhost)
     finally:
         await broker.stop()
-    names = sorted(
-        value
-        for row in rows
-        for key, _type, value in row["client_properties"]
-        if key == "connection_name"
-    )
     # The publishing one is the fixture's connection, opened by rabbit.connect.
     assert names == ["it-publisher", rabbit.SUBSCRIBER_CONNECTION_NAME]
 
@@ -303,15 +310,13 @@ async def test_subscription_ready_follows_the_consumer_and_its_channel(
         assert rabbit.subscription_ready(subscription)
 
         # aio-pika reconnects within about 100 ms, far below the polling step of _eventually,
-        # and rabbitmqctl takes seconds: sample the probe continuously while the command runs
-        # in a thread, so the event loop (and the reconnect) is never blocked by it.
-        seen = await _sampled_during(
-            subscription, asyncio.to_thread(rabbit_server.close_connections, vhost)
-        )
+        # and closing them through the management API may take a while: sample the probe
+        # continuously while the call runs (a coroutine; the reconnect is never blocked by it).
+        seen = await _sampled_during(subscription, rabbit_server.close_connections(vhost))
         assert False in seen
         # aio-pika restores the channel and the consumer by itself.
         await _eventually(lambda: rabbit.subscription_ready(subscription), seconds=30)
-        await _eventually(lambda: rabbit_server.queues(vhost)["payments.new"]["consumers"] == 1)
+        await _eventually(lambda: _consumers_are(rabbit_server, vhost, 1))
     finally:
         await broker.stop()
     assert not rabbit.subscription_ready(subscription)
@@ -341,18 +346,17 @@ async def _sampled_during(subscription: RabbitSubscriber, action: Awaitable[obje
 async def test_subscription_stays_not_ready_through_a_broker_outage(
     rabbit_server: RabbitServer,
     vhost: str,
-    worker_settings: WorkerSettings,
+    broker_outage: BrokerOutage,
     topology: AbstractRobustConnection,
 ) -> None:
     """While the broker is down the heartbeat probe reports the subscriber, every time it is
     read, and only the restored consumer makes it healthy again (spec §8.1)."""
-    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    broker = rabbit.create_broker(broker_outage.settings, broker_outage.password)
     subscription = rabbit.subscribe_work_queue(broker, Recorder())
     await broker.start()
     try:
         assert rabbit.subscription_ready(subscription)
-        await asyncio.to_thread(rabbit_server.ctl, "stop_app")
-        try:
+        async with broker_outage.down():
             await _eventually(lambda: not rabbit.subscription_ready(subscription))
             loop = asyncio.get_running_loop()
             deadline = loop.time() + OUTAGE_SECONDS
@@ -360,13 +364,10 @@ async def test_subscription_stays_not_ready_through_a_broker_outage(
             while loop.time() < deadline:  # several reconnect attempts fail in this window
                 during.append(rabbit.subscription_ready(subscription))
                 await asyncio.sleep(0.05)
-        finally:
-            await asyncio.to_thread(rabbit_server.ctl, "start_app")
-            await asyncio.to_thread(rabbit_server.ctl, "await_startup")
         assert len(during) > 10
         assert not any(during)
         await _eventually(lambda: rabbit.subscription_ready(subscription), seconds=60)
-        await _eventually(lambda: rabbit_server.queues(vhost)["payments.new"]["consumers"] == 1)
+        await _eventually(lambda: _consumers_are(rabbit_server, vhost, 1))
     finally:
         await broker.stop()
 
@@ -394,7 +395,7 @@ async def test_stop_broker_does_not_wait_for_a_handler_again(
         started = time.monotonic()
         await rabbit.stop_broker(broker, 0.1)
         elapsed = time.monotonic() - started
-        await _eventually(lambda: _counts(rabbit_server, vhost) == (1, 0))
+        await _eventually(lambda: _counts_are(rabbit_server, vhost, (1, 0)))
     finally:
         release.set()
     assert elapsed < 2
@@ -436,7 +437,7 @@ async def test_second_subscriber_stays_idle_until_the_active_one_leaves(
             await active.wait(1)
             # The active one holds "one" unacknowledged (prefetch 1), so "two" stays ready
             # although the standby subscriber is idle: the broker does not hand it over.
-            await _eventually(lambda: _counts(rabbit_server, vhost) == (1, 1))
+            await _eventually(lambda: _counts_are(rabbit_server, vhost, (1, 1)))
             assert _consumers_active(rabbit_server, vhost) == [False, True]
             assert active.deliveries == [(b"one", False)]
             assert standby.deliveries == []
@@ -444,8 +445,8 @@ async def test_second_subscriber_stays_idle_until_the_active_one_leaves(
             # The active subscriber disconnects with "one" unacknowledged.
             await rabbit.stop_broker(first, 0.1)
             await standby.wait(2)
-            await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
-            assert _consumers_active(rabbit_server, vhost) == [True]
+            await _eventually(lambda: _counts_are(rabbit_server, vhost, (0, 0)))
+            await _eventually(lambda: _consumers_active(rabbit_server, vhost) == [True])
     finally:
         release.set()
         await first.stop()

@@ -112,7 +112,11 @@ FROM build AS qa
 
 # Everything the checks need, dev tools included. The context is filtered by .dockerignore:
 # no secrets, caches, reports or VCS data.
-RUN uv sync --frozen --all-groups --no-install-project --no-build
+RUN uv sync --frozen --all-groups --no-install-project --no-build \
+ && printf '/app/src\n' > "$(/opt/venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/_payments_src.pth"
+# The .pth puts src/ on the path of the venv itself, as the editable install of a checkout
+# does: a child started in isolated mode (-I) or with an environment of its own (PYTHONPATH
+# replaced or dropped) still imports `payments`, like on a developer machine.
 
 ENV PATH=/opt/venv/bin:/opt/uv/bin:${PATH} \
     VIRTUAL_ENV=/opt/venv \

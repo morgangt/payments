@@ -2,11 +2,11 @@
 
 The handler scenarios run unchanged against both. :class:`PgHarness` uses the real adapter
 (:mod:`payments.db.worker_storage`) on a throwaway database from
-:mod:`tests.integration.outbox_pg` and arranges or inspects rows through a superuser
-connection. Its engine reaches PostgreSQL through :class:`PgProxy`, a byte-for-byte TCP relay
-that can cut every link (an outage) or swallow the reply to one ``COMMIT`` after the server has
-committed (a lost confirmation). A failed COMMIT is produced by terminating the backend right
-before COMMIT is sent.
+:mod:`tests.integration.outbox_pg` and arranges or inspects rows through the test account,
+which acts for the roles of that database. Its engine reaches PostgreSQL through
+:class:`PgProxy`, a byte-for-byte TCP relay that can cut every link (an outage) or swallow the
+reply to one ``COMMIT`` after the server has committed (a lost confirmation). A failed COMMIT
+is produced by terminating the backend right before COMMIT is sent.
 
 The database clock cannot be moved, so :meth:`PgHarness.wait_for` moves every timestamp of the
 payment back instead: intervals between them stay exactly as the adapter wrote them.
@@ -29,7 +29,6 @@ from typing import Any, Final, Literal, Protocol
 from uuid import UUID
 
 import asyncpg
-from pydantic import SecretStr
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, ExceptionContext
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -62,7 +61,7 @@ from tests.fakes import (
     message_for,
 )
 from tests.integration import pg
-from tests.integration.outbox_pg import OutboxDatabase, PgServer, outbox_database
+from tests.integration.outbox_pg import OutboxDatabase, outbox_database
 from tests.worker_support import SECRET, Clock
 
 type CommitFault = Literal["fail", "lost_ack"]
@@ -363,7 +362,7 @@ class _CountedScope:
 
 
 class PgHarness:
-    """The real adapter, its engine behind a :class:`PgProxy`, and a superuser for arranging."""
+    """The real adapter, its engine behind a :class:`PgProxy`, the test account to arrange."""
 
     name = "pg"
 
@@ -648,10 +647,7 @@ async def worker_database(server: pg.PgServer) -> AsyncIterator[OutboxDatabase]:
     The scenarios truncate tables and move every timestamp; doing that in the shared
     ``payments`` database would disturb the API tests.
     """
-    superuser = PgServer(
-        pg.HOST, server.port, "postgres", SecretStr(server.admin_password), "postgres"
-    )
-    async with outbox_database(superuser) as database:
+    async with outbox_database(server.account) as database:
         yield database
 
 

@@ -7,7 +7,7 @@ the table owner, so the rejection cannot be a missing privilege. Both must fail 
 the same write is then repeated in a rolled-back transaction with only that constraint
 dropped: it succeeds, so the case breaks this constraint and nothing else.
 
-The session is the superuser's, so no role's ``lock_timeout`` applies to it (``SET ROLE``
+The session is the test account's, which has no ``lock_timeout`` of its own (``SET ROLE``
 does not apply the role's settings either): the fixture sets one for the whole session, and a
 lock held elsewhere fails the case in seconds instead of hanging the run. The writes also
 carry asyncpg's own ``timeout``: should a statement still hang, asyncpg cancels it on the
@@ -51,7 +51,7 @@ STATEMENT_SECONDS = 10.0
 
 @pytest.fixture
 async def admin_conn(pg_server: pg.PgServer) -> AsyncIterator[asyncpg.Connection]:
-    """Superuser session that switches to the writing role inside each transaction."""
+    """Test account session that switches to the writing role inside each transaction."""
     conn = await pg_server.connect()
     try:
         await conn.execute(f"SET lock_timeout = '{LOCK_TIMEOUT}'")

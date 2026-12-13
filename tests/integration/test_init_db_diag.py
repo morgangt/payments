@@ -49,10 +49,11 @@ from sqlalchemy.pool import NullPool
 
 from payments.settings import DiagSettings
 from payments.tools import diag
-from tests.integration.outbox_pg import IMAGE
+from tests.integration.services import PG_IMAGE
 from tests.migration_support import ROOT, alembic_config
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(180)]
+# Starts a cluster of its own from the init scripts: Docker on the host, never in qa (§8.3).
+pytestmark = [pytest.mark.integration, pytest.mark.docker_host, pytest.mark.timeout(180)]
 
 APP_UID: Final = 10001
 DATABASE: Final = "payments"
@@ -200,7 +201,7 @@ def _container(passwords: Mapping[str, str]) -> Iterator[tuple[str, str, int]]:
         f"/var/run/postgresql:{tmpfs}",
         "--publish",
         "127.0.0.1::5432",
-        IMAGE,
+        PG_IMAGE,
         "-c",
         "fsync=off",
     )

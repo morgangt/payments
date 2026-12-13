@@ -137,6 +137,7 @@ markers = [
     "integration: real PostgreSQL and RabbitMQ; deselected by default, run with -m integration",
     "concurrency: concurrent requests through barriers",
     "fault: worker child processes and crash points",
+    "docker_host: controls or inspects a service container; on a Docker host only, never in qa",
     "e2e: against running compose services",
     "mutation: named mutants killed for real (test plan §9.5); deselected by default, run by qa mutation",
 ]

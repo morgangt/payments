@@ -51,9 +51,12 @@ STOP_GRACE: Final = "30s"
 TMP: Final = "/tmp"  # noqa: S108 - the tmpfs mount point every container needs
 NO_NEW_PRIVILEGES: Final = "no-new-privileges:true"
 BOOTSTRAP_CAPS: Final = frozenset({"CHOWN", "SETUID", "SETGID"})
-BOOTSTRAP_DIRS: Final[Mapping[str, str]] = {
-    "bootstrap": ".secrets",
-    "bootstrap-test": ".secrets-test",
+BOOTSTRAP_TARGET: Final = "/secrets"
+# service -> (directory, target) of each bind, in order: the secrets, and for the test stack
+# also the run directory of `qa` (handed to uid 10001 like the secrets, spec §8.3).
+BOOTSTRAP_DIRS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
+    "bootstrap": ((".secrets", BOOTSTRAP_TARGET),),
+    "bootstrap-test": ((".secrets-test", BOOTSTRAP_TARGET), ("artifacts", "/artifacts")),
 }
 PUBLISHER: Final = "api-proxy"
 SECRETS_DIRS: Final[Mapping[str, str]] = {
@@ -196,8 +199,6 @@ BINDS: Final[Mapping[Stack, Mapping[str, Mapping[str, Bind]]]] = {
         "qa": _ARTIFACTS,
     },
 }
-BOOTSTRAP_TARGET: Final = "/secrets"
-
 # service -> {dependency: condition}
 DEPENDS_ON: Final[Mapping[str, Mapping[str, str]]] = {
     "migrate": {"postgres": "service_healthy"},
@@ -738,7 +739,8 @@ def check_stack(model: Mapping[str, Any], stack: Stack, root: str | None = None)
 
 def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[str]:
     """Violations in ``compose.bootstrap.yaml``: no network, only the three capabilities, the
-    secrets directory as the one and only mount, no user override (the entrypoint drops
+    secrets directory (and the run directory of the test stack) as the only mounts, no user
+    override (the entrypoint drops
     privileges itself)."""
     services: Mapping[str, Mapping[str, Any]] = model.get("services") or {}
     problems = _top_level(model, root, None, BOOTSTRAP_TOP_LEVEL_KEYS)
@@ -752,16 +754,15 @@ def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[s
         if not set(_as_list(service.get("cap_add"))) <= BOOTSTRAP_CAPS:
             problems.append(f"{name}: may add only {sorted(BOOTSTRAP_CAPS)}")
         binds = mounts(service)
-        expected = BOOTSTRAP_DIRS.get(name)
-        if (
-            len(binds) != 1
-            or binds[0].kind != "bind"
-            or _relative(binds[0].source, root) != expected
-            or binds[0].target != BOOTSTRAP_TARGET
-        ):
-            problems.append(
-                f"{name}: the only mount must be the bind of ./{expected} at {BOOTSTRAP_TARGET}"
-            )
+        expected = BOOTSTRAP_DIRS.get(name, ())
+        if any(bind.kind != "bind" for bind in binds) or tuple(
+            (_relative(bind.source, root), bind.target) for bind in binds
+        ) != tuple(expected):
+            listed = ", ".join(f"./{source} at {target}" for source, target in expected)
+            if len(expected) == 1:
+                problems.append(f"{name}: the only mount must be the bind of {listed}")
+            else:
+                problems.append(f"{name}: the mounts must be exactly the binds of {listed}")
     return problems
 
 

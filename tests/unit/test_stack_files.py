@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -126,13 +127,39 @@ def test_roles_have_no_elevated_attributes() -> None:
         "payments_api",
         "payments_worker",
         "payments_diag",
+        "payments_it",
         "payments_test",
     ]
     for role in roles:
-        for attribute in ("NOSUPERUSER", "NOCREATEROLE", "NOREPLICATION", "NOBYPASSRLS"):
-            assert attribute in role.split(), role
-        assert ("CREATEDB" in role.split()) == role.startswith("CREATE ROLE payments_test")
-        assert re.search(r"PASSWORD :'pw_\w+'$", role), "password must be a psql variable"
+        words = role.split()
+        tester = words[2] == "payments_test"
+        for attribute in ("NOSUPERUSER", "NOREPLICATION", "NOBYPASSRLS"):
+            assert attribute in words, role
+        # Only the test account of the test stack creates databases and (its own) roles.
+        assert ("CREATEDB" in words) == tester
+        assert ("CREATEROLE" in words) == tester
+        assert ("NOCREATEROLE" in words) == (not tester)
+        if words[2] == "payments_it":
+            assert "NOLOGIN" in words and "PASSWORD" not in words
+        else:
+            assert re.search(r"PASSWORD :'pw_\w+'$", role), "password must be a psql variable"
+
+
+def test_test_account_rights_are_scoped_to_its_own_roles() -> None:
+    """payments_test administers payments_it only; the stack's roles it may just SET ROLE to."""
+    sql = _sql_statements(_init_sh_sql())
+    grants = [s for s in sql if s.startswith("GRANT") and " TO payments_test" in s]
+    assert grants == [
+        "GRANT migrator, payments_api, payments_worker TO payments_test WITH INHERIT FALSE, "
+        "SET TRUE",
+        "GRANT payments_it TO payments_test WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+        "GRANT CONNECT ON DATABASE postgres TO payments_test",
+        "GRANT SET ON PARAMETER deadlock_timeout TO payments_test",
+    ]
+    assert "ALTER ROLE payments_test SET createrole_self_grant = 'set, inherit'" in sql
+    test_branch = _init_sh_sql().split("\\if :with_test_role", 1)[1].split("\\endif", 1)[0]
+    for name in ("payments_it", "payments_test", "createrole_self_grant", "deadlock_timeout"):
+        assert name not in _init_sh_sql().replace(test_branch, ""), name
 
 
 def test_role_session_settings_follow_spec_2_3() -> None:
@@ -273,13 +300,28 @@ def test_pg_hba_accepts_scram_only() -> None:
         ["host", "all", "all", "all", "reject"],
     ]
     admin = [rule for rule in rules if rule[2] == "payments_admin"]
-    assert {rule[3] if rule[0] == "host" else "socket" for rule in admin} == {
+    assert [rule[3] if rule[0] == "host" else "socket" for rule in admin] == [
         "socket",
         "127.0.0.1/32",
         "::1/128",
-    }
+        "all",
+    ]
     app = next(rule for rule in rules if "payments_api" in rule[2])
     assert app[3] == "samenet"
+    # The login roles of the integration suites, by group membership: from `data` only.
+    groups = [index for index, rule in enumerate(rules) if rule[2].startswith("+")]
+    assert [rules[index] for index in groups] == [
+        ["host", "all", "+payments_it", "samenet", "scram-sha-256"]
+    ]
+    # The administrator is rejected before any group line could admit it from the network:
+    # payments_test, which administers payments_it, can make it a member.
+    reject = rules.index(["host", "all", "payments_admin", "all", "reject"])
+    assert reject < groups[0]
+    assert all(
+        rule[0] == "local" or rule[3] in {"127.0.0.1/32", "::1/128"}
+        for rule in rules[:reject]
+        if "payments_admin" in rule[2].split(",") or rule[2] == "all"
+    )
 
 
 @pytest.mark.parametrize(
@@ -370,11 +412,20 @@ def _render(
         directory.mkdir(parents=True, exist_ok=True)
     for name, content in secrets.items():
         (secrets_dir / name).write_bytes(content)
-    fake = bin_dir / "docker-entrypoint.sh"
-    fake.write_text('#!/bin/sh\necho "handed over: $*"\n', encoding="utf-8")
-    fake.chmod(0o755)
+    # The stand-in for the image's entrypoint must not be a file of its own: /tmp of the qa
+    # container is noexec. It is a link to sh (on an executable mount), so the wrapper's
+    # `exec docker-entrypoint.sh rabbitmq-server` makes sh read ./rabbitmq-server.
+    shell = shutil.which("sh")
+    assert shell is not None
+    (bin_dir / "docker-entrypoint.sh").symlink_to(shell)
+    (tmp_path / "rabbitmq-server").write_text(
+        'echo "handed over: $0 $*"\n'
+        'printf %s "${RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS-}" > erl-args\n',
+        encoding="utf-8",
+    )
     return subprocess.run(
         ["bash", str(TOOLS / "rabbitmq-entrypoint.sh"), "rabbitmq-server"],
+        cwd=tmp_path,
         env={
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "SECRETS_DIR": str(secrets_dir),
@@ -429,6 +480,33 @@ def test_rabbitmq_entrypoint_renders_the_test_account(tmp_path: Path) -> None:
     }
     assert _verify_rabbit_hash(users["payments"]["password_hash"], SECRET)
     assert _verify_rabbit_hash(users["payments_test"]["password_hash"], OTHER)
+
+
+@pytest.mark.parametrize(
+    ("env", "erl_args"),
+    [
+        ({}, ""),
+        (
+            {"AMQP_TEST_USER": "true", "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": "-kernel x 1"},
+            "-kernel x 1 -rabbit collect_statistics_interval 250",
+        ),
+        ({"RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": "-kernel x 1"}, "-kernel x 1"),
+    ],
+)
+def test_only_the_test_broker_publishes_counters_often(
+    tmp_path: Path, env: dict[str, str], erl_args: str
+) -> None:
+    """The integration suites read queue depths from the management API of the test stack's
+    broker; elsewhere the default interval stays."""
+    test = env.get("AMQP_TEST_USER") == "true"
+    result = _render(
+        tmp_path,
+        {"amqp_password": SECRET.encode(), "amqp_test_password": OTHER.encode()},
+        template="rabbitmq-definitions-test.json" if test else "rabbitmq-definitions.json",
+        **env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "erl-args").read_text(encoding="utf-8").strip() == erl_args
 
 
 @pytest.mark.case("SEC-09")
@@ -539,6 +617,7 @@ def _excluded(path: str) -> bool:
     "path",
     [
         "docs/payments-test-plan-v1.2.md",
+        "docs/payments-spec-v1.2.md",
         "src/payments/settings.py",
         "tests/unit/test_stack_files.py",
         "mock/webhook_mock/__init__.py",
@@ -551,7 +630,8 @@ def _excluded(path: str) -> bool:
     ],
 )
 def test_qa_build_context_includes(path: str) -> None:
-    # tests/meta/test_matrix.py reads the test plan inside the qa image.
+    # tests/meta/test_matrix.py reads the test plan inside the qa image, test_check_cases.py
+    # the spec.
     assert (ROOT / path).exists(), path
     assert not _excluded(path)
 
@@ -566,7 +646,6 @@ def test_qa_build_context_includes(path: str) -> None:
         ".env.local",
         ".git/config",
         ".venv/bin/python",
-        "docs/payments-spec-v1.2.md",
         "docs/payments-implementation-plan-v1.2.md",
         "artifacts/coverage.json",
         "src/payments/__pycache__/settings.cpython-314.pyc",

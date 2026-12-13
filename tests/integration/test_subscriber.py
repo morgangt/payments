@@ -2,7 +2,8 @@
 
 The handler runs over in-memory storage; the broker side is real: FastStream subscription with
 manual ACK, the quarantine on its own confirmed channel, ``basic.cancel`` and requeue during a
-pause. Queue depths and consumers are read with ``rabbitmqctl``, as an operator would.
+pause. Queue depths and consumers are read through the management API and a passive
+``queue.declare``, as an operator would (:mod:`tests.integration.rabbit_support`).
 """
 
 from __future__ import annotations
@@ -52,12 +53,24 @@ class Rig:
         self.probes += 1
         return not self.worker.storage.unavailable
 
-    def counts(self, queue: str = rabbit.QUEUE_WORK) -> tuple[int, int]:
-        row = self.server.queues(self.vhost)[queue]
+    async def counts(self, queue: str = rabbit.QUEUE_WORK) -> tuple[int, int]:
+        row = (await self.server.queues(self.vhost))[queue]
         return row["messages_ready"], row["messages_unacknowledged"]
 
-    def consumers(self) -> int:
-        return int(self.server.queues(self.vhost)[rabbit.QUEUE_WORK]["consumers"])
+    async def consumers(self) -> int:
+        return int((await self.server.queues(self.vhost))[rabbit.QUEUE_WORK]["consumers"])
+
+    async def counts_are(
+        self,
+        expected: tuple[int, int],
+        queue: str = rabbit.QUEUE_WORK,
+        *,
+        consumers: int | None = None,
+    ) -> bool:
+        """``(ready, unacknowledged)`` of ``queue`` and, given, its consumers, in one read."""
+        row = (await self.server.queues(self.vhost))[queue]
+        counts = (row["messages_ready"], row["messages_unacknowledged"])
+        return counts == expected and consumers in {None, row["consumers"]}
 
     async def send_task(self, row: OutboxRecord) -> None:
         envelope = build_envelope(
@@ -91,15 +104,17 @@ class Rig:
             await channel.close()
 
 
-async def eventually(check: Callable[[], bool], seconds: float = 20) -> None:
-    """Wait for ``check``; it runs in a thread, off the event loop.
+async def eventually(check: Callable[[], bool | Awaitable[bool]], seconds: float = 20) -> None:
+    """Wait for ``check``, awaited when it reads the broker's counters.
 
-    Most checks call ``rabbitmqctl``, which takes seconds on a loaded host. Run on the loop,
-    they would freeze the very subscriber they wait for: it only got the short sleeps between
-    two checks, and a few redeliveries could outlast the deadline.
+    Such a read takes a while (a settle period and a passive declare per queue, longer on a
+    loaded host); it is a coroutine, so the subscriber the test waits for keeps running.
     """
     deadline = time.monotonic() + seconds
-    while not await asyncio.to_thread(check):
+    while True:
+        result = check()
+        if result if isinstance(result, bool) else await result:
+            return
         assert time.monotonic() < deadline, "condition not reached"
         await asyncio.sleep(0.05)
 
@@ -113,7 +128,7 @@ class PauseGate:
     """The subscriber's sleep: every pause waits until the test opens the gate.
 
     With real delays a fast test depends on timing: a few pauses of 0.05…0.4 s can all pass
-    while one ``rabbitmqctl`` call is still running on a loaded host.
+    while one check of the broker's counters is still running on a loaded host.
     """
 
     def __init__(self) -> None:
@@ -181,8 +196,8 @@ async def test_forged_messages_land_in_dlq_with_hash_ids(
     }
     async with running(rig, worker_settings):
         await rig.send(*(forged(body) for body in bodies))
-        await eventually(lambda: rig.counts(rabbit.QUEUE_DLQ)[0] == len(bodies))
-        await eventually(lambda: rig.counts() == (0, 0))
+        await eventually(lambda: rig.counts_are((len(bodies), 0), rabbit.QUEUE_DLQ))
+        await eventually(lambda: rig.counts_are((0, 0)))
     found = {message.message_id: message for message in await rig.dead_letters()}
     assert set(found) == {"sha256:" + body_sha256(body) for body in bodies}
     for body, reason in bodies.items():
@@ -211,11 +226,11 @@ async def test_unroutable_quarantine_keeps_the_original_until_confirmed(
         await rig.send(forged(body))
         # basic.return each time: never acked, never lost, retried after a pause.
         await eventually(lambda: len(rig.handled) >= 3)
-        assert sum(rig.counts()) == 1
-        assert rig.counts(rabbit.QUEUE_DLQ) == (0, 0)
+        assert sum(await rig.counts()) == 1
+        assert await rig.counts(rabbit.QUEUE_DLQ) == (0, 0)
         await dlq.bind(rabbit.EXCHANGE_DEAD, rabbit.ROUTING_KEY_DEAD)
-        await eventually(lambda: rig.counts(rabbit.QUEUE_DLQ)[0] == 1)
-        await eventually(lambda: rig.counts() == (0, 0))
+        await eventually(lambda: rig.counts_are((1, 0), rabbit.QUEUE_DLQ))
+        await eventually(lambda: rig.counts_are((0, 0)))
     await channel.close()
     [message] = await rig.dead_letters()
     assert message.message_id == "sha256:" + body_sha256(body)
@@ -231,16 +246,16 @@ async def test_unavailable_database_pauses_consumption_and_redelivers(
         await rig.send_task(row)
         await eventually(lambda: len(rig.handled) == 1)
         # The consumer is cancelled and the message is back in the queue, not acked.
-        await eventually(lambda: rig.consumers() == 0 and rig.counts() == (1, 0))
+        await eventually(lambda: rig.counts_are((1, 0), consumers=0))
         assert subscriber.paused
         await eventually(lambda: rig.probes >= 3)
         assert len(rig.handled) == 1  # no redelivery loop while the database is away
         rig.worker.storage.unavailable = False
-        await eventually(lambda: rig.counts() == (0, 0) and rig.consumers() == 1)
+        await eventually(lambda: rig.counts_are((0, 0), consumers=1))
     assert len(rig.handled) == 2
     assert rig.worker.storage.payments[row.payment_id].status is not PaymentStatus.PENDING
     assert rig.worker.storage.outbox[row.message_id].handled_at is not None
-    assert rig.counts(rabbit.QUEUE_DLQ) == (0, 0)
+    assert await rig.counts(rabbit.QUEUE_DLQ) == (0, 0)
 
 
 @pytest.mark.case("MQ-10", "FLT-10")
@@ -264,12 +279,12 @@ async def test_poison_message_is_quarantined_on_the_fifth_failure(
         assert subscriber.paused
         assert len(rig.handled) == 1
         # FLT-10: no unconditional ACK, consumption paused, the message back in the queue.
-        await eventually(lambda: rig.counts() == (1, 0))
-        assert rig.consumers() == 0
+        await eventually(lambda: rig.counts_are((1, 0)))
+        assert await rig.consumers() == 0
         await rig.send_task(healthy)
         gate.opened.set()
-        await eventually(lambda: rig.counts(rabbit.QUEUE_DLQ)[0] == 1)
-        await eventually(lambda: rig.counts() == (0, 0))
+        await eventually(lambda: rig.counts_are((1, 0), rabbit.QUEUE_DLQ))
+        await eventually(lambda: rig.counts_are((0, 0)))
         await eventually(
             lambda: rig.worker.storage.outbox[healthy.message_id].handled_at is not None
         )
@@ -295,7 +310,8 @@ async def test_duplicate_delivery_is_acked_without_side_effects(
         await eventually(lambda: rig.worker.storage.outbox[row.message_id].handled_at is not None)
         commits = rig.worker.storage.commits
         await rig.send_task(row)
-        await eventually(lambda: len(rig.handled) == 2 and rig.counts() == (0, 0))
+        await eventually(lambda: len(rig.handled) == 2)
+        await eventually(lambda: rig.counts_are((0, 0)))
     assert len(rig.worker.gateway.requests) == 1
     assert rig.worker.storage.commits == commits
-    assert rig.counts(rabbit.QUEUE_DLQ) == (0, 0)
+    assert await rig.counts(rabbit.QUEUE_DLQ) == (0, 0)

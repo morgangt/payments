@@ -1,27 +1,23 @@
-"""Throwaway PostgreSQL 17 for the outbox and LISTEN integration tests (test plan §9.2).
+"""Databases of their own for the outbox and LISTEN integration tests (test plan §9.2).
 
-A container with a random name and a random loopback port is started per test module and
-removed afterwards. ``PAYMENTS_IT_PG_ADMIN_URL`` (``postgresql://user:password@host:port/db``)
-points the tests at an existing server instead, for runners without Docker.
+:func:`postgres_server` gives the PostgreSQL test account of
+:mod:`tests.integration.services`: a container with a random name and a random loopback port,
+started per test module and removed afterwards, or the test stack's server inside ``qa``.
 
 Each run gets its own database and its own roles with random suffixes, laid out like the
 compose init script (spec §2.2, §7.3, §8.1): the schema owner applies migration 0001, the
 worker role gets SELECT/INSERT/UPDATE through ``ALTER DEFAULT PRIVILEGES`` (SELECT only on
-``alembic_version``, DELETE never) and the role timeouts of §2.2.
+``alembic_version``, DELETE never) and the role timeouts of §2.2. The test account owns
+nothing there itself; it acts for the roles it created (arranging rows, ending sessions).
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import secrets
-import shutil
-import subprocess
-import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final
@@ -30,17 +26,17 @@ from uuid import UUID
 import asyncpg
 from alembic import command
 from pydantic import SecretStr
-from sqlalchemy.engine import URL, Connection, make_url
+from sqlalchemy.engine import URL, Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from payments.domain.constants import TaskKind
 from payments.domain.messages import build_envelope
+from tests.integration import services
+from tests.integration.services import PgAccount, create_login_role, drop_database, drop_role
+from tests.integration.services import quote as _quote
 from tests.migration_support import alembic_config
 
-IMAGE: Final = os.environ.get("PAYMENTS_IT_PG_IMAGE", "postgres:17.12-trixie")
-ADMIN_URL_ENV: Final = "PAYMENTS_IT_PG_ADMIN_URL"
-READY_TIMEOUT_SECONDS: Final = 60.0
 WORKER_ROLE_SETTINGS: Final = {
     "lock_timeout": "5s",
     "statement_timeout": "10s",
@@ -48,23 +44,8 @@ WORKER_ROLE_SETTINGS: Final = {
     "timezone": "UTC",
 }
 
-
-@dataclass(frozen=True, slots=True)
-class PgServer:
-    host: str
-    port: int
-    user: str
-    password: SecretStr
-    database: str
-
-    async def connect(self, database: str | None = None) -> asyncpg.Connection:
-        return await asyncpg.connect(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            password=self.password.get_secret_value(),
-            database=database or self.database,
-        )
+# The test account of the server; the name is kept for the suites that import it.
+PgServer = PgAccount
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,95 +80,14 @@ class OutboxDatabase:
         )
 
     async def admin(self) -> asyncpg.Connection:
-        """Superuser connection to this database, for arranging rows and terminating backends."""
+        """The test account in this database, for arranging rows and terminating backends."""
         return await self.server.connect(self.name)
-
-
-def _docker(*args: str, env: dict[str, str] | None = None) -> str:
-    docker = shutil.which("docker")
-    assert docker is not None, "integration tests need Docker or " + ADMIN_URL_ENV
-    result = subprocess.run(
-        [docker, *args], check=True, capture_output=True, text=True, timeout=120, env=env
-    )
-    return result.stdout.strip()
-
-
-async def _wait_ready(server: PgServer) -> None:
-    deadline = time.monotonic() + READY_TIMEOUT_SECONDS
-    while True:
-        try:
-            connection = await server.connect()
-        except OSError, asyncpg.PostgresError, asyncpg.InterfaceError:
-            if time.monotonic() > deadline:
-                raise
-            await asyncio.sleep(0.25)
-            continue
-        try:
-            await connection.fetchval("SELECT 1")
-            return
-        finally:
-            await connection.close()
-
-
-@contextmanager
-def _container() -> Iterator[PgServer]:
-    name = f"payments-it-pg-{secrets.token_hex(6)}"
-    password = secrets.token_hex(32)
-    # The password travels in the environment of ``docker`` only, never in argv.
-    _docker(
-        "run",
-        "--detach",
-        "--rm",
-        "--name",
-        name,
-        "--label",
-        "payments.it=outbox",
-        "--env",
-        "POSTGRES_PASSWORD",
-        "--publish",
-        "127.0.0.1::5432",
-        "--tmpfs",
-        "/var/lib/postgresql/data",
-        IMAGE,
-        "-c",
-        "fsync=off",
-        "-c",
-        "full_page_writes=off",
-        env={**os.environ, "POSTGRES_PASSWORD": password},
-    )
-    try:
-        host, _, port = _docker("port", name, "5432/tcp").splitlines()[0].rpartition(":")
-        yield PgServer(host, int(port), "postgres", SecretStr(password), "postgres")
-    finally:
-        _docker("rm", "--force", "--volumes", name)
 
 
 @asynccontextmanager
 async def postgres_server() -> AsyncIterator[PgServer]:
-    external = os.environ.get(ADMIN_URL_ENV)
-    if external:
-        url = make_url(external)
-        assert url.host and url.username and url.password is not None
-        yield PgServer(
-            url.host,
-            url.port or 5432,
-            url.username,
-            SecretStr(str(url.password)),
-            url.database or "postgres",
-        )
-        return
-    with _container() as server:
-        await _wait_ready(server)
-        yield server
-
-
-def _quote(identifier: str) -> str:
-    assert identifier.replace("_", "").isalnum()
-    return f'"{identifier}"'
-
-
-def _literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    async with services.pg_account() as account:
+        yield account
 
 
 async def _migrate(database: OutboxDatabase) -> None:
@@ -223,43 +123,43 @@ async def outbox_database(server: PgServer) -> AsyncIterator[OutboxDatabase]:
         _quote(database.migrator),
         _quote(database.worker),
     )
-    admin = await server.connect()
+    # Whatever setup step fails, the cleanup below drops what exists (IF EXISTS).
     try:
-        await admin.execute(
-            f"CREATE ROLE {migrator} LOGIN PASSWORD "
-            f"{_literal(database.migrator_password.get_secret_value())}"
-        )
-        await admin.execute(
-            f"CREATE ROLE {worker} LOGIN PASSWORD "
-            f"{_literal(database.worker_password.get_secret_value())}"
-        )
-        for name, value in WORKER_ROLE_SETTINGS.items():
-            await admin.execute(f"ALTER ROLE {worker} SET {name} = {_literal(value)}")
-        await admin.execute(f"CREATE DATABASE {db} OWNER {migrator}")
-        await admin.execute(f"REVOKE ALL ON DATABASE {db} FROM PUBLIC")
-        await admin.execute(f"GRANT CONNECT ON DATABASE {db} TO {worker}")
-    finally:
-        await admin.close()
-    owner = await server.connect(database.name)
-    try:
-        await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-        await owner.execute(f"GRANT USAGE ON SCHEMA public TO {worker}")
-        await owner.execute(
-            f"ALTER DEFAULT PRIVILEGES FOR ROLE {migrator} IN SCHEMA public "
-            f"GRANT SELECT, INSERT, UPDATE ON TABLES TO {worker}"
-        )
-        await _migrate(database)
-        await owner.execute(f"REVOKE INSERT, UPDATE ON alembic_version FROM {worker}")
-    finally:
-        await owner.close()
-    try:
+        admin = await server.connect()
+        try:
+            await create_login_role(
+                admin, database.migrator, database.migrator_password.get_secret_value()
+            )
+            await create_login_role(
+                admin,
+                database.worker,
+                database.worker_password.get_secret_value(),
+                WORKER_ROLE_SETTINGS,
+            )
+            await admin.execute(f"CREATE DATABASE {db} OWNER {migrator}")
+            await admin.execute(f"REVOKE ALL ON DATABASE {db} FROM PUBLIC")
+            await admin.execute(f"GRANT CONNECT ON DATABASE {db} TO {worker}")
+        finally:
+            await admin.close()
+        owner = await server.connect(database.name)
+        try:
+            await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            await owner.execute(f"GRANT USAGE ON SCHEMA public TO {worker}")
+            await owner.execute(
+                f"ALTER DEFAULT PRIVILEGES FOR ROLE {migrator} IN SCHEMA public "
+                f"GRANT SELECT, INSERT, UPDATE ON TABLES TO {worker}"
+            )
+            await _migrate(database)
+            await owner.execute(f"REVOKE INSERT, UPDATE ON alembic_version FROM {worker}")
+        finally:
+            await owner.close()
         yield database
     finally:
         admin = await server.connect()
         try:
-            await admin.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
-            await admin.execute(f"DROP ROLE IF EXISTS {worker}")
-            await admin.execute(f"DROP ROLE IF EXISTS {migrator}")
+            await drop_database(admin, database.name)
+            await drop_role(admin, database.worker)
+            await drop_role(admin, database.migrator)
         finally:
             await admin.close()
 

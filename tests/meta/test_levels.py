@@ -32,10 +32,10 @@ def test_base_levels_are_the_suites_of_qa() -> None:
     assert level_problem(["mutation", "unit"]) == "several level markers: mutation, unit"
 
 
-@pytest.mark.parametrize("refinement", ["concurrency", "fault"])
+@pytest.mark.parametrize("refinement", ["concurrency", "fault", "docker_host"])
 def test_refinements_go_with_integration(refinement: str) -> None:
     assert level_problem(["integration", refinement]) is None
-    assert level_problem(["integration", "concurrency", "fault"]) is None
+    assert level_problem(["integration", "concurrency", "fault", "docker_host"]) is None
     assert level_problem([refinement]) == "no level marker"
     assert level_problem(["unit", refinement]) == (
         f"{refinement} is only valid together with integration"

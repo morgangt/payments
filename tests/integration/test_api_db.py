@@ -57,7 +57,7 @@ def _assert_no_details(response: httpx.Response, server: pg.PgServer) -> None:
         "pk_",
         "asyncpg",
         "sqlalchemy",
-        f"{pg.HOST}:{server.port}",
+        f"{server.host}:{server.port}",
         server.passwords[pg.API_ROLE],
     ):
         assert leak not in text

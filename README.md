@@ -783,17 +783,17 @@ api "$API/api/v1/payments/$PAYMENT_ID"
 
 Полный набор из §8.3 спецификации выполняется в отдельном проекте Compose (`QA_PROJECT`), не
 трогая демо-стенд. Каталог прогона `artifacts/` монтируется в контейнер `qa`, который работает
-от uid 10001, и должен быть пуст перед `qa check`; если его создаст сам Docker, он будет
-принадлежать root и `qa` не сможет в него писать, поэтому каталог создаётся заранее и
-передаётся uid 10001 (временно, до шага bootstrap из ветки feature/qa-in-container):
+от uid 10001, и должен быть пуст перед `qa check`. Его готовит `bootstrap-test` вместе с
+`.secrets-test/`: каталог, который создал Docker или пустой каталог хоста, переходит uid 10001
+с режимом 0755 (хост читает отчёты); каталог uid 10001 остаётся как есть; непустой чужой
+каталог отклоняется. Внутри контейнера видна уже цель символической ссылки, поэтому то, что
+`artifacts` и `.secrets-test` — не ссылки, проверяется на хосте, до запуска:
 
 <!-- clean-clone: keep-going -->
 ```bash
 export QA_PROJECT="${QA_PROJECT:-payments-qa}"
-mkdir -p -m 0755 artifacts                   # каталог прогона: владелец — uid 10001 из qa
-PYTHON_IMAGE="$(sed -n 's/^ARG PYTHON_IMAGE=//p' Dockerfile | head -n 1)"
-docker run --rm --network none -v "$PWD/artifacts:/a" "$PYTHON_IMAGE" chown 10001:10001 /a
-docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test
+test ! -L artifacts && test ! -L .secrets-test && \
+    docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test
 docker compose -p "$QA_PROJECT" -f compose.test.yaml config --quiet
 docker compose -p "$QA_PROJECT" -f compose.test.yaml build
 docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps qa check
@@ -841,8 +841,14 @@ docker compose -p "$QA_PROJECT" -f compose.test.yaml down -v --remove-orphans
 docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps --entrypoint find qa /app/artifacts -mindepth 1 -delete
 ```
 
+`qa test` работает только с сервисами стенда (`PAYMENTS_IT_SERVICES=external`) и Docker не
+вызывает; тесты с маркером `docker_host` (остановка брокера, memory alarm, лог сервера
+PostgreSQL, кластеры из init-скриптов) он исключает из выборки. Они — отдельный шаг на хосте
+(§8.4), см. [Разработка](#разработка).
+
 Локальный `pytest` без Docker (раздел [Разработка](#разработка)) тоже пишет в `artifacts/`
-(`cases/`, `hypothesis/`); чтобы не смешивать прогоны, задайте ему `ARTIFACTS_DIR`.
+(`cases/`, `hypothesis/`); после `bootstrap-test` каталог принадлежит uid 10001, поэтому
+локальному `pytest` задайте свой `ARTIFACTS_DIR`.
 
 Ещё две проверки на живых контейнерах, обе в собственных проектах с удалением томов и образов:
 
@@ -899,9 +905,6 @@ docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps --entryp
   Docker.
 - API опубликован через `api-proxy` (TCP-форвардер без секретов), а не портом самого API, как в
   тексте §8.1 — см. [Требования к хосту](#требования-к-хосту).
-- Каталог `artifacts/` для `qa` создаётся до прогона и передаётся uid 10001: иначе его создаёт
-  Docker от root, и `qa` не может писать отчёты. Это временный шаг; позже его заменит шаг
-  bootstrap (ветка feature/qa-in-container).
 - Кластеризация, ротация ключей без простоя, сверка с реальным провайдером и многоклиентская
   авторизация требуют отдельных решений.
 
@@ -953,9 +956,22 @@ main.** На прогоне 13.12.2026 gate P0 по `cases.json` не пройд
 ## Разработка
 
 - `uv run pytest tests` — быстрый набор без Docker (unit, property, contract).
-- `uv run pytest tests -m integration` — интеграционные тесты: каждый прогон поднимает
-  временный PostgreSQL 17 в Docker (случайные имя, порт и пароли), применяет миграции от роли
-  `migrator` и удаляет контейнер в конце.
+- `uv run pytest tests -m integration` — интеграционные тесты. Где взять PostgreSQL и
+  RabbitMQ, задаёт `PAYMENTS_IT_SERVICES`, без запасного варианта при ошибке:
+  - `docker` (по умолчанию, хост) — временные контейнеры тех же образов, что в
+    `compose.test.yaml` (случайные имена, порты на 127.0.0.1 и пароли), удаляются в конце;
+  - `external` (контейнер `qa`, переменные задаёт `compose.test.yaml`) — сервисы `postgres` и
+    `rabbitmq` тестового стенда по именам `PAYMENTS_IT_PG_HOST` и `PAYMENTS_IT_AMQP_HOST`,
+    пароли из `/run/secrets/db_test_password` и `/run/secrets/amqp_test_password`.
+
+  В обоих режимах тесты работают только от тестовых учёток `payments_test`, без суперпользователя:
+  каждый прогон создаёт свою БД и свои роли (члены группы `payments_it`), применяет миграции от
+  своей роли-владельца и всё удаляет; каждому тесту — свой vhost RabbitMQ через management API.
+- `uv run pytest tests -m docker_host` — отдельный шаг на хосте (§8.4), только в режиме
+  `docker`: тесты, которые управляют контейнером или смотрят в него, — остановка приложения
+  брокера и memory alarm (OB-02, тайм-аут публикации, готовность подписки; их варианты через
+  TCP-релей идут и в `qa test`), лог сервера PostgreSQL, роль `payments_diag` и `pg_hba.conf`
+  на кластерах, поднятых из `tools/init-db.sh`. `qa test` их исключает из выборки.
 - `uv run pytest -m e2e tests/e2e` — E2E-набор (OPS-01, 03, 04, 05, 06, 08, 10, 12 и SEC-10).
   Запускается с хоста, где есть Docker, — «со стороны CI» (§8.4): набор сам поднимает проект
   `e2e-<random>` из `compose.test.yaml` с образами под тегом `IMAGE_TAG=<проект>` (имя
@@ -995,10 +1011,11 @@ main.** На прогоне 13.12.2026 gate P0 по `cases.json` не пройд
 | 0.2 | aio-pika `basic.return` | Публикация через aio-pika напрямую, отдельное соединение, канал с `publisher_confirms=True` и `on_return_raises=True`, `mandatory=True` (`ConfirmedPublisher`). Немаршрутизируемая публикация поднимает `PublishError` (подкласс `DeliveryError`), хотя брокер присылает `basic.ack`; канал остаётся открытым. Без `on_return_raises` — и через FastStream с каналом по умолчанию — return приходит значением, а не ошибкой, поэтому FastStream для публикации не используется. Nack брокера — `DeliveryError`. Тайм-аут confirm — неизвестный исход: сообщение может попасть в очередь позже. aiormq сопоставляет return с публикацией по `message_id`, поэтому публикации в одном канале идут последовательно. Публикация в отсутствующий exchange закрывает канал (404), robust-канал открывается заново сам |
 | 0.5 | Compose `up --wait` + one-shot | `migrate` с `restart: "no"`, `api` и `consumer` зависят от него через `service_completed_successfully`. `up -d --wait` ждёт кода 0 миграции и здоровья остальных; при ненулевом коде команда падает, зависимые сервисы не стартуют. `up --wait migrate` (сам one-shot без healthcheck) не ждёт выхода и возвращает 0 даже при упавшей миграции, поэтому отдельно миграции запускаются только через `run --rm --no-deps migrate`. Повторный `up` перезапускает завершившийся `migrate` (`upgrade head` идемпотентен). Минимум: Docker Engine ≥ 25, Compose ≥ 2.24; проверено на Engine 29.1.3, Compose 5.8.1 |
 
-Интеграционные тесты по умолчанию не выбираются. Запуск с одноразовым брокером в Docker (случайный порт на 127.0.0.1, контейнер удаляется после прогона):
+Интеграционные тесты по умолчанию не выбираются. На хосте они берут одноразовый брокер в Docker (случайный порт на 127.0.0.1, контейнер удаляется после прогона); в контейнере `qa` — брокер тестового стенда (`PAYMENTS_IT_SERVICES=external`, см. [Разработка](#разработка)). Тесты, которые останавливают брокер или включают memory alarm, помечены `docker_host` и запускаются отдельным шагом на хосте:
 
 ```bash
 .venv/bin/pytest -m integration tests/integration
+.venv/bin/pytest -m docker_host tests/integration
 ```
 
 ## Требования к хосту

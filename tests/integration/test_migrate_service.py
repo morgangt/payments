@@ -53,7 +53,7 @@ async def upgrade(server: pg.PgServer, database: str) -> str:
         "head",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env={**server.env(), "DB_NAME": database},
+        env={**server.env(pg.MIGRATOR_ROLE), "DB_NAME": database},
         cwd=pg.ROOT,
     )
     out, err = await process.communicate()

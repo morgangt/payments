@@ -116,6 +116,8 @@ readonly DENIED='permission denied|must be owner'
 # Every row of pg_db_role_setting as role|database|settings ('*' for all). Role settings are
 # defaults a role may change on itself (ALTER ROLE ... SET); this pins them from outside.
 readonly ROLE_SETTINGS_SQL="SELECT coalesce(r.rolname, '*'), coalesce(d.datname, '*'), array_to_string(s.setconfig, ',') FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase ORDER BY 1, 2"
+# Every membership between roles outside pg_*, as role|member|admin|inherit|set, one per line.
+readonly MEMBERSHIPS_SQL="SELECT format('%s|%s|%s|%s|%s', r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option) FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolname !~ '^pg_' AND m.rolname !~ '^pg_' ORDER BY r.rolname, m.rolname"
 # Roles other than a superuser that may run a server-side large-object writer, one per line.
 readonly LO_WRITERS_SQL="SELECT r.rolname || ' ' || p.oid::regprocedure FROM pg_roles r CROSS JOIN pg_proc p WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname IN ('lo_creat', 'lo_create', 'lo_from_bytea', 'lo_import', 'lo_open', 'lo_put', 'lowrite', 'lo_truncate', 'lo_truncate64', 'lo_unlink') AND has_function_privilege(r.oid, p.oid, 'EXECUTE') ORDER BY 1"
 readonly API_SETTINGS='search_path=app,TimeZone=UTC,lock_timeout=3s,statement_timeout=5s,idle_in_transaction_session_timeout=15s'
@@ -312,9 +314,9 @@ check "policy: resolved compose.test.yaml (--profile '*')" policy test -f compos
 check "policy: resolved compose.yaml + compose.dev.yaml, dev rules (--profile '*')" \
     policy dev -f compose.yaml -f compose.dev.yaml
 check "policy: resolved compose.bootstrap.yaml (--profile '*')" policy bootstrap -f compose.bootstrap.yaml
-expect "qa image: the test plan is in the build context, the other docs are not" "plan-only" \
+expect "qa image: the spec and the test plan are in the build context, the other docs are not" "spec-and-plan" \
     docker run --rm --network none --read-only --entrypoint sh "payments-qa:$IMAGE_TAG" -c '
-        ls /app/docs | tr "\n" " " | grep -qx "payments-test-plan-v1.2.md " && echo plan-only'
+        ls /app/docs | tr "\n" " " | grep -qx "payments-spec-v1.2.md payments-test-plan-v1.2.md " && echo spec-and-plan'
 
 expect "runtime image: user app, no uv/pip/compiler, no test dependencies, bytecode compiled" \
     "10001 none none 1" \
@@ -347,15 +349,16 @@ check "migrate: alembic upgrade head again" "${TEST[@]}" run --rm --no-deps migr
 expect "alembic_version holds the single head" "0001" admin "SELECT version_num FROM app.alembic_version"
 
 section "PostgreSQL: roles"
-expect "only payments_admin is a superuser; app roles cannot create roles, replicate or bypass RLS; only payments_test creates databases" \
-    "$(printf '%s\n' 'migrator|f|f|f|f|f' 'payments_admin|t|t|t|t|t' 'payments_api|f|f|f|f|f' 'payments_test|f|t|f|f|f' 'payments_worker|f|f|f|f|f')" \
+expect "only payments_admin is a superuser; app roles cannot create roles, replicate or bypass RLS; only payments_test creates databases and roles" \
+    "$(printf '%s\n' 'migrator|f|f|f|f|f' 'payments_admin|t|t|t|t|t' 'payments_api|f|f|f|f|f' 'payments_it|f|f|f|f|f' 'payments_test|f|t|t|f|f' 'payments_worker|f|f|f|f|f')" \
     admin "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname !~ '^pg_' ORDER BY 1"
 expect "no postgres/guest-style default role" "0" admin "SELECT count(*) FROM pg_roles WHERE rolname IN ('postgres', 'guest', 'admin')"
 expect "passwords are stored as SCRAM-SHA-256" "t" \
     admin "SELECT bool_and(rolpassword LIKE 'SCRAM-SHA-256\$%') FROM pg_authid WHERE rolcanlogin"
 expect "role settings: exactly those of init-db.sh, none per database or for a whole database" \
     "$(printf '%s\n' 'migrator|*|search_path=app,TimeZone=UTC' "payments_api|*|$API_SETTINGS" \
-        'payments_test|*|search_path=app,TimeZone=UTC' "payments_worker|*|$WORKER_SETTINGS")" \
+        'payments_test|*|createrole_self_grant=set, inherit,search_path=app,TimeZone=UTC' \
+        "payments_worker|*|$WORKER_SETTINGS")" \
     admin "$ROLE_SETTINGS_SQL"
 expect "large objects: only the administrator may create or write them (payments)" "" \
     admin "$LO_WRITERS_SQL"
@@ -406,12 +409,40 @@ check "migrator: DDL in schema app (rolled back)" \
 refused "payments_test: no table privileges of its own" "$DENIED" tester "SELECT count(*) FROM app.payments"
 expect "payments_test: SET ROLE payments_api works (for integration tests)" "1" \
     tester "SET ROLE payments_api; SELECT count(*) FROM payments"
+refused "payments_test: cannot alter the stack's roles" "$DENIED" \
+    tester "ALTER ROLE payments_api NOLOGIN" postgres
+refused "payments_test: cannot grant itself the stack's roles" "$DENIED" \
+    tester "GRANT payments_api TO payments_test WITH INHERIT TRUE" postgres
+# pg_hba admits the role (it gets as far as the CONNECT privilege it lacks), then it is dropped.
+check "payments_test: a login role it creates in payments_it is admitted from the data network" \
+    "${TEST[@]}" exec -T postgres sh -c '
+        export PGPASSWORD="$(cat /run/secrets/db_test_password)"
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP ROLE IF EXISTS stack_check_it" -c "CREATE ROLE stack_check_it LOGIN IN ROLE payments_it PASSWORD '"'"'stack-check'"'"'" || exit 1
+        PGPASSWORD=stack-check psql -X -q -h postgres -U stack_check_it -d postgres -c "SELECT 1" 2>&1 | grep -q "permission denied for database"
+        status=$?
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP ROLE stack_check_it" && exit $status'
 check "payments_test: creates an isolated database and applies init-db.sql there" \
     "${TEST[@]}" exec -T postgres sh -c '
         export PGPASSWORD="$(cat /run/secrets/db_test_password)"
         psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP DATABASE IF EXISTS stack_check_db" -c "CREATE DATABASE stack_check_db" &&
         psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d stack_check_db -f /etc/postgresql/init-db.sql &&
         psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP DATABASE stack_check_db"'
+
+# payments_test administers payments_it, so it can make the administrator a member; pg_hba.conf
+# must still reject the administrator from the data network.
+check "payments_admin: rejected from the data network, even as a member of payments_it" \
+    "${TEST[@]}" exec -T postgres sh -c '
+        export PGPASSWORD="$(cat /run/secrets/db_test_password)"
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "GRANT payments_it TO payments_admin" || exit 1
+        PGPASSWORD="$(cat /run/secrets/db_admin_password)" psql -X -q -h postgres -U payments_admin -d postgres -c "SELECT 1" 2>&1 | grep -q "pg_hba.conf rejects connection"
+        status=$?
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "REVOKE payments_it FROM payments_admin" && exit $status'
+# Nothing inside PostgreSQL stops payments_test from handing a role it administers (its own,
+# payments_it) to the stack's roles: the exact memberships are pinned from outside.
+expect "role memberships: exactly those of init-db.sh, all of them payments_test's" \
+    "$(printf '%s\n' 'migrator|payments_test|f|f|t' 'payments_api|payments_test|f|f|t' \
+        'payments_it|payments_test|t|f|f' 'payments_worker|payments_test|f|f|t')" \
+    admin "$MEMBERSHIPS_SQL"
 
 section "RabbitMQ: accounts"
 rabbit_users() { "${TEST[@]}" exec -T rabbitmq rabbitmqctl -q list_users --no-table-headers | sort; }
@@ -538,6 +569,7 @@ expect "local role settings: exactly those of init-db.sh, none per database or f
 expect "local roles: a connection limit only for payments_diag (3)" \
     "$(printf '%s\n' 'migrator|-1' 'payments_api|-1' 'payments_diag|3' 'payments_worker|-1')" \
     local_admin "SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname IN ('migrator', 'payments_api', 'payments_diag', 'payments_worker') ORDER BY 1"
+expect "local roles: no memberships at all" "" local_admin "$MEMBERSHIPS_SQL"
 check "local: up -d --wait consumer (rabbitmq healthy -> consumer healthy)" \
     "${LOCAL[@]}" up -d --wait --wait-timeout 180 consumer
 expect "consumer: diagnostics default to payments_diag, apart from the worker's DB_USER" \

@@ -247,6 +247,11 @@ services:
     environment:
       APP_ENV: test
       E2E_API_URL: http://api:8000
+      # `qa test`: the integration suites use the services below with the test accounts
+      # (tests/integration/services.py), never Docker.
+      PAYMENTS_IT_SERVICES: external
+      PAYMENTS_IT_PG_HOST: postgres
+      PAYMENTS_IT_AMQP_HOST: rabbitmq
     secrets:
       - api_key
       - webhook_key

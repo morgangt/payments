@@ -13,9 +13,14 @@
 #   payments_diag    read-only diagnostics, payments.tools.diag (DB_DIAG_ROLE=true):
 #                    SELECT only, at most 3 connections        secret db_diag_password
 #   payments_test    test stack only (DB_TEST_ROLE=true):   secret db_test_password
-#                    creates isolated databases and may SET ROLE to the three roles above
+#                    creates isolated databases and the login roles of the integration suites
+#                    (members of the group payments_it); may SET ROLE to migrator, payments_api
+#                    and payments_worker
 #
-# None of them is a superuser or may create roles; only payments_test may create databases.
+# None of them is a superuser; only payments_test may create databases and roles. Since
+# PostgreSQL 16 a CREATEROLE role manages only roles it holds ADMIN OPTION on: payments_test
+# gets it on the roles it creates and on payments_it, never on the roles above or
+# payments_admin, and cannot hand out SUPERUSER, REPLICATION or BYPASSRLS.
 # No role but the administrator may create or write server-side large objects.
 # Passwords travel to psql through its environment (\getenv), never through argv, and the
 # session suppresses statement logging so a failing CREATE ROLE cannot write one to the log.
@@ -135,14 +140,26 @@ ALTER ROLE payments_diag SET idle_in_transaction_session_timeout = '30s';
 
 \if :with_test_role
 \getenv pw_test PW_TEST
--- Integration tests create one database per run (it owns them) and apply init-db.sql there;
--- SET ROLE (without inheriting privileges) lets them act as migrator, API or worker.
-CREATE ROLE payments_test LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOREPLICATION NOBYPASSRLS
+-- The integration suites (tests/integration/services.py) create their own databases and their
+-- own login roles for the services, run the migrations as those and drop everything at the end.
+-- Their roles join payments_it, the group tools/pg_hba.conf admits from the data network;
+-- createrole_self_grant gives payments_test SET and INHERIT on each, so it can arrange rows,
+-- change grants and end sessions for them. SET ROLE (without inheriting privileges) to the
+-- stack's own roles stays for checks against the `payments` database. ADMIN OPTION on
+-- payments_it is what `CREATE ROLE ... IN ROLE payments_it` needs; it also lets payments_test
+-- add any role to the group, so pg_hba.conf rejects the administrator from the network before
+-- the group's line, and tools/stack_check.sh pins every membership.
+CREATE ROLE payments_it NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE payments_test LOGIN CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS
     PASSWORD :'pw_test';
 GRANT migrator, payments_api, payments_worker TO payments_test WITH INHERIT FALSE, SET TRUE;
+GRANT payments_it TO payments_test WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+ALTER ROLE payments_test SET createrole_self_grant = 'set, inherit';
 ALTER ROLE payments_test SET search_path = app;
 ALTER ROLE payments_test SET timezone = 'UTC';
 GRANT CONNECT ON DATABASE postgres TO payments_test;
+-- A superuser-only setting a deadlock scenario needs in its own session (who detects a cycle).
+GRANT SET ON PARAMETER deadlock_timeout TO payments_test;
 \endif
 SQL
 

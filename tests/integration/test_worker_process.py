@@ -8,9 +8,11 @@ by the API's repository (T1 and ``NOTIFY``), exactly as ``POST /api/v1/payments`
 The compose mock URL cannot be resolved on the host, so the tests of a delivered webhook run
 the same entry point through ``tests/worker_main_child.py``, which only routes
 ``webhook-mock:8080`` to the real mock started here, or ``tests/worker_gateway_child.py``,
-which also builds the emulator in a given mode with the shortest pause (2 s). The other tests
-run the module itself; their webhooks fail to resolve, which exercises the retry schedule and
-the DLQ on the way.
+which also builds the emulator in a given mode with the shortest pause (2 s). The full payment
+of PAY-03 runs the same child with ``webhook-mock:8080`` routed to a loopback port nobody
+listens on: every delivery is refused, wherever the test runs (inside ``qa`` the name resolves
+to the test stack's own mock), which exercises the retry schedule and the DLQ on the way. The
+other tests run the module itself and deliver no webhook.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import pytest
 
 from payments.adapters import rabbit
 from payments.domain.constants import GatewayFailureMode, TaskKind
+from tests.integration.support import free_port
 from tests.integration.worker_process import (
     GRACE_SECONDS,
     START_SECONDS,
@@ -84,7 +87,8 @@ async def settled_in_flight(stack: Stack, payment_id: UUID, pause: float = 0.5) 
 async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
     stack: Stack,
 ) -> None:
-    async with worker(stack, SHUTDOWN_SECONDS="0.1") as child:
+    refused = {"IT_WEBHOOK_MOCK_PORT": str(free_port())}
+    async with worker(stack, "tests.worker_main_child", SHUTDOWN_SECONDS="0.1", **refused) as child:
         await child.until("worker.started")
         await wait_healthy(stack)
 
@@ -101,11 +105,8 @@ async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
         assert settled["webhook_attempts"] == 3
         assert settled["last_webhook_error"] in {"network_error", "timeout"}
 
-        def dead_letter_queued() -> int:
-            return stack.queue(rabbit.QUEUE_DLQ)[0]
-
         async def dlq_depth() -> int:
-            return dead_letter_queued()
+            return (await stack.queue(rabbit.QUEUE_DLQ))[0]
 
         await eventually(dlq_depth, lambda depth: depth == 1)
         assert healthy(stack)
@@ -122,7 +123,7 @@ async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
     assert not stack.heartbeat.exists()
     assert (await stack.payment(second))["status"] == "pending"
     assert (await stack.first_task(second))["handled_at"] is None
-    assert stack.queue(rabbit.QUEUE_WORK) == (1, 0)  # back in the queue, not acknowledged
+    assert await stack.queue(rabbit.QUEUE_WORK) == (1, 0)  # back in the queue, not acknowledged
     actions = child.actions()
     assert actions.index("worker.shutdown_requested") < actions.index("worker.stopped")
     assert actions[-1] == "worker.stopped", json.dumps(child.logs[-8:])
@@ -131,7 +132,7 @@ async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
     assert_clean_output(child, stack, stderr)
 
     # The next process gets the redelivered message and finishes the payment.
-    async with worker(stack) as again:
+    async with worker(stack, "tests.worker_main_child", **refused) as again:
         await again.until("worker.started")
 
         async def payment_of_second() -> Any:
@@ -182,7 +183,7 @@ async def test_webhook_reaches_the_mock_and_sigterm_waits_for_the_handler(
     finished = await stack.payment(second)
     assert finished["status"] == "succeeded"
     assert (await stack.first_task(second))["handled_at"] is not None
-    assert stack.queue(rabbit.QUEUE_WORK) == (0, 0)
+    assert await stack.queue(rabbit.QUEUE_WORK) == (0, 0)
     assert not stack.heartbeat.exists()
     assert child.logs[-1]["action"] == "worker.stopped"
     assert child.logs[-1]["exit_code"] == 0
@@ -246,7 +247,7 @@ async def test_transient_mode_exhausts_the_stage_dead_letters_and_notifies(
         row = await eventually(payment, lambda r: r["webhook_status"] == "delivered", 60)
 
         async def dlq_depth() -> int:
-            return stack.queue(rabbit.QUEUE_DLQ)[0]
+            return (await stack.queue(rabbit.QUEUE_DLQ))[0]
 
         await eventually(dlq_depth, lambda depth: depth == 1)
         view = await mock.event(row["event_id"])
