@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import textwrap
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -363,6 +363,10 @@ def test_commit_is_informational(root: Path, env: dict[str, str]) -> None:
     assert _summary(root)["commit"] == SHA
 
 
+def _unhashable(root: Path, artifacts: Path) -> str:
+    raise qa.Unhashable("src/x.py: not a regular file")
+
+
 @pytest.mark.parametrize("command", ["check", "unit"])
 def test_inputs_that_cannot_be_hashed_stop_the_run(
     root: Path,
@@ -371,11 +375,11 @@ def test_inputs_that_cannot_be_hashed_stop_the_run(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(qa, "inputs_hash", lambda root, artifacts: None)
+    monkeypatch.setattr(qa, "inputs_digest", _unhashable)
     fake = FakeExecute()
     assert _qa(root, env, fake, command) == 2
     assert fake.calls == []
-    assert "cannot hash the project inputs" in capsys.readouterr().err
+    assert "cannot hash the project inputs: src/x.py: not a regular file" in capsys.readouterr().err
     assert not (root / "artifacts" / "qa-run.json").exists()
 
 
@@ -383,7 +387,7 @@ def test_inputs_that_stop_hashing_refuse_to_continue(
     root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert _qa(root, env, FakeExecute(), "unit") == 0
-    monkeypatch.setattr(qa, "inputs_hash", lambda root, artifacts: None)
+    monkeypatch.setattr(qa, "inputs_digest", _unhashable)
     fake = FakeExecute()
     assert _qa(root, env, fake, "test") == 2
     assert fake.calls == []
@@ -999,7 +1003,7 @@ def test_signals_are_held_while_the_records_are_written(
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
-def test_a_signal_while_the_records_are_written_stops_the_command_after_them(
+def test_a_signal_while_the_records_are_written_is_recorded_as_an_interrupt(
     root: Path,
     env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1007,26 +1011,119 @@ def test_a_signal_while_the_records_are_written_stops_the_command_after_them(
     sig: signal.Signals,
 ) -> None:
     write = run_report.write
+    raised: list[int] = []
 
     def interrupted(**kwargs: Any) -> dict[str, Any]:
-        signal.raise_signal(sig)  # Ctrl-C or ``docker stop`` in the middle of writing
+        if not raised:
+            raised.append(sig)
+            signal.raise_signal(sig)  # Ctrl-C or ``docker stop`` in the middle of writing
         return write(**kwargs)
 
     monkeypatch.setattr(run_report, "write", interrupted)
     assert _qa(root, env, FakeExecute(), "unit") == 130
-    assert _report(root)["steps"][-1]["step"] == "pytest"  # the records were completed
-    assert "qa: interrupted after the run's records were written" in capsys.readouterr().err
+    summary = _summary(root)
+    assert len(summary["invocations"]) == 1  # written again in place, not appended
+    invocation = summary["invocations"][0]
+    assert (invocation["exit_code"], invocation["interrupted"], invocation["passed"]) == (
+        130,
+        True,
+        False,
+    )
+    assert summary["passed"] is False
+    report = _report(root)
+    assert (report["result"], report["passed"]) == ("failed", False)
+    captured = capsys.readouterr()
+    assert "qa unit: INTERRUPTED" in captured.out
+    assert "qa: interrupted" in captured.err
 
 
+def test_a_signal_after_an_interrupt_while_the_records_are_written(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = run_report.write
+    raised: list[int] = []
+
+    def interrupted(**kwargs: Any) -> dict[str, Any]:
+        if not raised:
+            raised.append(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+        return write(**kwargs)
+
+    def stop(argv: tuple[str, ...]) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_report, "write", interrupted)
+    assert _qa(root, env, FakeExecute(code=stop), "unit") == 130
+    assert len(_summary(root)["invocations"]) == 1
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_a_step_interrupts_it(
+    root: Path, env: dict[str, str], sig: signal.Signals
+) -> None:
+    def stop(argv: tuple[str, ...]) -> int:
+        signal.raise_signal(sig)
+        return 0  # never reached
+
+    assert _qa(root, env, FakeExecute(code=stop), "unit") == 130
+    steps = _summary(root)["invocations"][-1]["steps"]
+    assert [(s["command"], s["status"]) for s in steps] == [("unit", INTERRUPTED)]
+
+
+def test_a_second_signal_right_after_the_first_waits_for_the_records() -> None:
+    with qa.signal_guard() as signals:
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)  # stops the step
+        signal.raise_signal(signal.SIGINT)  # before the caller has even caught the first
+        assert signals.received == [signal.SIGINT]
+
+
+class Stray(Exception):
+    """Raised by a handler that is only in place outside the guard."""
+
+
+def _stray(signum: int, frame: object) -> None:
+    raise Stray(signum)
+
+
+@pytest.fixture
+def stray_handlers() -> Iterator[None]:
+    previous = {sig: signal.signal(sig, _stray) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@pytest.mark.usefixtures("stray_handlers")
+def test_a_second_signal_while_held_stops_at_once() -> None:
+    with qa.signal_guard() as signals:
+        signals.hold()
+        signal.raise_signal(signal.SIGTERM)  # waits for the records
+        with pytest.raises(Stray):
+            signal.raise_signal(signal.SIGTERM)  # a write that hangs: stop now
+        assert signal.getsignal(signal.SIGTERM) is _stray  # the previous handlers are back
+
+
+@pytest.mark.usefixtures("stray_handlers")
+def test_a_second_signal_stops_a_hung_write(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def hung(**kwargs: Any) -> dict[str, Any]:
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
+        raise AssertionError("not reached")
+
+    monkeypatch.setattr(run_report, "write", hung)
+    with pytest.raises(Stray):
+        _qa(root, env, FakeExecute(), "unit")
+
+
+@pytest.mark.usefixtures("stray_handlers")
 def test_a_signal_while_the_e2e_summary_is_checked_waits_for_the_records(
     root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Stray(Exception):
-        """Raised by a handler that is only in place outside the hold."""
-
-    def stray(signum: int, frame: object) -> None:
-        raise Stray
-
     section = run_report.e2e_section
 
     def interrupted(artifacts: Path) -> dict[str, Any]:
@@ -1034,16 +1131,16 @@ def test_a_signal_while_the_e2e_summary_is_checked_waits_for_the_records(
         return section(artifacts)
 
     monkeypatch.setattr(run_report, "e2e_section", interrupted)
-    previous = signal.signal(signal.SIGINT, stray)
-    try:
-        assert _qa(root, env, FakeExecute(), "unit") == 130
-    finally:
-        signal.signal(signal.SIGINT, previous)
-    assert len(_summary(root)["invocations"]) == 1
+    assert _qa(root, env, FakeExecute(), "unit") == 130
+    invocations = _summary(root)["invocations"]
+    assert [(i["exit_code"], i["interrupted"]) for i in invocations] == [(130, True)]
 
 
 def test_a_signal_while_the_records_fail_to_be_written(
-    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     def broken(**kwargs: Any) -> dict[str, Any]:
         signal.raise_signal(signal.SIGTERM)
@@ -1051,9 +1148,12 @@ def test_a_signal_while_the_records_fail_to_be_written(
 
     monkeypatch.setattr(run_report, "write", broken)
     assert _qa(root, env, FakeExecute(), "unit") == 130
+    err = capsys.readouterr().err
+    assert "cannot write the run report (OSError)" in err
+    assert "qa: interrupted" in err
 
 
-def test_signals_held_restores_a_handler_installed_outside_python(
+def test_signal_guard_restores_a_handler_installed_outside_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[int, object]] = []
@@ -1063,7 +1163,7 @@ def test_signals_held_restores_a_handler_installed_outside_python(
         return None  # what signal.signal returns for a handler not installed from Python
 
     monkeypatch.setattr(signal, "signal", fake_signal)
-    with qa.signals_held():
+    with qa.signal_guard():
         pass
     assert calls[2:] == [(signal.SIGINT, signal.SIG_DFL), (signal.SIGTERM, signal.SIG_DFL)]
 
@@ -1486,33 +1586,74 @@ def test_inputs_hash_follows_the_exec_bit_and_symlinks(tmp_path: Path) -> None:
     assert _hash(root) == clean
     (root / "src" / "link.py").symlink_to("pkg/__init__.py")
     linked = _hash(root)
-    assert linked != clean
+    assert linked not in (None, clean)
     (root / "src" / "link.py").unlink()
-    (root / "src" / "link.py").symlink_to("missing.py")  # dangling: the target name counts
+    (root / "src" / "link.py").symlink_to("pkg/../pkg/__init__.py")  # same file, other target
     assert _hash(root) not in (None, clean, linked)
     (root / "src" / "link.py").unlink()
     assert _hash(root) == clean
 
 
 def test_inputs_hash_follows_the_content_behind_a_link(tmp_path: Path) -> None:
-    root = _project(tmp_path / "project")
-    outside = tmp_path / "shared.py"
-    outside.write_text("A = 1\n", encoding="utf-8")
-    (root / "src" / "shared.py").symlink_to(outside)
+    root = _project(tmp_path)
+    (root / "shared.txt").write_text("A = 1\n", encoding="utf-8")  # not an input itself
+    (root / "src" / "shared.py").symlink_to(root / "shared.txt")
     linked = _hash(root)
     assert linked is not None
-    outside.write_text("A = 2\n", encoding="utf-8")  # same link, other code
+    (root / "shared.txt").write_text("A = 2\n", encoding="utf-8")  # same link, other code
     assert _hash(root) not in (None, linked)
-    outside.unlink()
-    assert _hash(root) not in (None, linked)  # now dangling
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        (lambda outside: outside.mkdir(), "links out of the project"),
+        (lambda outside: outside.write_text("A = 1\n"), "links out of the project"),
+        (lambda outside: None, "cannot read (FileNotFoundError)"),  # dangling
+    ],
+    ids=["directory", "file", "dangling"],
+)
+def test_inputs_hash_refuses_links_it_cannot_follow_safely(
+    tmp_path: Path, make: Callable[[Path], object], reason: str
+) -> None:
+    root = _project(tmp_path / "project")
+    outside = tmp_path / "elsewhere"
+    make(outside)
+    (root / "src" / "linked").symlink_to(outside)
+    with pytest.raises(qa.Unhashable, match=f"^{re.escape(f'src/linked: {reason}')}$"):
+        qa.inputs_digest(root, root / "artifacts")
+    assert _hash(root) is None
 
 
 @pytest.mark.parametrize("where", ["src/linked", "mock"])
 def test_inputs_hash_refuses_a_link_to_a_directory(tmp_path: Path, where: str) -> None:
-    root = _project(tmp_path / "project")
-    (tmp_path / "elsewhere").mkdir()
-    (root / where).symlink_to(tmp_path / "elsewhere", target_is_directory=True)
-    assert _hash(root) is None  # its files could change unnoticed
+    root = _project(tmp_path)
+    (root / where).symlink_to(root / "contracts", target_is_directory=True)  # not walked
+    with pytest.raises(qa.Unhashable, match=f"^{where}: not a regular file"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
+@pytest.mark.parametrize("where", ["src/pipe.py", "mock"])
+def test_inputs_hash_does_not_hang_on_a_fifo(tmp_path: Path, where: str) -> None:
+    root = _project(tmp_path)
+    os.mkfifo(root / where)  # nobody writes: a blocking open would hang here
+    with pytest.raises(qa.Unhashable, match=f"^{where}: not a regular file"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
+def test_inputs_hash_does_not_read_a_device(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    (root / "src" / "zero.py").symlink_to("/dev/zero")  # would read without end
+    with pytest.raises(qa.Unhashable, match=r"^src/zero\.py: links out of the project$"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
+def test_inputs_hash_does_not_hang_on_a_link_to_a_fifo_in_the_project(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    os.mkfifo(root / "pipe")  # not an input itself, and nobody writes
+    (root / "src" / "pipe.py").symlink_to(root / "pipe")
+    with pytest.raises(qa.Unhashable, match=r"^src/pipe\.py: not a regular file"):
+        qa.inputs_digest(root, root / "artifacts")
 
 
 def test_inputs_hash_of_an_input_that_is_a_file_or_a_link(tmp_path: Path) -> None:
@@ -1561,14 +1702,16 @@ def test_inputs_hash_of_an_unreadable_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = _project(tmp_path)
-    original = Path.read_bytes
+    original = run_report.open_regular
 
-    def read_bytes(path: Path) -> bytes:
+    def open_regular(path: Path) -> tuple[int, os.stat_result]:
         if path.name == "test_a.py":
             raise PermissionError(path)
         return original(path)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(run_report, "open_regular", open_regular)
+    with pytest.raises(qa.Unhashable, match=r"^tests/test_a\.py: cannot read \(PermissionError\)$"):
+        qa.inputs_digest(root, root / "artifacts")
     assert _hash(root) is None
 
 

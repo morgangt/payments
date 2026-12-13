@@ -55,8 +55,9 @@ own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``
     mutation.json  mutation/            reserved for the mutation report (§9.5)
 
 **Final report** (``payments.tools.run_report``). Every invocation, ``qa all`` and interrupted
-ones included, ends with SIGINT and SIGTERM held back: a signal that arrives meanwhile waits
-until the records are complete, then the command exits with 130. Under that hold it reads the
+ones included, ends with SIGINT and SIGTERM held back (see ``Signals``): a signal that arrives
+meanwhile waits until the records are complete, the invocation is recorded as interrupted and
+the command exits with 130; a second one stops it at once. Under that hold it reads the
 E2E summary once, when there is one: if it fails the anonymisation check, a failed
 ``report/e2e-summary`` step is added, its problem paths go to stderr and the command fails.
 Then it rewrites ``qa-summary.json``, ``summary.json`` and ``summary.md`` from what it read,
@@ -600,36 +601,65 @@ def _input_files(root: Path, artifacts: Path) -> list[Path]:
     return [path for path in files if not _inside(path, artifacts)]
 
 
+class Unhashable(Exception):
+    """An input that cannot be hashed; the message names it and says why."""
+
+
 def inputs_hash(root: Path, artifacts: Path) -> str | None:
+    """SHA-256 over everything the suites read (see ``inputs_digest``); ``None`` if unhashable."""
+    try:
+        return inputs_digest(root, artifacts)
+    except Unhashable:
+        return None
+
+
+def inputs_digest(root: Path, artifacts: Path) -> str:
     """SHA-256 over everything the suites read: code, tests, docs, configuration, lock file.
 
     Covers ``INPUT_DIRS`` and the top-level ``INPUT_GLOBS`` files: for each file in sorted
     order its relative path, whether it is executable (or a symlink, then its target) and the
-    SHA-256 of its bytes. A symlink to a file counts with the file's bytes, wherever the file
-    is; a dangling one with its target only. Caches (``__pycache__``, ``.venv``, ...) and the run
-    directory are left out. It needs no git, so it also works in the qa image, which is built
-    without ``.git``. ``None`` when a file or directory cannot be read, and for a symlink to a
-    directory, which is not walked: its files could change unnoticed.
+    SHA-256 of its bytes. Caches (``__pycache__``, ``.venv``, ...) and the run directory are left
+    out. It needs no git, so it also works in the qa image, which is built without ``.git``.
+
+    Only regular files are read, through ``run_report.open_regular`` (no FIFO or device can hang
+    it). A symlink counts with the bytes of the file it resolves to, which must be a regular file
+    inside the project root. Raises ``Unhashable`` for anything else: an unreadable file or
+    directory, a FIFO or device, a dangling link, a link to a directory (not walked: its files
+    could change unnoticed) or out of the project.
     """
     digest = hashlib.sha256()
+    real_root = root.resolve()
     try:
         files = sorted(set(_input_files(root, artifacts)))
-        for path in files:
+    except OSError as exc:
+        raise Unhashable(f"cannot list the inputs ({exc.__class__.__name__})") from None
+    for path in files:
+        name = path.relative_to(root).as_posix()
+        try:
             info = path.lstat()
+            source = path
+            kind = b"x" if info.st_mode & 0o111 else b"-"
             if stat.S_ISLNK(info.st_mode):
-                target = os.fsencode(path.readlink())
-                if path.exists():  # a link to a directory fails to read: IsADirectoryError
-                    kind, content = b"l" + target + b"\0", path.read_bytes()
-                else:
-                    kind, content = b"L", target
-            else:
-                kind = b"x" if info.st_mode & 0o111 else b"-"
-                content = path.read_bytes()
-            name = os.fsencode(path.relative_to(root).as_posix())
-            digest.update(name + b"\0" + kind + hashlib.sha256(content).digest())
-    except OSError:
-        return None
+                source = path.resolve(strict=True)
+                if not _inside(source, real_root):
+                    raise Unhashable(f"{name}: links out of the project")
+                kind = b"l" + os.fsencode(path.readlink()) + b"\0"
+            content = _read_regular(source)
+        except run_report.NotRegularFile:
+            raise Unhashable(f"{name}: not a regular file (nor a link to one)") from None
+        except OSError as exc:
+            raise Unhashable(f"{name}: cannot read ({exc.__class__.__name__})") from None
+        digest.update(os.fsencode(name) + b"\0" + kind + hashlib.sha256(content).digest())
     return digest.hexdigest()
+
+
+def _read_regular(path: Path) -> bytes:
+    descriptor, _ = run_report.open_regular(path)
+    try:
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(descriptor)
 
 
 def _is_empty(directory: Path) -> bool:
@@ -637,13 +667,13 @@ def _is_empty(directory: Path) -> bool:
 
 
 def _hash_or_refuse(root: Path, artifacts: Path) -> str:
-    inputs = inputs_hash(root, artifacts)
-    if inputs is None:
+    try:
+        return inputs_digest(root, artifacts)
+    except Unhashable as exc:
         raise UsageError(
-            "cannot hash the project inputs (an unreadable file, a link to a directory?), so a"
-            " continued run could not be told apart from changed code"
-        )
-    return inputs
+            f"cannot hash the project inputs: {exc}; a continued run could not be told apart"
+            " from changed code"
+        ) from None
 
 
 def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool) -> Run:
@@ -758,10 +788,18 @@ def _gate_passed(invocations: Sequence[Mapping[str, Any]]) -> bool:
     return passed
 
 
-def write_summary(run: Run, invocation: Mapping[str, Any]) -> dict[str, Any]:
-    """Append ``invocation`` to ``qa-summary.json`` and recompute the run's verdict."""
+def write_summary(
+    run: Run, invocation: Mapping[str, Any], *, replace_last: bool = False
+) -> dict[str, Any]:
+    """Append ``invocation`` to ``qa-summary.json`` and recompute the run's verdict.
+
+    ``replace_last`` puts it in place of the last invocation instead: the same one, written
+    again with what happened while it was being written.
+    """
     summary = load_summary(run)
     invocations: list[dict[str, Any]] = summary["invocations"]
+    if replace_last:
+        invocations.pop()
     invocations.append(dict(invocation))
     summary["gate_passed"] = _gate_passed(invocations)
     summary["passed"] = summary["gate_passed"] and all(
@@ -861,48 +899,57 @@ def main(
     started = _now()
     results: list[StepResult] = []
     interrupted = False
-    try:
-        for name in planned:
-            if name in skipped:
-                results.append(StepResult(name, "-", SKIPPED, None, 0.0, None))
-                continue
-            steps = _steps_for(name, run, args, extra)
-            run_steps(run, name, steps, base_env=env, execute=execute, results=results)
-    except KeyboardInterrupt:
-        interrupted = True
-    # Held from here on: a Ctrl-C or ``docker stop`` waits until the records are complete.
-    with signals_held() as received:
-        e2e = run_report.e2e_section(run.artifacts)  # read once: checked and reported as is
-        results.extend(e2e_summary_check(e2e))
+
+    def record(*, interrupted: bool) -> dict[str, Any]:
         ok = all(result.status in OK_STATUSES for result in results)
-        exit_code = 130 if interrupted else 0 if ok else 1
-        invocation = {
+        return {
             "command": command,
             "args": list(extra),
             "tier": getattr(args, "tier", None),
             "started_at": started,
-            "exit_code": exit_code,
+            "exit_code": 130 if interrupted else 0 if ok else 1,
             "interrupted": interrupted,
             "passed": not interrupted and all(result.status == PASSED for result in results),
             "steps": [asdict(result) for result in results],
         }
+
+    with signal_guard() as signals:
+        try:
+            for name in planned:
+                if name in skipped:
+                    results.append(StepResult(name, "-", SKIPPED, None, 0.0, None))
+                    continue
+                steps = _steps_for(name, run, args, extra)
+                run_steps(run, name, steps, base_env=env, execute=execute, results=results)
+            signals.hold()
+        except KeyboardInterrupt:
+            signals.hold()
+            interrupted = True
+        # Held from here on: a Ctrl-C or ``docker stop`` waits until the records are complete.
+        e2e = run_report.e2e_section(run.artifacts)  # read once: checked and reported as is
+        results.extend(e2e_summary_check(e2e))
+        seen = len(signals.received)
+        invocation = record(interrupted=interrupted or seen > 0)
         written = _write_records(run, invocation, e2e)
-    if not written:
-        return 130 if received else exit_code or 2
-    verdict = "INTERRUPTED" if interrupted else "PASSED" if ok else "FAILED"
-    print(render(run, command, results, verdict))
+        if written and len(signals.received) > seen and not invocation["interrupted"]:
+            invocation = record(interrupted=True)  # the records must say what the exit code says
+            written = _write_records(run, invocation, e2e, replace_last=True)
+    interrupted = invocation["interrupted"] or bool(signals.received)
+    exit_code: int = 130 if interrupted else invocation["exit_code"]
+    if written:
+        verdict = "INTERRUPTED" if interrupted else "PASSED" if exit_code == 0 else "FAILED"
+        print(render(run, command, results, verdict))
     if interrupted:
         print("qa: interrupted", file=sys.stderr)
-    elif received:
-        print("qa: interrupted after the run's records were written", file=sys.stderr)
-        return 130
-    return exit_code
+    return exit_code if written else exit_code or 2
 
 
-def _write_records(run: Run, invocation: Mapping[str, Any], e2e: Mapping[str, Any]) -> bool:
-    """Append ``invocation`` to ``qa-summary.json`` and rewrite the report; ``False`` on error."""
+def _write_records(
+    run: Run, invocation: Mapping[str, Any], e2e: Mapping[str, Any], *, replace_last: bool = False
+) -> bool:
+    """Write ``invocation`` into ``qa-summary.json``, rewrite the report; ``False`` on error."""
     try:
-        summary = write_summary(run, invocation)
+        summary = write_summary(run, invocation, replace_last=replace_last)
     except UsageError as exc:
         print(f"qa: error: {exc}", file=sys.stderr)
         return False
@@ -936,25 +983,50 @@ def e2e_summary_check(section: Mapping[str, Any]) -> list[StepResult]:
     return [StepResult("report", "e2e-summary", FAILED, None, 0.0, None)]
 
 
-@contextmanager
-def signals_held() -> Iterator[list[int]]:
-    """Hold SIGINT and SIGTERM back while the run's records are written, so none is left torn.
+_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
 
-    A signal that arrives meanwhile does not act: it is added to the yielded list, and the
-    caller stops (exit code 130) once the records are complete. The previous handlers are put
-    back on the way out.
+
+@dataclass(slots=True)
+class Signals:
+    """SIGINT and SIGTERM during one invocation, as installed by ``signal_guard``.
+
+    Until ``hold``, a signal stops the steps like Ctrl-C (``KeyboardInterrupt``) and turns the
+    hold on by itself, so a second one right after it cannot escape before the records are
+    written. While held, a signal only lands in ``received``: the caller finishes the records,
+    marks the invocation interrupted and exits with 130. A second signal while held puts the
+    previous handlers back and is raised again, so a write that hangs can still be stopped.
     """
-    received: list[int] = []
 
-    def hold(signum: int, frame: FrameType | None) -> None:
-        received.append(signum)
+    received: list[int] = field(default_factory=list)
+    holding: bool = False
+    previous: dict[int, Any] = field(default_factory=dict)
 
-    previous = {sig: signal.signal(sig, hold) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        yield received
-    finally:
-        for sig, handler in previous.items():
+    def hold(self) -> None:
+        self.holding = True
+
+    def handle(self, signum: int, frame: FrameType | None) -> None:
+        if not self.holding:
+            self.holding = True
+            raise KeyboardInterrupt
+        self.received.append(signum)
+        if len(self.received) > 1:
+            self.restore()
+            signal.raise_signal(signum)
+
+    def restore(self) -> None:
+        for sig, handler in self.previous.items():
             signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+@contextmanager
+def signal_guard() -> Iterator[Signals]:
+    """Install ``Signals`` for SIGINT and SIGTERM; the previous handlers come back on exit."""
+    signals = Signals()
+    signals.previous = {sig: signal.signal(sig, signals.handle) for sig in _SIGNALS}
+    try:
+        yield signals
+    finally:
+        signals.restore()
 
 
 def _on_sigterm(signum: int, frame: FrameType | None) -> NoReturn:
