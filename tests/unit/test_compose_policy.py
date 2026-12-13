@@ -188,6 +188,14 @@ def test_no_secret_value_in_any_environment(
             Mount("bind", "/srv/p/tools/x", True, "/x"),
         ),
         ({"type": "bind", "source": "./src"}, Mount("bind", "./src", False, "")),
+        (
+            {"type": "bind", "source": "./src", "target": "/app/src", "read_only": "false"},
+            Mount("bind", "./src", False, "/app/src"),  # a string is not read-only
+        ),
+        (
+            {"type": "bind", "source": "./src", "target": "/app/src", "read_only": "true"},
+            Mount("bind", "./src", False, "/app/src"),
+        ),
         ({"type": "tmpfs", "target": "/x"}, Mount("tmpfs", "", False, "/x")),
         ({"type": "npipe", "source": "x", "target": "/x"}, Mount("other", "x", False, "/x")),
         (
@@ -325,6 +333,34 @@ def _writable_tools_bind(model: dict[str, Any]) -> None:
 
 
 LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
+    "database volume over the binaries": (
+        lambda model: _svc(model, "postgres").update(
+            volumes=[
+                "pgdata:/usr/local/bin" if str(v).startswith("pgdata:") else v
+                for v in _svc(model, "postgres")["volumes"]
+            ]
+        ),
+        "postgres: volume pgdata must go to /var/lib/postgresql/data, got '/usr/local/bin'",
+    ),
+    "mock volume over the code (long syntax)": (
+        _set(
+            "webhook-mock", "volumes", [{"type": "volume", "source": "mock-data", "target": "/app"}]
+        ),
+        "webhook-mock: volume mock-data must go to /data, got '/app'",
+    ),
+    "string read_only on a writable bind": (
+        lambda model: _svc(model, "api-proxy").update(
+            volumes=[
+                {
+                    "type": "bind",
+                    "source": "./tools/nginx-api-proxy.conf",
+                    "target": "/etc/payments/nginx.conf",
+                    "read_only": "yes",
+                }
+            ]
+        ),
+        "api-proxy: bind mount of tools/nginx-api-proxy.conf must be read-only",
+    ),
     "postgres port": (_set("postgres", "ports", ["127.0.0.1:5432:5432"]), "postgres: must not"),
     "proxy on all interfaces": (
         _set("api-proxy", "ports", ["8000:8000"]),

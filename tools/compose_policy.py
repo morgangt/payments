@@ -135,11 +135,12 @@ DEV_PORTS: Final[Mapping[str, list[tuple[str, int]]]] = {
 # §8.5 names api, consumer and qa; migrate runs once and keeps its read-only root.
 DEV_WRITABLE_ROOT: Final = frozenset({"api", "consumer", "qa"})
 
-# Named volumes per service.
-VOLUMES: Final[Mapping[str, frozenset[str]]] = {
-    "postgres": frozenset({"pgdata"}),
-    "rabbitmq": frozenset({"rabbitmq-data"}),
-    "webhook-mock": frozenset({"mock-data"}),
+# Named volumes per service and where each goes: a data volume elsewhere (over /usr/local/bin,
+# say) would replace what the image keeps there.
+VOLUMES: Final[Mapping[str, Mapping[str, str]]] = {
+    "postgres": {"pgdata": "/var/lib/postgresql/data"},
+    "rabbitmq": {"rabbitmq-data": "/var/lib/rabbitmq"},
+    "webhook-mock": {"mock-data": "/data"},
 }
 
 
@@ -351,7 +352,8 @@ def mounts(service: Mapping[str, Any]) -> list[Mount]:
             elif kind not in {"bind", "volume", "tmpfs"}:
                 kind = "other"
             target = _target(entry.get("target"))
-            result.append(Mount(kind, source, bool(entry.get("read_only")), target))
+            # Only a real boolean: in raw YAML ``read_only: "false"`` is a truthy string.
+            result.append(Mount(kind, source, entry.get("read_only") is True, target))
             continue
         parts = str(entry).split(":")
         if len(parts) == 1:
@@ -593,11 +595,16 @@ def _mounts(
 ) -> list[str]:
     problems: list[str] = []
     allowed_binds = BINDS[stack].get(name, {})
-    allowed_volumes = VOLUMES.get(name, frozenset())
+    allowed_volumes = VOLUMES.get(name, {})
     for mount in mounts(service):
         if mount.kind == "volume":
             if mount.source not in allowed_volumes or mount.source not in declared:
                 problems.append(f"{name}: volume {mount.source!r} is not allowed")
+            elif mount.target != allowed_volumes[mount.source]:
+                problems.append(
+                    f"{name}: volume {mount.source} must go to {allowed_volumes[mount.source]}, "
+                    f"got {mount.target!r}"
+                )
             continue
         if mount.kind != "bind":
             problems.append(f"{name}: {mount.kind} mounts are not allowed")
