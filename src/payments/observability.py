@@ -10,50 +10,61 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import sys
 import traceback
 from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, Final
+from uuid import UUID
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
-ALLOWED_FIELDS: Final = frozenset(
+_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# invalid.message ids are "sha256:" + hex of the raw body (spec §6.1).
+_MESSAGE_ID = re.compile(rf"{_ID.pattern}|sha256:[0-9a-f]{{64}}")
+_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_ROUTE = re.compile(r"[A-Za-z0-9_./{}-]{1,128}")
+_ACTION = re.compile(r"[a-z0-9_.]{1,64}")
+
+_ID_FIELDS: Final = frozenset({"request_id", "payment_id", "message_id", "event_id", "outbox_id"})
+_INT_FIELDS: Final = frozenset(
     {
-        "request_id",
-        "payment_id",
-        "message_id",
-        "event_id",
-        "outbox_id",
-        "kind",
         "attempt",
         "publish_attempts",
-        "delay_seconds",
-        "duration_ms",
-        "error_code",
-        "status",
-        "webhook_status",
-        "http_status",
-        "method",
-        "route",
-        "reason",
         "count",
         "depth",
-        "oldest_age_seconds",
-        "component",
-        "state",
-        "revision",
-        "p50_ms",
-        "p95_ms",
-        "by_status",
+        "http_status",
+        "exit_code",
         "stuck",
         "old_rows",
         "dlq_depth",
-        "lag_seconds",
-        "exit_code",
     }
 )
+_NUMBER_FIELDS: Final = frozenset(
+    {"delay_seconds", "duration_ms", "oldest_age_seconds", "p50_ms", "p95_ms", "lag_seconds"}
+)
+_TOKEN_FIELDS: Final = frozenset(
+    {
+        "kind",
+        "error_code",
+        "status",
+        "webhook_status",
+        "method",
+        "reason",
+        "component",
+        "state",
+        "revision",
+    }
+)
+_MAP_FIELDS: Final = frozenset({"by_status"})
+ALLOWED_FIELDS: Final = (
+    _ID_FIELDS | _INT_FIELDS | _NUMBER_FIELDS | _TOKEN_FIELDS | _MAP_FIELDS | {"route"}
+)
+THIRD_PARTY_ACTION: Final = "thirdparty.log"
+_INVALID: Final = "[invalid]"
 _REDACTED: Final = "[redacted]"
 _secrets: set[str] = set()
 
@@ -71,13 +82,41 @@ def _scrub(text: str) -> str:
     return text
 
 
-def _safe(value: Any) -> Any:
-    if isinstance(value, bool | int | float) or value is None:
-        return value
-    if isinstance(value, Mapping):
-        # Only aggregated counters such as {"pending": 3} are allowed as nested values.
-        return {_scrub(str(k)): v for k, v in value.items() if type(v) is int}
-    return _scrub(str(value))
+def _token(value: Any, pattern: re.Pattern[str]) -> str:
+    # Only real strings (StrEnum included) are accepted: str() of an arbitrary object or an
+    # exception could carry a URL, a DSN or SQL parameters.
+    if isinstance(value, str) and pattern.fullmatch(value):
+        return _scrub(value)
+    return _INVALID
+
+
+def _is_int(value: Any) -> bool:
+    # IntEnum such as HTTPStatus is fine; bool is not a count.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _safe(key: str, value: Any) -> Any:
+    if key in _ID_FIELDS:
+        if isinstance(value, UUID):
+            return str(value)
+        return _token(value, _MESSAGE_ID if key == "message_id" else _ID)
+    if key in _INT_FIELDS:
+        return int(value) if _is_int(value) else _INVALID
+    if key in _NUMBER_FIELDS:
+        if _is_int(value):
+            return int(value)
+        return value if type(value) is float and math.isfinite(value) else None
+    if key in _MAP_FIELDS:
+        if not isinstance(value, Mapping):
+            return _INVALID
+        return {
+            k: v
+            for k, v in value.items()
+            if isinstance(k, str) and _TOKEN.fullmatch(k) and type(v) is int
+        }
+    if key == "route":
+        return _token(value, _ROUTE)
+    return _token(value, _TOKEN)
 
 
 class JsonFormatter(logging.Formatter):
@@ -91,16 +130,21 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "service": self.service,
             "logger": record.name,
-            "action": _scrub(record.getMessage()),
         }
-        request_id = request_id_var.get()
-        if request_id is not None:
-            entry["request_id"] = request_id
         fields = getattr(record, "fields", None)
         if isinstance(fields, Mapping):
-            for key, value in fields.items():
-                if key in ALLOWED_FIELDS:
-                    entry[key] = _safe(value)
+            entry["action"] = _token(record.msg, _ACTION)
+        else:
+            # A record from a library: its text may contain URLs, DSNs, bodies or exception
+            # messages, so it is never formatted; only the logger, level and exception type.
+            entry["action"] = THIRD_PARTY_ACTION
+            fields = {}
+        request_id = request_id_var.get()
+        if request_id is not None:
+            entry["request_id"] = _token(request_id, _ID)
+        for key, value in fields.items():
+            if key in ALLOWED_FIELDS:
+                entry[key] = _safe(key, value)
         if record.exc_info and record.exc_info[0] is not None:
             exc_type, _exc, tb = record.exc_info
             entry["error_type"] = exc_type.__name__
@@ -108,7 +152,7 @@ class JsonFormatter(logging.Formatter):
             entry["frames"] = [
                 f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}" for f in frames
             ]
-        return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 class Logger:
@@ -138,24 +182,62 @@ def get_logger(name: str) -> Logger:
     return Logger(name)
 
 
+_NOISY: Final = (
+    "uvicorn",
+    "uvicorn.error",
+    "httpx",
+    "httpcore",
+    "aiormq",
+    "aio_pika",
+    "asyncpg",
+    "sqlalchemy",
+    "faststream",
+    "faststream.access",
+    "faststream.access.rabbit",
+    "watchfiles",
+)
+
+
+BROKER_LOGGER_NAME: Final = "payments.broker"
+
+
+def broker_logger() -> logging.Logger:
+    """Logger to pass to ``RabbitBroker(logger=...)``.
+
+    Without it FastStream creates ``faststream.access.rabbit`` when the broker starts, with
+    its own plain-text stdout handler and ``propagate=False``, and its middleware logs
+    ``"<Type>: <exception text>"``. This logger has no handler of its own and propagates to
+    the root JSON handler, where library records are reduced to ``thirdparty.log``.
+    """
+    logger = logging.getLogger(BROKER_LOGGER_NAME)
+    logger.handlers.clear()
+    logger.propagate = True
+    return logger
+
+
+def adopt_library_loggers() -> None:
+    """Route library loggers through the root JSON handler.
+
+    FastStream and uvicorn install their own plain-text handlers with ``propagate=False``,
+    which would bypass the formatter. Create the broker with :func:`broker_logger` and run
+    uvicorn with ``log_config=None`` so they are not reinstalled later.
+    """
+    for name in _NOISY:
+        logger = logging.getLogger(name)
+        logger.handlers.clear()
+        logger.propagate = True
+        logger.setLevel(logging.WARNING)
+    access = logging.getLogger("uvicorn.access")
+    access.handlers.clear()
+    access.disabled = True
+
+
 def configure_logging(service: str, level: str = "INFO") -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter(service))
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level)
-    # Third-party loggers can print URLs, DSNs or bodies; keep them quiet.
-    for noisy in (
-        "uvicorn.access",
-        "httpx",
-        "httpcore",
-        "aiormq",
-        "aio_pika",
-        "asyncpg",
-        "sqlalchemy",
-        "faststream",
-        "faststream.access",
-        "watchfiles",
-    ):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-    logging.getLogger("uvicorn.access").disabled = True
+    # A formatting error must not dump the record's raw arguments to stderr.
+    logging.raiseExceptions = False
+    adopt_library_loggers()
