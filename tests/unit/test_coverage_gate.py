@@ -670,6 +670,57 @@ def test_rebound_typing_is_ordinary_code(binding: str) -> None:
     assert not default_exclusions(source) & {line, line + 1}
 
 
+def _both_flags(extra: str) -> tuple[str, set[int]]:
+    source = (
+        f"import sys\nimport typing\nfrom typing import TYPE_CHECKING\n{extra}\n"
+        "VALUE = 0\nif TYPE_CHECKING:\n    x = 1\nVALUE = 1\nif typing.TYPE_CHECKING:\n    y = 1\n"
+    )
+    lines = source.splitlines()
+    first = lines.index("if TYPE_CHECKING:") + 1
+    second = lines.index("if typing.TYPE_CHECKING:") + 1
+    return source, {first, first + 1, second, second + 1}
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        "typing.TYPE_CHECKING = True",
+        "del typing.TYPE_CHECKING",
+        "import other\nother.TYPE_CHECKING = True",
+        "sys.modules['typing'] = object()",
+        "del sys.modules['typing']",
+        "setattr(typing, 'TYPE_CHECKING', True)",
+        "delattr(sys.modules[__name__], 'TYPE_CHECKING')",
+        "globals()['TYPE_CHECKING'] = True",
+        "vars().update(TYPE_CHECKING=True)",
+        "globals().update({'TYPE_CHECKING': True})",
+        "import builtins\nbuiltins.__dict__['TYPE_CHECKING'] = 1",
+    ],
+)
+def test_patching_the_flag_distrusts_both_spellings(patch: str) -> None:
+    source, blocks = _both_flags(patch)
+    assert not default_exclusions(source) & blocks
+
+
+@pytest.mark.parametrize(
+    "harmless",
+    [
+        "print('TYPE_CHECKING')",
+        "CONFIG = {'name': 1, **{}}",
+        "CONFIG = {}\nCONFIG['other'] = 1",
+        "setattr(sys, 'flag', True)",
+        "setattr(sys)",
+        "print(end='')",
+        "(lambda: 0)()",
+        "sys.flags_seen = True",
+        "print(sys.modules['typing'])",
+    ],
+)
+def test_harmless_code_keeps_both_flags(harmless: str) -> None:
+    source, blocks = _both_flags(harmless)
+    assert blocks <= default_exclusions(source)
+
+
 def test_genuine_flags_together() -> None:
     source = (
         "import typing\nfrom typing import TYPE_CHECKING as TYPE_CHECKING\n"

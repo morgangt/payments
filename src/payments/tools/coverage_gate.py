@@ -172,9 +172,40 @@ def _bound_names(node: ast.AST) -> list[str]:
             return [name]
         case ast.TypeVar(name=name) | ast.ParamSpec(name=name) | ast.TypeVarTuple(name=name):
             return [name]
-        case ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING", ctx=ast.Store()):
-            return ["typing.TYPE_CHECKING"]  # monkeypatching the flag itself
     return []
+
+
+_SETTERS: Final = frozenset({"setattr", "delattr"})
+
+
+def _patches_flag(node: ast.AST) -> bool:
+    """Whether ``node`` may rebind the flag behind the module's back.
+
+    That is a store to any ``*.TYPE_CHECKING`` attribute, ``setattr``/``delattr`` or a keyword
+    argument, dict key or subscript store with the literal name ``TYPE_CHECKING`` (as in
+    ``globals()["TYPE_CHECKING"] = True`` or ``vars().update(TYPE_CHECKING=True)``), and any
+    assignment into ``sys.modules`` (a substitute ``typing``).
+    """
+    name: ast.expr | None = None
+    match node:
+        case ast.Attribute(attr="TYPE_CHECKING", ctx=ast.Store() | ast.Del()):
+            return True
+        case ast.Subscript(value=ast.Attribute(attr="modules"), ctx=ast.Store() | ast.Del()):
+            return True
+        case ast.Subscript(slice=name, ctx=ast.Store() | ast.Del()):
+            pass
+        case ast.Call(func=ast.Name(id=func) | ast.Attribute(attr=func), args=args, keywords=kw):
+            if any(keyword.arg == "TYPE_CHECKING" for keyword in kw):
+                return True
+            if func in _SETTERS and len(args) > 1:
+                name = args[1]
+        case ast.Dict(keys=keys):
+            return any(_is_flag_name(key) for key in keys)
+    return _is_flag_name(name)
+
+
+def _is_flag_name(node: ast.expr | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value == "TYPE_CHECKING"
 
 
 def _trusted_flags(tree: ast.Module) -> frozenset[str]:
@@ -183,7 +214,13 @@ def _trusted_flags(tree: ast.Module) -> frozenset[str]:
     ``TYPE_CHECKING`` counts only when ``from typing import TYPE_CHECKING`` is its one kind of
     binding, ``typing.TYPE_CHECKING`` only when ``import typing`` is. Any other binding of the
     name (assignment, another import, a loop or ``with`` target, a parameter, ``global``, a star
-    import) could make the block run, so the block is then treated as ordinary code.
+    import) could make the block run, so the block is then treated as ordinary code. So does
+    anything in the module that patches the flag by other means (``_patches_flag``): then
+    neither spelling is trusted.
+
+    The check sees one module only: code elsewhere that assigns ``module.TYPE_CHECKING`` or
+    ``typing.TYPE_CHECKING`` at run time is out of its reach, as is a substitute ``typing``
+    installed by another module. Code review has to keep such patches out of the code base.
     """
     trusted: dict[str, bool] = {}
 
@@ -191,6 +228,8 @@ def _trusted_flags(tree: ast.Module) -> frozenset[str]:
         trusted[name] = trusted.get(name, True) and genuine
 
     for node in ast.walk(tree):
+        if _patches_flag(node):
+            return frozenset()
         if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0:
             for alias in node.names:
                 name = alias.asname or alias.name
@@ -205,8 +244,6 @@ def _trusted_flags(tree: ast.Module) -> frozenset[str]:
         for name in _bound_names(node):
             if name == "*":
                 mark("TYPE_CHECKING", genuine=False)
-                mark("typing", genuine=False)
-            elif name == "typing.TYPE_CHECKING":
                 mark("typing", genuine=False)
             else:
                 mark(name, genuine=False)
