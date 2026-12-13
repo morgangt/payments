@@ -96,7 +96,11 @@ stateDiagram-v2
 
 <!-- clean-clone -->
 ```bash
-docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/, один раз
+if test ! -L .secrets; then
+    docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/, один раз
+else
+    echo '.secrets is a symbolic link: bootstrap not run' >&2; false
+fi
 docker compose --profile demo up --build -d --wait                    # postgres, rabbitmq, migrate, api, api-proxy, consumer, webhook-mock
 docker compose --profile demo run --rm --no-deps smoke                # POST → повтор → конфликт → итог → webhook
 ```
@@ -125,7 +129,10 @@ smoke: ok   mock          23 ms  event recorded once, calls 1
 smoke: all steps passed in 5.0 s
 ```
 
-Повторный bootstrap существующие секреты не трогает (`0 created, 8 kept`). `up` с профилем
+Повторный bootstrap существующие секреты не трогает (`0 created, 8 kept`). Каталог `.secrets`
+не должен быть символической ссылкой: Docker смонтировал бы её цель, и bootstrap отдал бы
+uid 10001 чужой каталог; внутри контейнера ссылку уже не видно, поэтому проверка идёт на хосте.
+`up` с профилем
 `demo` один раз запускает и `smoke` (он в том же профиле), поэтому в `ps` он виден как
 завершившийся с кодом 0. Состояние и логи:
 
@@ -787,13 +794,18 @@ api "$API/api/v1/payments/$PAYMENT_ID"
 `.secrets-test/`: каталог, который создал Docker или пустой каталог хоста, переходит uid 10001
 с режимом 0755 (хост читает отчёты); каталог uid 10001 остаётся как есть; непустой чужой
 каталог отклоняется. Внутри контейнера видна уже цель символической ссылки, поэтому то, что
-`artifacts` и `.secrets-test` — не ссылки, проверяется на хосте, до запуска:
+`artifacts` и `.secrets-test` — не ссылки, проверяется на хосте, до запуска. Проверка —
+отдельный `if`, а не начало цепочки `&&`: упавший `test` в середине `&&` не останавливает
+`bash -e` и не вызывает ERR trap, и в режиме keep-going bootstrap-test пропускался бы молча.
 
 <!-- clean-clone: keep-going -->
 ```bash
 export QA_PROJECT="${QA_PROJECT:-payments-qa}"
-test ! -L artifacts && test ! -L .secrets-test && \
+if test ! -L artifacts && test ! -L .secrets-test; then
     docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test
+else
+    echo 'artifacts or .secrets-test is a symbolic link: bootstrap-test not run' >&2; false
+fi
 docker compose -p "$QA_PROJECT" -f compose.test.yaml config --quiet
 docker compose -p "$QA_PROJECT" -f compose.test.yaml build
 docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps qa check
@@ -1024,7 +1036,11 @@ Docker Engine ≥ 25 и Docker Compose ≥ 2.24 (проверено на Engine 
 PostgreSQL и RabbitMQ на хосте не нужны.
 
 ```bash
-docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/
+if test ! -L .secrets; then
+    docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/
+else
+    echo '.secrets is a symbolic link: bootstrap not run' >&2; false
+fi
 docker compose --profile demo up --build -d --wait
 docker compose --profile demo run --rm --no-deps smoke
 docker compose --profile demo down                                    # тома сохраняются
@@ -1060,7 +1076,9 @@ PostgreSQL, RabbitMQ, мок и smoke в интернет не ходят. Оп�
 
 Файлы секретов принадлежат uid 10001 (от него работают все контейнеры) и имеют режим 0600, так
 что пользователь хоста их не читает; удалить каталог — `sudo rm -r .secrets`. Bootstrap
-существующие файлы не перезаписывает, повторный запуск безопасен.
+существующие файлы не перезаписывает, повторный запуск безопасен. Каталог, который создал
+Docker (root, пустой), bootstrap отдаёт uid 10001; непустой каталог root он не трогает и
+завершается с ошибкой, как и каталог любого другого владельца.
 
 Проверка изоляции на живых контейнерах (роли и права PostgreSQL, учётки RabbitMQ, порты,
 сети, hardening): `tools/stack_check.sh`. Работает в отдельных проектах и удаляет их тома.

@@ -1,11 +1,12 @@
-"""``tools/bootstrap-entrypoint.sh``: the run directory of bootstrap-test (spec §8.3).
+"""``tools/bootstrap-entrypoint.sh``: the directories it hands to uid 10001 (spec §8.3).
 
 The script runs as root in the container, with CAP_CHOWN, CAP_SETUID and CAP_SETGID only.
 Here it runs unprivileged on real directories, with what needs root replaced: ``id`` says 0,
-``stat`` reports the owner a test assigns, ``chown`` and the ``setpriv ... chmod`` that follows
-it are recorded. They are exported bash functions, not programs on ``PATH``, because /tmp of the
-qa container is noexec; the final ``exec setpriv ... python`` bypasses functions, so ``PATH``
-holds ``setpriv`` as a link to ``true`` (a link runs from where its target lies).
+``stat`` reports the owner a test assigns, ``chown``, ``chmod`` and the ``setpriv ... chmod``
+of a taken-over run directory are recorded. They are exported bash functions, not programs on
+``PATH``, because /tmp of the qa container is noexec; the final ``exec setpriv ... python``
+bypasses functions, so ``PATH`` holds ``setpriv`` as a link to ``true`` (a link runs from where
+its target lies).
 """
 
 from __future__ import annotations
@@ -24,9 +25,11 @@ APP = "10001:10001"
 
 
 def _run(
-    tmp_path: Path, artifacts: Path, owners: dict[Path, str]
+    tmp_path: Path, artifacts: Path, owners: dict[Path, str], unlistable: Path | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """The entrypoint as root with ``ARTIFACTS_DIR=artifacts``; ``owners`` is what stat says."""
+    """The entrypoint as root with ``ARTIFACTS_DIR=artifacts``; ``owners`` is what stat says.
+    ``ls`` fails on ``unlistable``, as it does for root without CAP_DAC_READ_SEARCH on a
+    directory whose owner bits deny it."""
     secrets = tmp_path / "secrets"
     secrets.mkdir(exist_ok=True)
     table = tmp_path / "owners"
@@ -44,7 +47,13 @@ def _run(
         "stat": f'() {{ awk -F "\\t" -v p="${{@: -1}}" \'$1 == p {{ print $2 }}\' "{table}"; }}',
         "chown": f'() {{ echo "chown $*" >> "{log}"; }}',
         "setpriv": f'() {{ echo "setpriv $*" >> "{log}"; }}',
+        "chmod": f'() {{ echo "chmod $*" >> "{log}"; }}',
     }
+    if unlistable is not None:
+        functions["ls"] = (
+            f'() {{ if [[ "${{@: -1}}" == "{unlistable}" ]]; then echo denied >&2; return 2; fi;'
+            ' command ls "$@"; }'
+        )
     return subprocess.run(
         ["bash", str(SCRIPT)],
         env={
@@ -114,4 +123,48 @@ def test_anything_but_a_directory_is_refused(tmp_path: Path, kind: str) -> None:
     result = _run(tmp_path, artifacts, {artifacts: "0:0"})
     assert result.returncode == 1
     assert result.stderr == f"bootstrap: error: {artifacts} is not a directory\n"
+    assert _calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("entry", ["db_api_password", ".hidden"])
+def test_a_secrets_directory_of_root_with_contents_is_refused(tmp_path: Path, entry: str) -> None:
+    """Docker creates an empty one; a full one of root is something else (the mount reached
+    a host directory through a symlink, a copy made with sudo) and is not taken over."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / entry).write_text("x", encoding="utf-8")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    result = _run(tmp_path, artifacts, {secrets: "0:0", artifacts: APP})
+    assert result.returncode == 1
+    assert result.stderr.startswith(
+        f"bootstrap: error: {secrets} belongs to uid:gid 0:0 and is not empty"
+    )
+    assert _calls(tmp_path) == []
+
+
+def test_an_empty_secrets_directory_of_root_is_taken_over(tmp_path: Path) -> None:
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    result = _run(tmp_path, artifacts, {secrets: "0:0", artifacts: APP})
+    assert result.returncode == 0, result.stderr
+    assert _calls(tmp_path) == [f"chmod 0755 -- {secrets}", f"chown {APP} -- {secrets}"]
+
+
+@pytest.mark.parametrize("which", ["secrets", "artifacts"])
+def test_a_directory_that_cannot_be_listed_is_not_taken_for_empty(
+    tmp_path: Path, which: str
+) -> None:
+    secrets, artifacts = tmp_path / "secrets", tmp_path / "artifacts"
+    secrets.mkdir()
+    artifacts.mkdir()
+    if which == "secrets":
+        target, owners = secrets, {secrets: "0:0", artifacts: APP}
+    else:
+        target, owners = artifacts, {secrets: APP, artifacts: "1000:1000"}
+    result = _run(tmp_path, artifacts, owners, unlistable=target)
+    assert result.returncode == 1
+    assert result.stderr.endswith(f"bootstrap: error: cannot list {target}\n")
     assert _calls(tmp_path) == []

@@ -3,9 +3,10 @@
 #
 # The secrets directory is a bind mount (.secrets/ or .secrets-test/). When it does not exist
 # yet, Docker creates it as root:root 0755, and the generator, which runs unprivileged, could
-# not write to it. Started as root, this script hands such a fresh directory to the app user,
-# then drops to that user and runs tools/bootstrap.py. A directory that already belongs to the
-# app user is left alone; one owned by anybody else is refused rather than taken over. Needs
+# not write to it. Started as root, this script hands such a fresh (empty) directory to the app
+# user, then drops to that user and runs tools/bootstrap.py. A directory that already belongs
+# to the app user is left alone; one owned by anybody else, or one of root with contents, is
+# refused rather than taken over. Needs
 # only CAP_CHOWN, CAP_SETUID and CAP_SETGID; nothing runs as root after the switch.
 #
 # The directory gets mode 0755, the files stay 0600 (only uid 10001 reads them). File names
@@ -21,8 +22,8 @@
 # What this script sees is the mount, not the host path: Docker resolves a host-side symlink
 # (./artifacts -> elsewhere) before it mounts, so here it is a plain directory, the symlink's
 # target, and would be taken over like any other. The -L tests below only refuse a link inside
-# the container; refusing a symlinked ./artifacts or ./.secrets-test is the host's step before
-# compose runs (README, "Проверки и отчёты").
+# the container; refusing a symlinked ./.secrets, ./artifacts or ./.secrets-test is the host's
+# step before compose runs (README, "Запуск и остановка" and "Проверки и отчёты").
 set -euo pipefail
 
 readonly APP_UID=10001
@@ -35,6 +36,14 @@ fail() {
     exit 1
 }
 
+# Whether directory $1 has no entries. One this process cannot list (root here lacks
+# CAP_DAC_READ_SEARCH) is an error, not an empty directory.
+is_empty() {
+    local entries
+    entries="$(ls -A -- "$1")" || fail "cannot list $1"
+    [[ -z "$entries" ]]
+}
+
 if [[ "$(id -u)" != 0 ]]; then
     exec python "$GENERATOR" "$@"
 fi
@@ -45,7 +54,7 @@ if [[ -n "${ARTIFACTS_DIR:-}" ]]; then
     [[ -d "$ARTIFACTS_DIR" && ! -L "$ARTIFACTS_DIR" ]] || fail "$ARTIFACTS_DIR is not a directory"
     owner="$(stat -c '%u:%g' -- "$ARTIFACTS_DIR")"
     if [[ "$owner" != "$APP_UID:$APP_GID" ]]; then
-        [[ -z "$(ls -A -- "$ARTIFACTS_DIR")" ]] ||
+        is_empty "$ARTIFACTS_DIR" ||
             fail "$ARTIFACTS_DIR belongs to uid:gid $owner and is not empty; empty or remove" \
                 "the host directory, a run starts with an empty one"
         chown "$APP_UID:$APP_GID" -- "$ARTIFACTS_DIR"
@@ -59,7 +68,12 @@ owner="$(stat -c '%u:%g' -- "$SECRETS_DIR")"
 case "$owner" in
     "$APP_UID:$APP_GID") ;;
     0:*)
-        # Freshly created by Docker for the bind mount: hand it over (see the header for 0755).
+        # Freshly created by Docker for the bind mount, so empty: hand it over (see the header
+        # for 0755). A root directory with contents is something else (a host path the mount
+        # reached through a symlink, a copy made with sudo) and is not taken over.
+        is_empty "$SECRETS_DIR" ||
+            fail "$SECRETS_DIR belongs to uid:gid $owner and is not empty; remove the host" \
+                "directory so it is created afresh, or chown it to $APP_UID:$APP_GID"
         chmod 0755 -- "$SECRETS_DIR"
         chown "$APP_UID:$APP_GID" -- "$SECRETS_DIR"
         ;;
