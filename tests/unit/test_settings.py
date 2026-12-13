@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from payments.settings import ApiSettings, ConfigError, WorkerSettings, read_secret
+
+pytestmark = pytest.mark.unit
+
+SECRETS = {
+    "api_key": "a" * 64,
+    "webhook_key": "b" * 64,
+    "db_api_password": "c" * 64,
+    "db_worker_password": "d" * 64,
+    "amqp_password": "e" * 64,
+}
+
+
+@pytest.fixture
+def secrets_dir(tmp_path: Path) -> Path:
+    for name, value in SECRETS.items():
+        (tmp_path / name).write_text(value, encoding="utf-8")
+    return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "APP_ENV",
+        "WEBHOOK_URL_POLICY",
+        "WEBHOOK_ALLOWED_URLS",
+        "OUTBOX_LEASE_SECONDS",
+        "PUBLISH_TIMEOUT_SECONDS",
+        "WEBHOOK_CONNECT_SECONDS",
+        "WEBHOOK_DEADLINE_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.case("SEC-09")
+def test_secret_trailing_newline_trimmed(tmp_path: Path) -> None:
+    (tmp_path / "api_key").write_text("a" * 64 + "\n", encoding="utf-8")
+    assert read_secret(tmp_path, "api_key").get_secret_value() == "a" * 64
+
+
+@pytest.mark.case("SEC-09")
+@pytest.mark.parametrize("content", ["", "short", "a" * 31, "a" * 32 + " b" + "c" * 30])
+def test_malformed_secret_blocks_start(tmp_path: Path, content: str) -> None:
+    (tmp_path / "api_key").write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError, match="malformed") as exc:
+        read_secret(tmp_path, "api_key")
+    assert content[:8] not in str(exc.value) or not content
+
+
+@pytest.mark.case("SEC-09")
+def test_missing_and_unreadable_secret(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="missing"):
+        read_secret(tmp_path, "api_key")
+    (tmp_path / "api_key").write_bytes(b"\xff\xfe" * 40)
+    with pytest.raises(ConfigError, match="unreadable"):
+        read_secret(tmp_path, "api_key")
+
+
+def test_defaults_match_spec(secrets_dir: Path) -> None:
+    api = ApiSettings(secrets_dir=secrets_dir)
+    worker = WorkerSettings(secrets_dir=secrets_dir)
+    assert (api.db_pool_size, api.db_pool_max_overflow, api.db_pool_timeout_seconds) == (10, 10, 3)
+    assert (worker.db_pool_size, worker.db_pool_max_overflow) == (4, 0)
+    assert (worker.outbox_poll_ms, worker.outbox_lease_seconds) == (250, 30)
+    assert worker.publish_timeout_seconds == 5
+    assert (worker.webhook_deadline_seconds, worker.webhook_connect_seconds) == (5, 2)
+    assert worker.shutdown_seconds == 20
+    assert api.load_api_key().get_secret_value() == SECRETS["api_key"]
+    assert worker.load_webhook_key().get_secret_value() == SECRETS["webhook_key"]
+    assert worker.load_amqp_password().get_secret_value() == SECRETS["amqp_password"]
+    assert api.load_db_password().get_secret_value() == SECRETS["db_api_password"]
+    assert worker.load_db_password().get_secret_value() == SECRETS["db_worker_password"]
+
+
+def test_urls_never_print_passwords(secrets_dir: Path) -> None:
+    api = ApiSettings(secrets_dir=secrets_dir)
+    url = api.database_url(api.db_user, api.load_db_password())
+    assert SECRETS["db_api_password"] not in repr(url)
+    assert url.render_as_string(hide_password=False).count(SECRETS["db_api_password"]) == 1
+    worker = WorkerSettings(secrets_dir=secrets_dir)
+    amqp = worker.amqp_url(worker.load_amqp_password())
+    assert amqp.startswith("amqp://payments:") and amqp.endswith("@rabbitmq:5672/payments")
+    assert SECRETS["amqp_password"] not in repr(worker)
+
+
+def test_lease_must_cover_publish_timeout(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OUTBOX_LEASE_SECONDS", "14")
+    monkeypatch.setenv("PUBLISH_TIMEOUT_SECONDS", "5")
+    with pytest.raises(ConfigError, match="OUTBOX_LEASE_SECONDS"):
+        WorkerSettings(secrets_dir=secrets_dir)
+    monkeypatch.setenv("OUTBOX_LEASE_SECONDS", "15")
+    assert WorkerSettings(secrets_dir=secrets_dir).outbox_lease_seconds == 15
+
+
+def test_connect_timeout_within_deadline(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEBHOOK_CONNECT_SECONDS", "5")
+    with pytest.raises(ConfigError, match="WEBHOOK_CONNECT_SECONDS"):
+        WorkerSettings(secrets_dir=secrets_dir)
+
+
+@pytest.mark.case("SEC-10")
+@pytest.mark.parametrize("settings_cls", [ApiSettings, WorkerSettings])
+def test_production_rejects_any_public(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch, settings_cls: type
+) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("WEBHOOK_URL_POLICY", "any_public")
+    monkeypatch.setenv("WEBHOOK_ALLOWED_URLS", "https://hooks.example.com/p")
+    with pytest.raises(ConfigError, match="production"):
+        settings_cls(secrets_dir=secrets_dir)
+
+
+@pytest.mark.parametrize("settings_cls", [ApiSettings, WorkerSettings])
+def test_production_requires_allowlist(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch, settings_cls: type
+) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    with pytest.raises(ConfigError, match="WEBHOOK_ALLOWED_URLS"):
+        settings_cls(secrets_dir=secrets_dir)
+    monkeypatch.setenv(
+        "WEBHOOK_ALLOWED_URLS", " https://a.example.com/p , https://b.example.com/q "
+    )
+    settings = settings_cls(secrets_dir=secrets_dir)
+    assert settings.webhook_allowed_urls == ("https://a.example.com/p", "https://b.example.com/q")
+    assert settings.build_url_policy().allowed_urls == frozenset(settings.webhook_allowed_urls)
+
+
+def test_invalid_values_do_not_echo_input(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("DB_PORT", "not-a-port-SECRETVALUE")
+    with pytest.raises(ValidationError) as exc:
+        ApiSettings(secrets_dir=secrets_dir)
+    assert "SECRETVALUE" not in str(exc.value)
