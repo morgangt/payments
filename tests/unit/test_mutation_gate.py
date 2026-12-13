@@ -1,4 +1,4 @@
-"""Mutation gate logic (test plan §9.5, QA-05): score, threshold, named mutants, report.
+"""Mutation gate logic (test plan §9.5): score, threshold, named mutants, report.
 
 The named mutants are killed for real in ``tests/mutation``; here the gate runs on synthetic
 mutmut results and on a small throwaway project.
@@ -16,7 +16,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from hypothesis import given
@@ -185,7 +185,6 @@ def demo(tmp_path: Path) -> Path:
 # --- score and threshold ----------------------------------------------------------------------
 
 
-@pytest.mark.case("QA-05")
 @pytest.mark.parametrize(
     ("killed", "total", "passed", "percent"),
     [
@@ -274,7 +273,6 @@ def test_results_are_read_for_every_critical_module(tmp_path: Path) -> None:
     assert [(m.path, m.status) for m in found] == [("src/a.py", KILLED), ("src/b.py", "survived")]
 
 
-@pytest.mark.case("QA-05")
 def test_critical_module_without_results_is_an_error(tmp_path: Path) -> None:
     _write(tmp_path / "src/a.py.meta", json.dumps({"exit_code_by_key": {}}))
     with pytest.raises(MutationError, match=r"no mutmut results for src/b\.py"):
@@ -290,7 +288,6 @@ def test_unreadable_results_are_an_error(tmp_path: Path) -> None:
 # --- evaluation and report --------------------------------------------------------------------
 
 
-@pytest.mark.case("QA-05")
 def test_survivors_are_listed_with_path_line_and_status() -> None:
     mutants = [
         *[_mutant("src/b.py", line) for line in range(1, 18)],
@@ -313,7 +310,6 @@ def test_survivors_are_listed_with_path_line_and_status() -> None:
     }
 
 
-@pytest.mark.case("QA-05")
 def test_timeouts_and_suspicious_do_not_count_as_killed() -> None:
     mutants = [*[_mutant(line=n) for n in range(84)], _mutant(status="timeout")]
     mutants += [_mutant(status=SUSPICIOUS)] * 15
@@ -323,7 +319,6 @@ def test_timeouts_and_suspicious_do_not_count_as_killed() -> None:
     assert not report.passed
 
 
-@pytest.mark.case("QA-05")
 def test_a_surviving_named_mutant_fails_the_gate_whatever_the_score() -> None:
     report = evaluate([_mutant()], [_result("m1"), _result("m2", killed=False)])
     assert report.score.percent == "100.00"
@@ -345,7 +340,6 @@ def test_no_mutants_at_all_fail() -> None:
     assert evaluate([], [_result()]).problems == ["mutation score n/a% (0/0) is below 85%"]
 
 
-@pytest.mark.case("QA-05")
 def test_report_format() -> None:
     selection = ("-m", MARKERS, "tests")
     skipped = [Unmutated("src/b.py", "C.p", 9, "decorated: @property")]
@@ -603,27 +597,52 @@ def test_allowed_settings_are_the_ones_the_repository_uses() -> None:
 NOT_COPIED = frozenset({".git", ".venv", "artifacts"})
 
 
-def _string_constants(directory: Path) -> set[str]:
-    found: set[str] = set()
-    for path in directory.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                found.add(node.value)
-    return found
+# Separators around a path inside a longer string: a shell command, an option, a message.
+_PATH_SPLIT: Final = re.compile(r"[\s'\"=:,;()\[\]{}<>|]+")
+
+
+def path_words(source: str) -> set[str]:
+    """Every word of every string literal in ``source`` that could be a relative path.
+
+    Literal parts of f-strings are literals too, and each part of ``ROOT / "docs" / "x.md"`` is
+    one, so ``f"{ROOT}/compose.yaml"``, ``"docker compose -f compose.test.yaml"`` and ``ROOT /
+    "Dockerfile"`` all count; a leading ``/`` or ``./`` is dropped.
+    """
+    words: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for word in _PATH_SPLIT.split(node.value):
+                words.add(word.removeprefix("./").lstrip("/"))
+    return words - {""}
+
+
+def test_path_words_see_f_strings_joins_and_commands() -> None:
+    source = (
+        'a = f"{ROOT}/compose.yaml"\n'
+        'b = ROOT / "docs" / "x.md"\n'
+        'c = "docker compose -f ./compose.test.yaml up"\n'
+        'd = f"--env-file={ROOT}/.env.example"\n'
+    )
+    words = path_words(source)
+    assert {"compose.yaml", "docs", "x.md", "compose.test.yaml", ".env.example"} <= words
+    assert not {w for w in words if w.startswith("/") or w.startswith("./")}
 
 
 def test_every_root_file_the_tests_name_is_copied_for_mutmut(tmp_path: Path) -> None:
     """A test that reads ``ROOT / name`` fails in mutmut's copy unless ``name`` is copied.
 
-    Every top-level entry of the repository that some test names as a string (``"compose.yaml"``,
-    ``"docs/..."``) must be in the gate's copy and, through ``also_copy``, in mutmut's.
+    Every top-level entry of the repository that some test names in a string literal (see
+    :func:`path_words`: ``"compose.yaml"``, ``"docs/..."``, ``f"{ROOT}/Dockerfile"``) must be
+    in the gate's copy and, through ``also_copy``, in mutmut's. Names a test computes (a glob,
+    ``iterdir``, a string built from variables) are not seen; the clean baseline run of the
+    selection in the copy catches those.
     """
-    constants = _string_constants(REPO / "tests")
+    words: set[str] = set()
+    for path in (REPO / "tests").rglob("*.py"):
+        words |= path_words(path.read_text(encoding="utf-8"))
     entries = {path.name for path in REPO.iterdir()} - mutation_gate._SKIP_NAMES
     named = {
-        name
-        for name in entries
-        if name in constants or any(c.startswith(f"{name}/") for c in constants)
+        name for name in entries if name in words or any(w.startswith(f"{name}/") for w in words)
     }
     assert {"Dockerfile", "compose.yaml", ".dockerignore", "README.md"} <= named
     copy_project(REPO, tmp_path / "copy")
@@ -646,7 +665,6 @@ def test_repository_configuration_matches_the_plan() -> None:
     assert setup.test_selection == tuple(table["pytest_add_cli_args_test_selection"])
 
 
-@pytest.mark.case("QA-05")
 @pytest.mark.parametrize(("source", "count"), [("x = 1\n", 0), ("a + b\na + b\n", 2)])
 def test_snippet_must_occur_exactly_once(source: str, count: int) -> None:
     with pytest.raises(MutationError, match=f"occurs {count} times, expected exactly once"):
@@ -657,7 +675,6 @@ def test_snippet_line_is_where_it_starts() -> None:
     assert find_snippet("one\ntwo\nthree\n", "two\nthr") == 2
 
 
-@pytest.mark.case("QA-05")
 def test_missing_snippet_stops_the_setup(demo: Path) -> None:
     _write(demo / CALC, CALC_SOURCE.replace("a + b", "b + a"))
     with pytest.raises(MutationError, match=r"'plus-is-minus' in src/demo/calc\.py: the orig"):
@@ -844,7 +861,6 @@ def test_named_mutants_are_killed_by_their_tests(demo: Path, tmp_path: Path) -> 
     )
 
 
-@pytest.mark.case("QA-05")
 def test_named_mutant_survives_when_a_listed_test_passes(demo: Path, tmp_path: Path) -> None:
     text = NAMED_TOML.replace(
         'detected_by = ["tests/test_calc.py::test_add"]',
@@ -946,7 +962,6 @@ def test_prepare_refuses_a_drifted_configuration(
     assert not (demo / "w").exists()
 
 
-@pytest.mark.case("QA-05")
 def test_gate_kills_named_mutants_for_real_and_writes_the_report(
     demo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -982,7 +997,6 @@ def _case_file(directory: Path) -> tuple[str | None, dict[str, Any]]:
     return run_id, {"cases": sorted(result.cases), "outcome": result.outcome}
 
 
-@pytest.mark.case("QA-05")
 @pytest.mark.parametrize(
     ("meta", "code", "outcome"), [({"k": 1}, 0, "passed"), ({"s": 0}, 1, "failed")]
 )
@@ -1003,6 +1017,38 @@ def test_gate_error_records_qa05_as_failed(demo: Path, monkeypatch: pytest.Monke
     cases = demo / "cases"
     assert _main(demo, "gate", "--cases", str(cases)) == 1  # no mutmut results
     assert _case_file(cases) == ("local", {"cases": ["QA-05"], "outcome": "failed"})
+
+
+@pytest.mark.parametrize("command", ["gate", "named", "prepare"])
+def test_an_unexpected_crash_still_fails_the_gate(
+    demo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """A bug in the gate itself must not leave QA-05 or the report out (or a stale pass)."""
+
+    def crash(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setenv("QA_RUN_ID", "run-7")
+    monkeypatch.setattr(mutation_gate, "load_setup", crash)
+    out, cases = demo / "report.json", demo / "cases"
+    if command == "gate":
+        out.write_text('{"passed": true}', encoding="utf-8")
+        cases.mkdir()
+        record = mutation_gate.case_result(passed=True, run_id="run-7")
+        (cases / mutation_gate.CASES_FILE).write_text(json.dumps(record), encoding="utf-8")
+        assert _main(demo, command, "--out", str(out), "--cases", str(cases)) == 1
+        report = json.loads(out.read_text(encoding="utf-8"))
+        assert report == {"version": 1, "passed": False, "error": "unexpected RuntimeError: boom"}
+        assert _case_file(cases) == ("run-7", {"cases": ["QA-05"], "outcome": "failed"})
+    else:
+        assert _main(demo, command) == 1
+        assert not cases.exists()
+    err = capsys.readouterr().err
+    assert "Traceback" in err
+    assert err.endswith("mutation-gate: error: unexpected RuntimeError: boom\n")
 
 
 def test_gate_with_a_bad_run_id_records_nothing(

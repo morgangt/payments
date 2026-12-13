@@ -36,7 +36,10 @@ mutants and its cache live in ``<work>/project/mutants`` inside the run's artifa
 never reused by another run. Named mutants get their own copies in ``<work>/named/<id>``,
 removed once the baseline passed and the mutant was killed (the pytest logs stay in
 ``<work>/named/<id>.out``). pytest processes started here never write to the run's case
-results or coverage data; ``gate --cases`` records QA-05 from the gate's own verdict instead.
+results or coverage data; ``gate --cases`` records QA-05 from the gate's own verdict instead,
+the only source of QA-05 (no test carries that case): a gate that never ran leaves it
+``missing``. An error of the gate, expected or not, still writes a failed report and a failed
+QA-05.
 
 Usage::
 
@@ -61,6 +64,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import traceback
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -896,32 +900,44 @@ def _write(path: Path, payload: Mapping[str, Any]) -> None:
 
 def main(argv: Sequence[str] | None = None, *, runner: RunPytest = run_process) -> int:
     args = _parser().parse_args(argv)
+    try:
+        return _run(args, runner)
+    except MutationError as exc:
+        return _failed(args, str(exc))
+    except Exception as exc:  # noqa: BLE001 - a crash must still leave a failed verdict behind
+        traceback.print_exc()
+        return _failed(args, f"unexpected {type(exc).__name__}: {exc}")
+
+
+def _failed(args: argparse.Namespace, error: str) -> int:
+    """Report an error; the gate also writes a failed report and a failed QA-05."""
+    print(f"mutation-gate: error: {error}", file=sys.stderr)
+    if args.command == "gate":
+        if args.out:
+            _write(args.out, {"version": REPORT_VERSION, "passed": False, "error": error})
+        _record_case(args.cases, passed=False)
+    return 1
+
+
+def _run(args: argparse.Namespace, runner: RunPytest) -> int:
     root: Path = args.root.resolve()
     work: Path = (root / args.work).resolve()
-    try:
-        setup = load_setup(root, args.markers, root / args.config, root / args.coverage_config)
-        if args.command == "prepare":
-            copy_project(root, work / "project")
-            print(f"mutation-gate: project copied to {work / 'project'}")
-            return 0
-        full = setup.test_selection if args.command == "named" and args.full else None
-        named = run_named(
-            root, work, setup.named, args.markers, full=full, jobs=args.jobs, runner=runner
-        )
-        if args.command == "named":
-            payload = {"named": [asdict(result) for result in named]}
-            if args.out:
-                _write(args.out, payload)
-            print(json.dumps(payload, ensure_ascii=False, indent=1))
-            return 0 if all(result.killed for result in named) else 1
-        mutants = read_mutmut_results(work / "project" / MUTANTS_DIR, setup.critical)
-    except MutationError as exc:
-        print(f"mutation-gate: error: {exc}", file=sys.stderr)
-        if args.command == "gate":
-            if args.out:
-                _write(args.out, {"version": REPORT_VERSION, "passed": False, "error": str(exc)})
-            _record_case(args.cases, passed=False)
-        return 1
+    setup = load_setup(root, args.markers, root / args.config, root / args.coverage_config)
+    if args.command == "prepare":
+        copy_project(root, work / "project")
+        print(f"mutation-gate: project copied to {work / 'project'}")
+        return 0
+    full = setup.test_selection if args.command == "named" and args.full else None
+    named = run_named(
+        root, work, setup.named, args.markers, full=full, jobs=args.jobs, runner=runner
+    )
+    if args.command == "named":
+        payload = {"named": [asdict(result) for result in named]}
+        if args.out:
+            _write(args.out, payload)
+        print(json.dumps(payload, ensure_ascii=False, indent=1))
+        return 0 if all(result.killed for result in named) else 1
+    mutants = read_mutmut_results(work / "project" / MUTANTS_DIR, setup.critical)
     report = evaluate(mutants, named, setup.test_selection, setup.unmutated)
     if args.out:
         _write(args.out, to_json(report))

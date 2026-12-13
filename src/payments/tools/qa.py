@@ -15,8 +15,9 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
     ``e2e`` tests against the running containers; not measured (test plan §9.1).
 ``mutation``
     The mutation gate (§9.5, :mod:`payments.tools.mutation_gate`): a fresh copy of the
-    project, the ``mutation`` tests (named mutants killed for real, QA-05), mutmut over the
-    critical set in that copy and the gate over both; fails while ``[tool.mutmut]`` is missing.
+    project, the ``mutation`` tests (named mutants killed for real), mutmut over the critical
+    set in that copy and the gate over both, which alone records QA-05; fails while
+    ``[tool.mutmut]`` is missing.
 ``coverage-gate``
     ``coverage combine``, ``coverage.json``/``coverage.xml``/HTML, ``cases.json`` for the tier
     and the coverage gate (``--tier P0`` by default, ``P1``/``P2`` on request).
@@ -227,6 +228,8 @@ _DROPPED_ENV: Final = (
     "COVERAGE_PROCESS_CONFIG",
     "PYTEST_ADDOPTS",
     "PYTEST_PLUGINS",
+    # Lets a run leave test modules out; only the mutmut-run step sets it, for its own pytest.
+    "MUTATION_GATE_SELECTION",
 )
 
 
@@ -497,7 +500,8 @@ def mutation_steps(run: Run) -> list[Step]:
     mutmut and the gate run pytest in copies of the project; those runs get their own
     ``ARTIFACTS_DIR`` and coverage file, so they never add case results or coverage data to
     the run (their failures are the point of mutation testing). The gate records QA-05 from
-    its own verdict (score and named mutants) next to the ``named`` tests' results.
+    its own verdict (score and named mutants); no test carries QA-05, so when the gate is
+    blocked or ``mutation`` is skipped, QA-05 is ``missing`` in ``cases.json``, never a pass.
     """
     if not mutation_configured(run.root):
         reason = "mutation testing is not configured: add [tool.mutmut] (test plan §9.5)"
