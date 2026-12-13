@@ -31,6 +31,7 @@ from tests.e2e.summary import (
     burst_section,
     latency_stats,
     percentile,
+    sec10_section,
     summary_path,
     unsettled_section,
 )
@@ -442,13 +443,30 @@ def test_throwaway_secrets_are_fresh_hex_in_a_private_directory(tmp_path: Path) 
     assert {path.stat().st_mode & 0o777 for path in directory.iterdir()} == {0o644}
 
 
-def test_dns_overlay_names_nameservers_for_one_service(tmp_path: Path) -> None:
-    assert e2e.dns_overlay(tmp_path, "consumer", "  ") == ()
-    (path,) = e2e.dns_overlay(tmp_path, "consumer", "192.0.2.53, 2001:db8::53")
-    overlay = json.loads(Path(path).read_text(encoding="utf-8"))
-    assert overlay == {"services": {"consumer": {"dns": ["192.0.2.53", "2001:db8::53"]}}}
+def test_nameservers_are_ip_addresses_only() -> None:
+    assert e2e.nameservers("  ") == []
+    assert e2e.nameservers("192.0.2.53, 2001:db8::53") == ["192.0.2.53", "2001:db8::53"]
     with pytest.raises(ValueError, match="does not appear to be an IPv4 or IPv6 address"):
-        e2e.dns_overlay(tmp_path, "consumer", "dns.example; rm -rf /")
+        e2e.nameservers("dns.example; rm -rf /")
+
+
+def test_write_overlay_writes_services_as_json(tmp_path: Path) -> None:
+    services = {"consumer": {"dns": ["192.0.2.53"], "extra_hosts": ["a.e2e.test:127.0.0.1"]}}
+    path = e2e.write_overlay(tmp_path / "compose.e2e-x.yaml", services)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"services": services}
+
+
+@pytest.mark.parametrize(
+    ("env", "enabled"),
+    [
+        ({}, False),
+        ({"E2E_INTERNET": "0"}, False),
+        ({"E2E_INTERNET": "yes"}, False),
+        ({"E2E_INTERNET": "1"}, True),
+    ],
+)
+def test_internet_scenarios_only_with_e2e_internet_1(env: dict[str, str], enabled: bool) -> None:
+    assert e2e.internet_enabled(env) is enabled
 
 
 def test_resources_empty() -> None:
@@ -602,7 +620,10 @@ def test_demo_overlay_only_moves_the_local_secrets() -> None:
     overlay = _load("tests/e2e/compose.e2e-demo.yaml")
     local = _load(e2e.LOCAL_FILE)
     assert set(overlay) == {"secrets"}
+    # Every secret of compose.yaml gets a throwaway file: a new one there fails here first.
     assert set(overlay["secrets"]) == set(local["secrets"]) == set(e2e.LOCAL_SECRETS)
+    used = {name for service in local["services"].values() for name in service.get("secrets", [])}
+    assert used == set(e2e.LOCAL_SECRETS)
     for name, secret in overlay["secrets"].items():
         assert secret == {"file": f"${{E2E_SECRETS_DIR:?set by tests/e2e}}/{name}"}
 
@@ -762,6 +783,17 @@ def test_a_failed_burst_writes_a_summary_qa_accepts(tmp_path: Path) -> None:
         "pending/not_ready": 2,
         "succeeded/delivered": 1,
     }
+
+
+@pytest.mark.parametrize("internet", [True, False])
+def test_the_sec10_section_is_one_qa_accepts(tmp_path: Path, internet: bool) -> None:
+    summary = Summary(tmp_path / FILE_NAME, project="e2e-0123abcd")
+    summary.data["mode"] = "host"
+    summary.record("sec10", sec10_section(internet=internet))
+
+    data = _written(summary)
+    assert _summary_problems(data) == []
+    assert data["scenarios"]["sec10"] == {"case": "SEC-10", "sec10_internet": internet}
 
 
 def test_a_burst_without_deliveries_has_no_latency_section() -> None:

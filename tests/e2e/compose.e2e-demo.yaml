@@ -15,5 +15,7 @@ secrets:
     file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_api_password
   db_worker_password:
     file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_worker_password
+  db_diag_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e}/db_diag_password
   amqp_password:
     file: ${E2E_SECRETS_DIR:?set by tests/e2e}/amqp_password

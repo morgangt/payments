@@ -6,7 +6,9 @@
 
 Every scenario runs. The scenarios that start, stop, inspect and remove services (OPS-01,
 OPS-03, OPS-04, OPS-05, OPS-06, OPS-08, OPS-10, SEC-10) need Docker and therefore run only here,
-"from the CI side" (§8.4). SEC-10 also needs the internet (``tests/e2e/test_egress.py``).
+"from the CI side" (§8.4). Scenarios marked ``e2e_internet`` (the public-DNS part of SEC-10,
+``tests/e2e/test_egress.py``) need the internet and are deselected, never skipped, unless
+``E2E_INTERNET=1``.
 
 **In the qa container** (§8.3, ``qa e2e`` against the running stack; ``E2E_API_URL`` is set by
 ``compose.test.yaml``): only the scenarios that need nothing but the running services (OPS-12,
@@ -42,11 +44,20 @@ from tests.e2e.summary import Summary, summary_path
 from tests.e2e.target import Target
 
 HOST_ONLY_FIXTURES = frozenset({"session", "stack", "worker", "project"})
+INTERNET_MARKER = "e2e_internet"
 FIRST_MODULE = "test_cold_start.py"  # OPS-01 sees the stack exactly as the cold start left it
 
 
 def _network_target() -> Target | None:
     return Target.from_env(os.environ)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        f"{INTERNET_MARKER}: E2E scenario that needs the internet; selected only with"
+        f" {e2e.INTERNET_ENV}=1",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -55,6 +66,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         return
     # Stable sort: the cold start checks first, everything else in file order.
     items.sort(key=lambda item: item.path.name != FIRST_MODULE)
+    if not e2e.internet_enabled():
+        online = [item for item in items if item.get_closest_marker(INTERNET_MARKER) is not None]
+        if online:
+            config.hook.pytest_deselected(items=online)
+            items[:] = [item for item in items if item not in online]
     if os.environ.get("E2E_API_URL"):
         host_only = [
             item
@@ -66,10 +82,15 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             items[:] = [item for item in items if item not in host_only]
 
 
-def pytest_report_header(config: pytest.Config) -> str | None:
+def pytest_report_header(config: pytest.Config) -> list[str]:
+    lines = []
     if os.environ.get("E2E_API_URL"):
-        return "e2e: against the running stack (E2E_API_URL); Docker-driving scenarios deselected"
-    return None
+        lines.append(
+            "e2e: against the running stack (E2E_API_URL); Docker-driving scenarios deselected"
+        )
+    if not e2e.internet_enabled():
+        lines.append(f"e2e: {INTERNET_MARKER} scenarios deselected (set {e2e.INTERNET_ENV}=1)")
+    return lines
 
 
 @dataclass(frozen=True, slots=True)

@@ -93,6 +93,11 @@ def unsettled_section(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {"settled": False, "states": api.state_counts(rows)}
 
 
+def sec10_section(*, internet: bool) -> dict[str, Any]:
+    """SEC-10: whether its internet part (public DNS, ``E2E_INTERNET=1``) was selected too."""
+    return {"case": "SEC-10", "sec10_internet": internet}
+
+
 class Summary:
     """Sections recorded by the scenarios, written once at the end of the session."""
 

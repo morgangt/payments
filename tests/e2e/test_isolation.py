@@ -9,8 +9,9 @@ Asserted on the session's running containers, the consumer included, not on the 
 * nothing publishes a port, every network is internal and there is no ``egress`` network;
 * each service is on its own networks only and sees exactly its own secrets, files of mode
   0600 owned by uid 10001; the data directories belong to uid 10001 and are closed to others;
-* the PostgreSQL roles hold only their grants (no superuser, no DDL for the application
-  roles, no ``public`` schema), the broker has only the application and the test account.
+* the PostgreSQL roles are exactly the expected ones with pinned attributes and hold only
+  their grants (no DDL for the application roles, no ``public`` schema); the broker has exactly
+  the application and the test account, one vhost and one set of permissions.
 
 The local stack (api-proxy on loopback, ``egress`` for the consumer) is checked in
 ``test_egress.py``.
@@ -71,6 +72,29 @@ SELECT r.rolname AS role,
     )
 )
 EVERY = list(TABLE_PRIVILEGES)
+ATTRIBUTES_SQL = """
+SELECT rolname AS role, rolsuper AS superuser, rolcreatedb AS createdb,
+       rolcreaterole AS createrole, rolcanlogin AS login, rolreplication AS replication,
+       rolbypassrls AS bypassrls
+  FROM pg_roles WHERE rolname !~ '^pg_' ORDER BY rolname
+"""
+RUNTIME = {
+    "superuser": False,
+    "createdb": False,
+    "createrole": False,
+    "login": True,
+    "replication": False,
+    "bypassrls": False,
+}
+# Every role that is not built in, with its attributes: the bootstrap superuser of the image,
+# the three application roles and the test stack's own test role (no diagnostics role here).
+ROLE_ATTRIBUTES = {
+    "payments_admin": dict.fromkeys(RUNTIME, True),
+    "migrator": RUNTIME,
+    "payments_api": RUNTIME,
+    "payments_worker": RUNTIME,
+    "payments_test": RUNTIME | {"createdb": True},
+}
 
 
 def _exec(container: str, script: str) -> str:
@@ -117,6 +141,8 @@ def test_containers_are_hardened_isolated_and_see_only_their_secrets(worker: e2e
 
 @pytest.mark.case("OPS-03")
 def test_database_and_broker_accounts_hold_only_their_grants(stack: e2e.Stack) -> None:
+    attributes = {row.pop("role"): row for row in stack.sql(ATTRIBUTES_SQL)}
+    assert attributes == ROLE_ATTRIBUTES
     roles = {row.pop("role"): row for row in stack.sql(PRIVILEGES_SQL)}
     assert set(roles) == {"migrator", "payments_api", "payments_worker"}
     for role, row in roles.items():
@@ -144,6 +170,6 @@ def test_database_and_broker_accounts_hold_only_their_grants(stack: e2e.Stack) -
     permissions = {
         (p["user"], p["vhost"]): (p["configure"], p["write"], p["read"])
         for p in target.management("permissions")
-        if p["user"] == "payments"
-    }
+    }  # every user: payments_test acts through the management API only
     assert permissions == {("payments", "payments"): ("^payments\\.",) * 3}
+    assert {vhost["name"] for vhost in target.management("vhosts")} == {"payments"}
