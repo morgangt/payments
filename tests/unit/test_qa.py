@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,7 +19,7 @@ from typing import Any
 import pytest
 from _pytest.config import get_config
 
-from payments.tools import qa
+from payments.tools import qa, run_report
 from payments.tools.qa import (
     BLOCKED,
     COMMANDS,
@@ -45,6 +46,8 @@ REPO = Path(__file__).resolve().parents[2]
 SHA = "0123456789abcdef0123456789abcdef01234567"
 SECRET = "s3cr3t-value-that-must-not-leak"
 RUN_ID_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
+IMAGE_ID = "sha256:" + "a" * 64
+IMAGES = f"payments-qa:ci={IMAGE_ID} payments-runtime:ci="
 
 
 @dataclass
@@ -117,6 +120,13 @@ def _manifest(root: Path) -> dict[str, Any]:
     return data
 
 
+def _report(root: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        (root / "artifacts" / "summary.json").read_text(encoding="utf-8")
+    )
+    return data
+
+
 def _fail_on(*words: str) -> Callable[[tuple[str, ...]], int]:
     return lambda argv: 1 if any(word in argv for word in words) else 0
 
@@ -129,6 +139,7 @@ def test_check_runs_every_static_step(root: Path, env: dict[str, str]) -> None:
     assert _qa(root, env, fake, "check") == 0
     assert fake.steps() == [
         "check.ruff-lint",
+        "check.ruff-report",
         "check.ruff-format",
         "check.mypy",
         "check.lock",
@@ -136,14 +147,22 @@ def test_check_runs_every_static_step(root: Path, env: dict[str, str]) -> None:
         "check.markers",
     ]
     py = sys.executable
+    static = root / "artifacts" / "static"
     argvs = [call.argv for call in fake.calls]
     assert argvs[0] == (py, "-m", "ruff", "check", "--no-cache", ".")
-    assert argvs[1] == (py, "-m", "ruff", "format", "--check", "--no-cache", ".")
-    assert argvs[2] == (py, "-m", "mypy", "--cache-dir", os.devnull)
-    assert argvs[3][1:] == ("lock", "--check", "--offline")
-    assert argvs[4] == (py, "tools/check_contracts.py")
-    assert argvs[5][:5] == (py, "-m", "pytest", "--collect-only", "-q")
-    assert argvs[5][5:] == (
+    assert argvs[1] == (
+        *(py, "-m", "ruff", "check", "--no-cache", "--exit-zero", "--output-format=json"),
+        *(f"--output-file={static / 'ruff.json'}", "."),
+    )
+    assert argvs[2] == (py, "-m", "ruff", "format", "--check", "--no-cache", ".")
+    assert argvs[3] == (
+        *(py, "-m", "mypy", "--cache-dir", os.devnull, "--junit-format=per_file"),
+        f"--junit-xml={static / 'mypy.xml'}",
+    )
+    assert argvs[4][1:] == ("lock", "--check", "--offline")
+    assert argvs[5] == (py, "tools/check_contracts.py")
+    assert argvs[6][:5] == (py, "-m", "pytest", "--collect-only", "-q")
+    assert argvs[6][5:] == (
         "-m",
         "not (unit or property or contract or integration or concurrency or fault or e2e)",
     )
@@ -173,6 +192,7 @@ def test_failed_lint_fails_check_but_runs_the_rest(root: Path, env: dict[str, st
     statuses = {s["step"]: s["status"] for s in _summary(root)["invocations"][0]["steps"]}
     assert statuses == {
         "ruff-lint": FAILED,
+        "ruff-report": FAILED,
         "ruff-format": FAILED,
         "mypy": PASSED,
         "lock": PASSED,
@@ -191,7 +211,7 @@ def test_check_starts_a_run(root: Path, env: dict[str, str]) -> None:
     assert RUN_ID_RE.fullmatch(manifest["run_id"])
     assert manifest["commit"] == SHA
     assert datetime.fromisoformat(manifest["started_at"]).tzinfo is not None
-    for name in ("cases", "coverage", "junit", "logs"):
+    for name in ("cases", "coverage", "junit", "logs", "static"):
         assert (root / "artifacts" / name).is_dir()
     assert (root / "artifacts" / "logs" / "check.mypy.log").read_text() == "fake output\n"
 
@@ -599,7 +619,7 @@ def test_all_runs_in_ci_order_and_keeps_going(root: Path, env: dict[str, str]) -
     assert _qa(root, env, fake, "all", "--skip", "e2e") == 1
     commands = [s["command"] for s in _summary(root)["invocations"][0]["steps"]]
     assert commands == [
-        *["check"] * 6,
+        *["check"] * 7,
         "unit",
         "test",
         "e2e",
@@ -717,6 +737,7 @@ def test_interrupt_records_the_running_step(
     steps = invocation["steps"]
     assert [(s["step"], s["status"]) for s in steps] == [
         ("ruff-lint", PASSED),
+        ("ruff-report", PASSED),
         ("ruff-format", PASSED),
         ("mypy", INTERRUPTED),
     ]
@@ -749,6 +770,125 @@ def test_interrupted_all_is_not_a_pass(root: Path, env: dict[str, str]) -> None:
         False,
         False,
     )
+
+
+# --- final report (summary.json, summary.md) -----------------------------------------------
+
+
+def test_every_command_rewrites_the_final_report(root: Path, env: dict[str, str]) -> None:
+    env["QA_IMAGES"] = IMAGES
+    assert _qa(root, env, FakeExecute(), "check") == 0
+    first = _report(root)
+    assert [(s["command"], s["step"]) for s in first["steps"]][:2] == [
+        ("check", "ruff-lint"),
+        ("check", "ruff-report"),
+    ]
+    assert _qa(root, env, FakeExecute(code=_fail_on("coverage")), "unit") == 1
+    report = _report(root)
+    manifest = _manifest(root)
+    assert report["run_id"] == manifest["run_id"]
+    assert report["commit"] == SHA
+    assert report["inputs_hash"] == manifest["inputs"]
+    assert report["started_at"] == manifest["started_at"] == first["started_at"]
+    assert report["finished_at"] >= first["finished_at"]
+    assert report["tier"] is None
+    assert report["images"] == {
+        "status": "recorded",
+        "entries": [
+            {"reference": "payments-qa:ci", "id": IMAGE_ID},
+            {"reference": "payments-runtime:ci", "id": "unknown"},
+        ],
+        "rejected": 0,
+    }
+    assert report["steps"][-1] == {
+        "command": "unit",
+        "step": "pytest",
+        "status": FAILED,
+        "exit_code": 1,
+        "seconds": report["steps"][-1]["seconds"],
+    }
+    assert report["passed"] is False
+    assert report["complete"] is False
+    assert report["e2e"]["status"] == "missing"
+    listed = {item["path"]: item for item in report["artifacts"]}
+    assert "summary.json" not in listed
+    assert "summary.md" not in listed
+    assert "logs/unit.pytest.log" in listed
+    summary_bytes = (root / "artifacts" / "qa-summary.json").read_bytes()
+    assert listed["qa-summary.json"]["sha256"] == hashlib.sha256(summary_bytes).hexdigest()
+    assert listed["qa-summary.json"]["bytes"] == len(summary_bytes)
+    markdown = (root / "artifacts" / "summary.md").read_text(encoding="utf-8")
+    assert markdown.startswith(f"# QA run {manifest['run_id']}\n")
+    assert f"- Commit: {SHA}\n" in markdown
+
+
+def test_images_are_taken_when_the_run_starts(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, {**env, "QA_IMAGES": IMAGES}, FakeExecute(), "check") == 0
+    later = {**env, "QA_IMAGES": f"payments-qa:other={IMAGE_ID}"}
+    assert _qa(root, later, FakeExecute(), "unit") == 0
+    assert _manifest(root)["images"] == _report(root)["images"]
+    assert _report(root)["images"]["entries"][0]["reference"] == "payments-qa:ci"
+
+
+def test_unknown_commit_and_images_are_explicit(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(qa, "_git", lambda root, *args: None)
+    del env["QA_COMMIT_SHA"]
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    report = _report(root)
+    assert (report["commit"], report["images"]["status"]) == ("unknown", "unknown")
+    assert _manifest(root)["commit"] is None
+
+
+def test_a_manifest_of_an_older_runner_gives_unknowns(root: Path, env: dict[str, str]) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    path = root / "artifacts" / "qa-run.json"
+    manifest = _manifest(root)
+    del manifest["images"], manifest["started_at"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert _qa(root, env, FakeExecute(), "test") == 0
+    report = _report(root)
+    assert (report["started_at"], report["images"]["status"]) == ("unknown", "unknown")
+
+
+def test_the_report_never_holds_the_environment(
+    root: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    env |= {
+        "QA_IMAGES": f"payments-qa:ci={IMAGE_ID} {SECRET}=sha256:{SECRET} API_KEY={SECRET}",
+        "QA_COMMIT_SHA": SECRET,
+        "QA_RUN_ID": "run-1",
+        "DB_PASSWORD": SECRET,
+    }
+    (root / "artifacts").mkdir()
+    assert _qa(root, env, FakeExecute(), "all") == 0
+    artifacts = root / "artifacts"
+    for name in ("summary.json", "summary.md", "qa-run.json", "qa-summary.json"):
+        assert SECRET not in (artifacts / name).read_text(encoding="utf-8"), name
+    assert SECRET not in capsys.readouterr().out
+    report = _report(root)
+    assert report["images"]["status"] == "invalid"
+    assert report["images"]["rejected"] == 2
+    assert report["tier"] == "P0"
+    assert report["passed"] is True
+    assert report["run_id"] == "run-1"
+
+
+def test_a_report_that_cannot_be_written_fails_the_command(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def write(**kwargs: Any) -> dict[str, Any]:
+        raise PermissionError(kwargs["artifacts"])
+
+    monkeypatch.setattr(run_report, "write", write)
+    assert _qa(root, env, FakeExecute(), "unit") == 2
+    assert _qa(root, env, FakeExecute(code=lambda argv: 1), "test") == 1
+    assert "cannot write the run report (PermissionError)" in capsys.readouterr().err
+    assert len(_summary(root)["invocations"]) == 2
 
 
 # --- commit SHA -----------------------------------------------------------------------------
@@ -994,6 +1134,63 @@ def test_real_run_measures_child_processes_and_passes_the_gates(
     summary = json.loads((out / "qa-summary.json").read_text())
     assert summary["passed"] is True
     assert [item["command"] for item in summary["invocations"]] == ["unit", "coverage-gate"]
+    report = json.loads((out / "summary.json").read_text())
+    assert (report["run_id"], report["tier"], report["passed"]) == (run_id, "P0", True)
+    listed = {item["path"]: item for item in report["artifacts"]}
+    assert (
+        listed["cases.json"]["sha256"]
+        == hashlib.sha256((out / "cases.json").read_bytes()).hexdigest()
+    )
+    reports = {item["name"]: item["status"] for item in report["reports"]}
+    assert reports["junit-unit"] == reports["coverage-html"] == reports["cases"] == "present"
+    assert reports["junit-test"] == reports["e2e-summary"] == reports["lint"] == "missing"
+
+
+def test_real_check_saves_lint_and_type_reports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = tmp_path / "tiny"
+    files = {
+        "pyproject.toml": '[tool.mypy]\nfiles = ["src"]\nstrict = true\n',
+        "src/demo/__init__.py": "",
+        "src/demo/core.py": "import os\n\n\ndef half(value):\n    return value / 2\n",
+    }
+    for name, content in files.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(content, encoding="utf-8")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COVERAGE_", "QA_", "PYTEST_", "RUFF_", "MYPY_"))
+        and key != "ARTIFACTS_DIR"
+    }
+    assert main(["--root", str(project), "--artifacts", "out", "check"], env=env) == 1
+    capsys.readouterr()
+    out = project / "out"
+    findings = json.loads((out / "static" / "ruff.json").read_text(encoding="utf-8"))
+    assert [item["code"] for item in findings] == ["F401"]  # `import os`
+    mypy = (out / "static" / "mypy.xml").read_text(encoding="utf-8")
+    assert '<testsuite errors="0" failures="1" name="mypy"' in mypy
+    assert 'file="src/demo/core.py"' in mypy  # one test case per file
+    assert "core.py:4: error: Function is missing a type annotation" in mypy
+    statuses = {s["step"]: s["status"] for s in _summary_of(out)["invocations"][0]["steps"]}
+    assert (statuses["ruff-lint"], statuses["ruff-report"], statuses["mypy"]) == (
+        FAILED,
+        PASSED,
+        FAILED,
+    )
+    reports = {item["name"]: item["status"] for item in _report_of(out)["reports"]}
+    assert (reports["lint"], reports["types"]) == ("present", "present")
+
+
+def _summary_of(out: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((out / "qa-summary.json").read_text(encoding="utf-8"))
+    return data
+
+
+def _report_of(out: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    return data
 
 
 # --- stale results and changed code ---------------------------------------------------------
