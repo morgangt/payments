@@ -61,7 +61,11 @@ async def publisher_waits_for_t2(stack: Stack, seconds: float = 4.0) -> None:
           )
     """
     while (found := await stack.fetchval(query, stack.db.worker)) != 1:
-        assert time.monotonic() < deadline, f"{found} Publisher UPDATEs wait for T2"
+        assert time.monotonic() < deadline, (
+            f"{found} Publisher UPDATEs wait for T2; expected one, blocked only by a worker "
+            "session idle in transaction whose last statement is SELECT pg_notify( (the end "
+            "of T2, payments.db.worker_storage PgWorkerTransaction._finish)"
+        )
         await asyncio.sleep(0.02)
 
 

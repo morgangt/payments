@@ -129,6 +129,8 @@ async def _write_as(conn: asyncpg.Connection, role: str, sql: str, args: list[Ce
     await tx.start()
     try:
         await conn.execute(f"SET LOCAL ROLE {role}")
+        # A hang is no rejection: asyncpg's TimeoutError is not a PostgresError, so it leaves
+        # pytest.raises on purpose and fails the case as a timeout.
         with pytest.raises(asyncpg.PostgresError) as caught:
             await conn.execute(sql, *args, timeout=STATEMENT_SECONDS)
     finally:
