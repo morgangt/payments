@@ -238,13 +238,19 @@ async def stop_process(process: asyncio.subprocess.Process, deadline_seconds: fl
     """SIGTERM and wait; a process still running at the deadline is killed and reaped.
 
     The test then fails on the hang instead of leaving the process behind with its port and
-    database sessions, where it would disturb every test after it.
+    database sessions, where it would disturb every test after it. A teardown cancelled
+    while waiting kills and reaps it too. A process that exits on its own between the check
+    and the signal is not an error (``ProcessLookupError``).
     """
-    if process.returncode is None:
-        process.send_signal(signal.SIGTERM)
     try:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.send_signal(signal.SIGTERM)
         await asyncio.wait_for(process.wait(), deadline_seconds)
     except TimeoutError:
-        process.kill()
-        await process.wait()
         raise AssertionError(f"still running {deadline_seconds} s after SIGTERM") from None
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
