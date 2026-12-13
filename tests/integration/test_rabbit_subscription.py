@@ -14,6 +14,7 @@ import pytest
 from aio_pika.abc import AbstractRobustConnection
 from aiormq.exceptions import ChannelNotFoundEntity
 from faststream.rabbit import RabbitBroker, RabbitMessage
+from faststream.rabbit.subscriber import RabbitSubscriber
 
 from payments.adapters import rabbit
 from payments.settings import WorkerSettings
@@ -22,6 +23,9 @@ from tests.integration.rabbit_support import RabbitServer
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
 type Action = Callable[[RabbitMessage], Awaitable[None]]
+
+# A broker outage spanning a few reconnect attempts (RECONNECT_INTERVAL_SECONDS is 2 s).
+OUTAGE_SECONDS = 5.0
 
 
 async def _leave(_message: RabbitMessage) -> None:
@@ -226,7 +230,7 @@ async def test_connection_loss_requeues_and_subscription_recovers(
     async with _running(worker_settings, rabbit_server, recorder):
         await _send(topology, b"in flight")
         await recorder.wait(1)
-        rabbit_server.close_connections(vhost)
+        await asyncio.to_thread(rabbit_server.close_connections, vhost)
         await recorder.wait(2, seconds=20)
         await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
     assert recorder.deliveries == [(b"in flight", False), (b"in flight", True)]
@@ -264,14 +268,73 @@ async def test_subscription_ready_follows_the_consumer_and_its_channel(
         await subscription.start()
         assert rabbit.subscription_ready(subscription)
 
-        rabbit_server.close_connections(vhost)
-        await _eventually(lambda: not rabbit.subscription_ready(subscription))
+        # aio-pika reconnects within about 100 ms, far below the polling step of _eventually,
+        # and rabbitmqctl takes seconds: sample the probe continuously while the command runs
+        # in a thread, so the event loop (and the reconnect) is never blocked by it.
+        seen = await _sampled_during(
+            subscription, asyncio.to_thread(rabbit_server.close_connections, vhost)
+        )
+        assert False in seen
         # aio-pika restores the channel and the consumer by itself.
         await _eventually(lambda: rabbit.subscription_ready(subscription), seconds=30)
         await _eventually(lambda: rabbit_server.queues(vhost)["payments.new"]["consumers"] == 1)
     finally:
         await broker.stop()
     assert not rabbit.subscription_ready(subscription)
+
+
+async def _sampled_during(subscription: RabbitSubscriber, action: Awaitable[object]) -> list[bool]:
+    """Every value of the readiness probe, read every 5 ms while ``action`` runs and until the
+    probe has reported a lost subscription at least once (at most 10 s after ``action``)."""
+    seen: list[bool] = []
+    done = asyncio.Event()
+
+    async def sample() -> None:
+        while not done.is_set():
+            seen.append(rabbit.subscription_ready(subscription))
+            await asyncio.sleep(0.005)
+
+    sampler = asyncio.create_task(sample())
+    try:
+        await action
+        await _eventually(lambda: False in seen)
+    finally:
+        done.set()
+        await sampler
+    return seen
+
+
+async def test_subscription_stays_not_ready_through_a_broker_outage(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """While the broker is down the heartbeat probe reports the subscriber, every time it is
+    read, and only the restored consumer makes it healthy again (spec §8.1)."""
+    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    subscription = rabbit.subscribe_work_queue(broker, Recorder())
+    await broker.start()
+    try:
+        assert rabbit.subscription_ready(subscription)
+        await asyncio.to_thread(rabbit_server.ctl, "stop_app")
+        try:
+            await _eventually(lambda: not rabbit.subscription_ready(subscription))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + OUTAGE_SECONDS
+            during: list[bool] = []
+            while loop.time() < deadline:  # several reconnect attempts fail in this window
+                during.append(rabbit.subscription_ready(subscription))
+                await asyncio.sleep(0.05)
+        finally:
+            await asyncio.to_thread(rabbit_server.ctl, "start_app")
+            await asyncio.to_thread(rabbit_server.ctl, "await_startup")
+        assert len(during) > 10
+        assert not any(during)
+        await _eventually(lambda: rabbit.subscription_ready(subscription), seconds=60)
+        await _eventually(lambda: rabbit_server.queues(vhost)["payments.new"]["consumers"] == 1)
+    finally:
+        await broker.stop()
 
 
 async def test_stop_broker_does_not_wait_for_a_handler_again(
