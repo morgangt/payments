@@ -380,6 +380,7 @@ async def test_run_writes_periodically_and_removes_the_file_on_stop(path: Path) 
 
 async def test_stop_ends_a_long_interval_at_once(path: Path) -> None:
     heartbeat = Heartbeat(path, 3600)
+    heartbeat.register("publisher", 60)
     task = asyncio.create_task(heartbeat.run())
     async with asyncio.timeout(1):
         while not exists(path):
@@ -392,6 +393,7 @@ async def test_stop_ends_a_long_interval_at_once(path: Path) -> None:
 
 async def test_cancelled_run_removes_the_file(path: Path) -> None:
     heartbeat = Heartbeat(path, 3600)
+    heartbeat.register("publisher", 60)
     task = asyncio.create_task(heartbeat.run())
     async with asyncio.timeout(1):
         while not exists(path):
@@ -407,6 +409,14 @@ async def test_run_tolerates_an_unremovable_path(tmp_path: Path, clock: FakeCloc
     target.mkdir()
     (target / "keep").write_text("x")
     heartbeat = make(target, clock, interval=3600)
+    heartbeat.register("publisher", 60)
     await heartbeat.stop()
     await heartbeat.run()  # stopped before it started: returns, nothing raised
     assert target.is_dir()
+
+
+async def test_run_refuses_without_components(path: Path) -> None:
+    heartbeat = Heartbeat(path, 0.01)
+    with pytest.raises(RuntimeError, match="no component"):
+        await heartbeat.run()
+    assert not exists(path)
