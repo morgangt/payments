@@ -62,6 +62,7 @@ def test_api_answers_503_while_the_database_is_down_then_recovers(
         },
     )
     assert stack.process("api") == api_process  # recovered in the same process
+    stack.assert_never_restarted("api")
     with api.api_client(stack) as client:
         created = api.create(client, key)  # the 503 left nothing behind under this key
     assert created["status"] == "pending"
@@ -100,6 +101,7 @@ def test_worker_listens_again_and_processes_after_the_database_returns(
     )
     # ...opened by the same worker process: reconnected, not restarted.
     assert {service: worker.process(service) for service in processes} == processes
+    worker.assert_never_restarted("api", e2e.WORKER)
     with api.api_client(worker) as client:
         created = api.create(client, api.new_key("db-back"))
     rows = api.wait_settled(worker, [created["payment_id"]], timeout=SETTLE_SECONDS)

@@ -35,6 +35,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -74,6 +75,8 @@ API_SERVICES: Final = (*INFRA, "api")
 WORKER: Final = "consumer"
 BUILT: Final = ("migrate", "webhook-mock")  # runtime image (api, consumer too) and mock image
 IMAGE_REPOSITORIES: Final = ("payments-runtime", "payments-mock")
+# Projects a session derives from its name: secrets, and OPS-10's demo and temporary one.
+DERIVED_PROJECTS: Final = ("bootstrap", "demo", "tmp")
 
 _ADMIN_PSQL: Final = (
     'PGPASSWORD="$(cat /run/secrets/db_admin_password)" PGCONNECT_TIMEOUT=5 '
@@ -374,6 +377,11 @@ class Stack:
         output = run_docker(["inspect", "-f", _PROCESS_FORMAT, self.compose.container(service)])
         return parse_process(output.stdout)
 
+    def assert_never_restarted(self, *services: str) -> None:
+        """Containers are fresh per session: any restart by Docker means a process died."""
+        restarts = {service: self.process(service).restarts for service in services}
+        assert restarts == dict.fromkeys(services, 0), f"restarted by Docker: {restarts}"
+
     # addresses, secrets and the network view
 
     def address(self, service: str, network: str) -> str:
@@ -519,10 +527,11 @@ def remove_images(project: str) -> None:
 TRANSIENT: Final[tuple[type[BaseException], ...]] = (
     httpx.TransportError,
     CommandFailed,
-    OSError,
+    ConnectionError,
+    socket.gaierror,
+    TimeoutError,
     asyncpg.PostgresConnectionError,
     asyncpg.CannotConnectNowError,
-    asyncpg.InterfaceError,
 )
 
 

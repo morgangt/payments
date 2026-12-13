@@ -128,7 +128,8 @@ def payment_rows(stack: Endpoints, ids: Sequence[str]) -> list[dict[str, Any]]:
 def outbox_rows(stack: Endpoints, ids: Sequence[str]) -> list[dict[str, Any]]:
     return stack.sql(
         "SELECT id::text AS id, payment_id::text AS payment_id, kind, attempt,"  # noqa: S608 - parsed UUIDs only
-        " publish_attempts, published_at IS NOT NULL AS published,"
+        " publish_attempts, last_publish_error IS NOT NULL AS publish_failed,"
+        " published_at IS NOT NULL AS published,"
         " handled_at IS NOT NULL AS handled"
         f" FROM outbox WHERE payment_id IN ({uuid_list(ids)}) ORDER BY created_at, id"
     )

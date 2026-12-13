@@ -40,7 +40,7 @@ READ_ROLE: Final = "payments_worker"
 AMQP_VHOST: Final = "payments"
 CONNECT_SECONDS: Final = 5.0
 REQUEST_SECONDS: Final = 10.0
-_HEX64_RE: Final = re.compile(r"[0-9a-f]{64}")
+_HEX64_RE: Final = re.compile(r"[0-9a-fA-F]{64}")
 _MAX_SECRET_BYTES: Final = 1024
 
 
@@ -51,7 +51,7 @@ class Secret:
 
     def __init__(self, value: str) -> None:
         if _HEX64_RE.fullmatch(value) is None:
-            raise ValueError("a secret must be 64 lowercase hex characters (spec §8.2)")
+            raise ValueError("a secret must be 64 hex characters (spec §8.2)")
         self._value = value
 
     def reveal(self) -> str:

@@ -132,24 +132,49 @@ def session(project: str, summary: Summary) -> Iterator[Session]:
         summary.record("cold_start", {"case": "OPS-01", "seconds": cold_start.seconds})
         yield Session(stack, cold_start)
     finally:
+        # A second SIGTERM must not cut the cleanup short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             _teardown(compose)
         finally:
             signal.signal(signal.SIGTERM, previous)
 
 
+def _restarts(compose: e2e.Compose) -> dict[str, int]:
+    """Restart counts of the long-running application containers that exist."""
+    stack = e2e.Stack(compose)
+    states = compose.states()
+    return {
+        service: stack.process(service).restarts
+        for service in ("api", e2e.WORKER)
+        if service in states and states[service].state == "running"
+    }
+
+
 def _teardown(compose: e2e.Compose) -> None:
+    """``down -v`` and image cleanup always; then fail on restarts or anything left behind."""
+    problems: list[str] = []
+    try:
+        restarts = _restarts(compose)
+    except (e2e.CommandFailed, e2e.StackError) as exc:
+        problems.append(f"restart counts not readable: {exc}")
+    else:
+        if any(restarts.values()):
+            problems.append(f"processes restarted by Docker during the session: {restarts}")
     try:
         compose.down(volumes=True)
     finally:
         e2e.remove_images(compose.project)
+    derived = [f"{compose.project}-{suffix}" for suffix in e2e.DERIVED_PROJECTS]
     left = {
         name: resources
-        for name in (compose.project, e2e.bootstrap_compose(compose.project).project)
+        for name in (compose.project, *derived)
         if not (resources := e2e.project_resources(name)).empty
     }
     if left:
-        raise e2e.StackError(f"down -v left resources: {left}")
+        problems.append(f"down -v left resources: {left}")
+    if problems:
+        raise e2e.StackError("; ".join(problems))
 
 
 @pytest.fixture(scope="session")
@@ -163,7 +188,8 @@ def worker(stack: e2e.Stack) -> e2e.Stack:
     try:
         stack.up(e2e.WORKER)
     except e2e.StackError:
-        # A consumer that cannot start would restart forever next to the other scenarios.
+        # Stopped, it is no longer `running` and its crash loop is not counted at teardown.
+        # A consumer that cannot start would otherwise restart forever next to the others.
         stack.compose.run("stop", e2e.WORKER, check=False)
         raise
     return stack

@@ -12,6 +12,7 @@ not touched at all.
 from __future__ import annotations
 
 import secrets
+import shutil
 from pathlib import Path
 
 import pytest
@@ -96,4 +97,7 @@ def test_down_v_removes_the_test_project_and_spares_the_demo(
         assert _volumes(stack.project) == session_before
         assert {name: _volumes(name) for name in REAL_PROJECTS} == real_before
     finally:
-        _remove(temporary, demo)
+        try:
+            _remove(temporary, demo)
+        finally:
+            shutil.rmtree(secrets_dir)

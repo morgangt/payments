@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import subprocess
 import uuid
 from collections.abc import Callable
@@ -257,16 +258,20 @@ def test_secret_never_shows_its_value() -> None:
     assert len({secret, Secret(KEY)}) == 1
 
 
-@pytest.mark.parametrize("value", ["", KEY[:-1], KEY + "0", KEY.upper(), KEY[:-1] + "g"])
+@pytest.mark.parametrize("value", ["", KEY[:-1], KEY + "0", KEY[:-1] + "g", KEY[:-1] + " "])
 def test_secret_must_be_64_hex_characters(value: str) -> None:
-    with pytest.raises(ValueError, match="64 lowercase hex") as caught:
+    with pytest.raises(ValueError, match="64 hex") as caught:
         Secret(value)
     assert value not in str(caught.value) or not value
 
 
+def test_secret_accepts_upper_case_hex() -> None:
+    assert Secret(KEY.upper()).reveal() == KEY.upper()
+
+
 def test_secret_from_text_strips_trailing_whitespace_only() -> None:
     assert secret_from_text(KEY + "\n").reveal() == KEY
-    with pytest.raises(ValueError, match="64 lowercase hex"):
+    with pytest.raises(ValueError, match="64 hex"):
         secret_from_text(" " + KEY)
 
 
@@ -435,7 +440,9 @@ def test_wait_for_fails_at_the_deadline_with_the_detail() -> None:
         httpx.ReadTimeout("slow"),
         e2e.CommandFailed("docker compose exec: exit code 1"),
         ConnectionRefusedError(),
+        ConnectionResetError(),
         TimeoutError(),
+        socket.gaierror(-2, "Name or service not known"),
     ],
 )
 def test_wait_for_treats_transient_errors_as_not_yet(error: Exception) -> None:
@@ -483,7 +490,10 @@ def test_wait_for_survives_a_failing_detail() -> None:
         )
 
 
-@pytest.mark.parametrize("error", [KeyError("status"), ZeroDivisionError(), AssertionError("x")])
+@pytest.mark.parametrize(
+    "error",
+    [KeyError("status"), ZeroDivisionError(), AssertionError("x"), PermissionError(), OSError()],
+)
 def test_wait_for_fails_at_once_on_other_errors(error: Exception) -> None:
     clock = _Clock()
     with pytest.raises(type(error)):

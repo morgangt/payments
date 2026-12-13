@@ -43,6 +43,7 @@ def test_api_accepts_payments_while_the_broker_is_down(stack: e2e.Stack) -> None
     assert [(row["kind"], row["attempt"]) for row in outbox] == [("payment.process", 1)]
     assert stack.state("rabbitmq").health == "healthy"
     assert stack.process("api") == api_process
+    stack.assert_never_restarted("api")
 
 
 @pytest.mark.case("OPS-05")
@@ -57,9 +58,12 @@ def test_payment_accepted_during_a_broker_outage_completes_after_reconnect(
 
         def failed_publish() -> dict[str, Any] | None:
             (row,) = api.outbox_rows(worker, [payment_id])
-            return row if row["publish_attempts"] >= 1 else None
+            # publish_attempts counts claims: 1 right after the first one. A recorded error
+            # or a second claim means an attempt has failed.
+            failed = row["publish_failed"] or row["publish_attempts"] >= 2
+            return row if failed else None
 
-        # The Publisher claimed the row and could not publish it: the outage was really seen.
+        # The Publisher tried to publish the row and failed: the outage was really seen.
         row = e2e.wait_for(
             failed_publish, timeout=FAILED_PUBLISH_SECONDS, what="failed publish attempt"
         )
@@ -69,3 +73,4 @@ def test_payment_accepted_during_a_broker_outage_completes_after_reconnect(
     api.assert_delivered_once(worker, rows)
     # Reconnected inside the same processes, not restarted by Docker.
     assert {service: worker.process(service) for service in processes} == processes
+    worker.assert_never_restarted("api", e2e.WORKER)

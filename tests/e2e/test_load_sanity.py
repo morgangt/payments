@@ -14,14 +14,17 @@ Runs in ``qa e2e`` against the running stack (§8.3) and host-side in the manage
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections import Counter
 from typing import Any
 
 import httpx
 import pytest
+from alembic.script import ScriptDirectory
 
 from tests.e2e import client as api
+from tests.e2e.stack import ROOT
 from tests.e2e.summary import Summary, latency_stats
 from tests.e2e.target import Target
 
@@ -54,6 +57,28 @@ async def _burst(target: Target, count: int) -> list[httpx.Response]:
         )
 
 
+@pytest.mark.case("OPS-01")
+def test_running_stack_is_migrated_ready_and_configured(target: Target) -> None:
+    """What ``qa e2e`` checks first (spec §8.3): the services it is about to load answer,
+    the schema is at the single migration head and the worker has declared its queues."""
+    with api.api_client(target) as client:
+        live = api.check_headers(client.get("/health/live"))
+        ready = api.check_headers(client.get("/health/ready"))
+        unauthorised = client.get("/health/ready", headers={"X-API-Key": "0" * 64})
+    with api.mock_client(target) as mock:
+        mock_health = mock.get("/health")
+    assert (live.status_code, ready.status_code) == (200, 200)
+    assert unauthorised.status_code == 401  # the key really is checked
+    assert mock_health.status_code == 200
+    heads = ScriptDirectory(str(ROOT / "migrations")).get_heads()
+    assert target.sql("SELECT version_num FROM alembic_version") == [
+        {"version_num": h} for h in heads
+    ]
+    depths = target.queue_depths()
+    assert {"payments.new", "payments.dlq"} <= set(depths)
+    assert depths["payments.dlq"] == 0
+
+
 def _record(summary: Summary, values: dict[str, Any]) -> None:
     summary.record("load_sanity", {"case": "OPS-12", "payments": PAYMENTS, **values})
 
@@ -74,7 +99,10 @@ def test_burst_of_50_payments_is_final_and_delivered_within_5_minutes(
     try:
         rows = api.wait_settled(target, ids, timeout=DEADLINE_SECONDS + WAIT_SLACK_SECONDS)
     except AssertionError:
-        _record(summary, {"settled": False, "states": api.describe(api.payment_rows(target, ids))})
+        # Best effort: the database may be the reason, and the wait's error must stay visible.
+        with contextlib.suppress(Exception):
+            states = api.describe(api.payment_rows(target, ids))
+            _record(summary, {"settled": False, "states": states})
         raise
     span = api.settle_span_seconds(target, ids)
     outbox = api.outbox_rows(target, ids)
