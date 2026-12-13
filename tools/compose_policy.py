@@ -1,14 +1,18 @@
 """Isolation policy of the Compose stacks (spec §7.3, §8.1; test plan OPS-03).
 
 Checks a Compose model against the rules of the spec: who may publish ports and where, which
-networks are internal, who is attached to which network, which secrets each service sees, the
-hardening of every container, restart and stop policies, start order and healthchecks.
+networks are internal, who is attached to which network, which secrets and mounts each service
+gets, the hardening of every container, restart and stop policies, start order and
+healthchecks. Mounts are an allowlist: the named volumes and read-only binds of ``tools/`` files
+listed below, nothing else (no home directory, SSH keys, Docker socket or system paths).
 
-The model is either the raw YAML of ``compose.yaml`` / ``compose.test.yaml`` (unit tests) or the
-resolved JSON of ``docker compose config --format json`` (``tools/stack_check.sh``); both short
-and long syntaxes are understood. Pure standard library, so it runs in any image::
+The model is either the raw YAML of the compose files (unit tests) or the resolved JSON of
+``docker compose config --format json`` (``tools/stack_check.sh``); both short and long
+syntaxes are understood. Resolved bind sources are absolute: pass the project directory so they
+can be compared with the allowlist. Pure standard library, so it runs in any image::
 
-    docker compose -f compose.test.yaml config --format json | python tools/compose_policy.py test
+    docker compose -f compose.test.yaml config --format json \\
+        | python tools/compose_policy.py test "$PWD"
 
 prints one line per violation and exits 1 if there is any.
 """
@@ -18,6 +22,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Final, Literal
 
 Stack = Literal["local", "test"]
@@ -27,60 +32,95 @@ API_PORT_TARGET: Final = 8000
 LOOPBACK: Final = "127.0.0.1"
 STOP_GRACE: Final = "30s"
 TMP: Final = "/tmp"  # noqa: S108 - the tmpfs mount point every container needs
+NO_NEW_PRIVILEGES: Final = "no-new-privileges:true"
 BOOTSTRAP_CAPS: Final = frozenset({"CHOWN", "SETUID", "SETGID"})
+BOOTSTRAP_DIRS: Final[Mapping[str, str]] = {
+    "bootstrap": ".secrets",
+    "bootstrap-test": ".secrets-test",
+}
+PUBLISHER: Final = "api-proxy"
 
-LONG_RUNNING: Final = frozenset({"postgres", "rabbitmq", "api", "consumer", "webhook-mock"})
+LONG_RUNNING: Final = frozenset(
+    {"postgres", "rabbitmq", "api", "api-proxy", "consumer", "webhook-mock"}
+)
 ONE_SHOT: Final = frozenset({"migrate", "qa", "smoke"})
 HEALTHCHECKED: Final = LONG_RUNNING
-PINNED_IMAGES: Final = frozenset({"postgres", "rabbitmq"})
+PINNED_IMAGES: Final = frozenset({"postgres", "rabbitmq", "api-proxy"})
+INTERNAL_NETWORKS: Final = ("data", "delivery", "ingress")
 
 _DB_ROLES: Final = frozenset({"db_migrator_password", "db_api_password", "db_worker_password"})
+_COMMON_SECRETS: Final[Mapping[str, frozenset[str]]] = {
+    "rabbitmq": frozenset({"amqp_password"}),
+    "migrate": frozenset({"db_migrator_password"}),
+    "api": frozenset({"api_key", "db_api_password"}),
+    "consumer": frozenset({"webhook_key", "db_worker_password", "amqp_password"}),
+    "webhook-mock": frozenset({"webhook_key"}),
+    "smoke": frozenset({"api_key"}),
+}
 
 # Exactly these secrets per service (spec §7.3: the API has no broker password and no signing
 # key, the worker no client API key, the mock nothing but the signing key).
 SECRETS: Final[Mapping[Stack, Mapping[str, frozenset[str]]]] = {
     "local": {
+        **_COMMON_SECRETS,
         "postgres": _DB_ROLES | {"db_admin_password"},
-        "rabbitmq": frozenset({"amqp_password"}),
-        "migrate": frozenset({"db_migrator_password"}),
-        "api": frozenset({"api_key", "db_api_password"}),
-        "consumer": frozenset({"webhook_key", "db_worker_password", "amqp_password"}),
-        "webhook-mock": frozenset({"webhook_key"}),
-        "smoke": frozenset({"api_key"}),
+        "api-proxy": frozenset(),
         "qa": frozenset(),
     },
     "test": {
+        **_COMMON_SECRETS,
         "postgres": _DB_ROLES | {"db_admin_password", "db_test_password"},
         "rabbitmq": frozenset({"amqp_password", "amqp_test_password"}),
-        "migrate": frozenset({"db_migrator_password"}),
-        "api": frozenset({"api_key", "db_api_password"}),
-        "consumer": frozenset({"webhook_key", "db_worker_password", "amqp_password"}),
-        "webhook-mock": frozenset({"webhook_key"}),
-        "smoke": frozenset({"api_key"}),
         "qa": frozenset({"api_key", "webhook_key", "db_test_password", "amqp_test_password"}),
     },
 }
 
+_COMMON_NETWORKS: Final[Mapping[str, frozenset[str]]] = {
+    "postgres": frozenset({"data"}),
+    "rabbitmq": frozenset({"data"}),
+    "migrate": frozenset({"data"}),
+    "api": frozenset({"data", "ingress"}),
+    "webhook-mock": frozenset({"delivery"}),
+    "smoke": frozenset({"ingress", "delivery"}),
+    "qa": frozenset({"data", "delivery"}),
+}
 NETWORKS: Final[Mapping[Stack, Mapping[str, frozenset[str]]]] = {
     "local": {
-        "postgres": frozenset({"data"}),
-        "rabbitmq": frozenset({"data"}),
-        "migrate": frozenset({"data"}),
-        "api": frozenset({"data", "ingress"}),
+        **_COMMON_NETWORKS,
         "consumer": frozenset({"data", "delivery", "egress"}),
-        "webhook-mock": frozenset({"delivery"}),
-        "smoke": frozenset({"ingress", "delivery"}),
-        "qa": frozenset({"data", "delivery"}),
+        PUBLISHER: frozenset({"ingress", "edge"}),
+    },
+    "test": {**_COMMON_NETWORKS, "consumer": frozenset({"data", "delivery"})},
+}
+
+# Named volumes per service.
+VOLUMES: Final[Mapping[str, frozenset[str]]] = {
+    "postgres": frozenset({"pgdata"}),
+    "rabbitmq": frozenset({"rabbitmq-data"}),
+    "webhook-mock": frozenset({"mock-data"}),
+}
+
+_POSTGRES_BINDS: Final[Mapping[str, bool]] = {
+    "tools/init-db.sh": False,
+    "tools/init-db.sql": False,
+    "tools/pg_hba.conf": False,
+}
+_RABBIT_BINDS: Final[Mapping[str, bool]] = {
+    "tools/rabbitmq-entrypoint.sh": False,
+    "tools/rabbitmq.conf": False,
+}
+# Bind mounts per service: project-relative source -> may be writable.
+BINDS: Final[Mapping[Stack, Mapping[str, Mapping[str, bool]]]] = {
+    "local": {
+        "postgres": _POSTGRES_BINDS,
+        "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions.json": False},
+        PUBLISHER: {"tools/nginx-api-proxy.conf": False},
+        "qa": {"artifacts": True},
     },
     "test": {
-        "postgres": frozenset({"data"}),
-        "rabbitmq": frozenset({"data"}),
-        "migrate": frozenset({"data"}),
-        "api": frozenset({"data", "ingress"}),
-        "consumer": frozenset({"data", "delivery"}),
-        "webhook-mock": frozenset({"delivery"}),
-        "smoke": frozenset({"ingress", "delivery"}),
-        "qa": frozenset({"data", "delivery"}),
+        "postgres": _POSTGRES_BINDS,
+        "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions-test.json": False},
+        "qa": {"artifacts": True},
     },
 }
 
@@ -88,12 +128,36 @@ NETWORKS: Final[Mapping[Stack, Mapping[str, frozenset[str]]]] = {
 DEPENDS_ON: Final[Mapping[str, Mapping[str, str]]] = {
     "migrate": {"postgres": "service_healthy"},
     "api": {"migrate": "service_completed_successfully"},
+    PUBLISHER: {"api": "service_healthy"},
     "consumer": {
         "migrate": "service_completed_successfully",
         "rabbitmq": "service_healthy",
     },
     "smoke": {"api": "service_healthy", "webhook-mock": "service_healthy"},
 }
+
+# Keys that share a host or kernel resource or widen the container; none may be set at all.
+_FORBIDDEN_KEYS: Final = (
+    "privileged",
+    "devices",
+    "device_cgroup_rules",
+    "group_add",
+    "pid",
+    "ipc",
+    "uts",
+    "cgroup",
+    "cgroup_parent",
+    "userns_mode",
+    "volumes_from",
+    "runtime",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Mount:
+    kind: str  # bind | volume | tmpfs | anonymous | other
+    source: str
+    read_only: bool
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -122,6 +186,11 @@ def _truthy(value: Any) -> bool:
     return text == "true" or (text.startswith("${") and text.endswith(":-true}"))
 
 
+def _set(value: Any) -> bool:
+    """A key counts as set unless it is absent, null, false or empty."""
+    return value not in (None, False, "", [], {})
+
+
 def published_ports(service: Mapping[str, Any]) -> list[tuple[str, int]]:
     """``(host_ip, target)`` of every published port; an empty host IP means all interfaces."""
     ports: list[tuple[str, int]] = []
@@ -140,35 +209,106 @@ def published_ports(service: Mapping[str, Any]) -> list[tuple[str, int]]:
     return ports
 
 
-def _hardening(name: str, service: Mapping[str, Any]) -> list[str]:
-    problems: list[str] = []
-    if service.get("user") != APP_USER:
-        problems.append(f"{name}: must run as {APP_USER}, got {service.get('user')!r}")
+def mounts(service: Mapping[str, Any]) -> list[Mount]:
+    """The ``volumes`` entries of a service, short or long syntax."""
+    result: list[Mount] = []
+    for entry in _as_list(service.get("volumes")):
+        if isinstance(entry, Mapping):
+            kind = str(entry.get("type", "volume"))
+            source = str(entry.get("source") or "")
+            if kind == "volume" and not source:
+                kind = "anonymous"
+            elif kind not in {"bind", "volume", "tmpfs"}:
+                kind = "other"
+            result.append(Mount(kind, source, bool(entry.get("read_only"))))
+            continue
+        parts = str(entry).split(":")
+        if len(parts) == 1:
+            result.append(Mount("anonymous", "", False))
+            continue
+        source, mode = parts[0], parts[2] if len(parts) > 2 else ""
+        kind = "bind" if source.startswith((".", "/", "~", "$")) or not source else "volume"
+        result.append(Mount(kind, source, "ro" in mode.split(",")))
+    return result
+
+
+def _relative(source: str, root: str | None) -> str | None:
+    """Project-relative path of a bind source, or ``None`` when it is outside the project."""
+    if source.startswith("./"):
+        relative = source[2:]
+    elif root and source.startswith(root.rstrip("/") + "/"):
+        relative = source[len(root.rstrip("/")) + 1 :]
+    else:
+        return None
+    parts = relative.split("/")
+    if not relative or ".." in parts or "" in parts:
+        return None
+    return relative
+
+
+def _healthcheck_ok(service: Mapping[str, Any]) -> bool:
+    healthcheck = service.get("healthcheck") or {}
+    if healthcheck.get("disable"):
+        return False
+    test = _as_list(healthcheck.get("test"))
+    return bool(test) and bool(str(test[0]).strip()) and str(test[0]).strip().upper() != "NONE"
+
+
+def _isolation(name: str, service: Mapping[str, Any]) -> list[str]:
+    """Rules for every container, the one-shot bootstrap included."""
+    problems = [f"{name}: must not set {key}" for key in _FORBIDDEN_KEYS if _set(service.get(key))]
+    options = set(map(str, _as_list(service.get("security_opt"))))
+    if NO_NEW_PRIVILEGES not in options:
+        problems.append(f"{name}: needs no-new-privileges")
+    if options - {NO_NEW_PRIVILEGES}:
+        problems.append(f"{name}: security_opt beyond no-new-privileges: {sorted(options)}")
     if service.get("read_only") is not True:
         problems.append(f"{name}: root filesystem must be read-only")
     if "ALL" not in _as_list(service.get("cap_drop")):
         problems.append(f"{name}: must drop all capabilities")
-    if service.get("cap_add"):
-        problems.append(f"{name}: must not add capabilities")
-    if "no-new-privileges:true" not in _as_list(service.get("security_opt")):
-        problems.append(f"{name}: needs no-new-privileges")
-    if service.get("privileged"):
-        problems.append(f"{name}: must not be privileged")
-    problems.extend(
-        f"{name}: must not use the host {key.removesuffix('_mode')}"
-        for key in ("network_mode", "pid", "ipc", "userns_mode")
-        if service.get(key) == "host"
-    )
-    for volume in _as_list(service.get("volumes")):
-        source = str(volume.get("source", "")) if isinstance(volume, Mapping) else str(volume)
-        if "docker.sock" in source:
-            problems.append(f"{name}: must not mount the Docker socket")
-    if not any(str(item).split(":", 1)[0] == TMP for item in _as_list(service.get("tmpfs"))):
-        problems.append(f"{name}: needs a tmpfs on /tmp")
     if service.get("mem_limit") in (None, "", 0, "0"):
         problems.append(f"{name}: needs mem_limit")
     if service.get("pids_limit") in (None, "", 0, -1):
         problems.append(f"{name}: needs pids_limit")
+    if any("docker.sock" in mount.source for mount in mounts(service)):
+        problems.append(f"{name}: must not mount the Docker socket")
+    return problems
+
+
+def _hardening(name: str, service: Mapping[str, Any]) -> list[str]:
+    problems = _isolation(name, service)
+    if service.get("user") != APP_USER:
+        problems.append(f"{name}: must run as {APP_USER}, got {service.get('user')!r}")
+    if service.get("cap_add"):
+        problems.append(f"{name}: must not add capabilities")
+    if "network_mode" in service:
+        problems.append(f"{name}: must not set network_mode")
+    if not any(str(item).split(":", 1)[0] == TMP for item in _as_list(service.get("tmpfs"))):
+        problems.append(f"{name}: needs a tmpfs on /tmp")
+    return problems
+
+
+def _mounts(
+    stack: Stack, name: str, service: Mapping[str, Any], declared: set[str], root: str | None
+) -> list[str]:
+    problems: list[str] = []
+    allowed_binds = BINDS[stack].get(name, {})
+    allowed_volumes = VOLUMES.get(name, frozenset())
+    for mount in mounts(service):
+        if mount.kind == "tmpfs":
+            continue
+        if mount.kind == "volume":
+            if mount.source not in allowed_volumes or mount.source not in declared:
+                problems.append(f"{name}: volume {mount.source!r} is not allowed")
+            continue
+        if mount.kind != "bind":
+            problems.append(f"{name}: {mount.kind} mounts are not allowed")
+            continue
+        relative = _relative(mount.source, root)
+        if relative is None or relative not in allowed_binds:
+            problems.append(f"{name}: bind mount of {mount.source!r} is not allowed")
+        elif not mount.read_only and not allowed_binds[relative]:
+            problems.append(f"{name}: bind mount of {relative} must be read-only")
     return problems
 
 
@@ -176,33 +316,39 @@ def _ports(stack: Stack, services: Mapping[str, Mapping[str, Any]]) -> list[str]
     problems: list[str] = []
     for name, service in services.items():
         ports = published_ports(service)
-        if stack == "local" and name == "api":
+        if stack == "local" and name == PUBLISHER:
             if ports != [(LOOPBACK, API_PORT_TARGET)]:
-                problems.append(f"api: must publish only {LOOPBACK}:...:8000, got {ports}")
+                problems.append(f"{name}: must publish only {LOOPBACK}:...:8000, got {ports}")
         elif ports:
             problems.append(f"{name}: must not publish ports, got {ports}")
+    if stack == "local" and PUBLISHER not in services:
+        problems.append(f"{PUBLISHER}: missing, nothing publishes the API")
     return problems
 
 
 def _networks(
     stack: Stack, services: Mapping[str, Mapping[str, Any]], networks: Mapping[str, Any]
 ) -> list[str]:
-    internal = {"data", "delivery"} | ({"ingress"} if stack == "test" else set())
     problems = [
         f"network {net}: must be internal"
-        for net in sorted(internal)
+        for net in INTERNAL_NETWORKS
         if not _truthy((networks.get(net) or {}).get("internal"))
     ]
-    if stack == "test" and "egress" in networks:
-        problems.append("network egress: must not exist in the test stack")
-    if stack == "local":
+    if stack == "test":
+        problems.extend(
+            f"network {net}: must not exist in the test stack"
+            for net in ("egress", "edge")
+            if net in networks
+        )
+    else:
         egress = networks.get("egress")
         if egress is None:
             problems.append("network egress: missing")
         elif not _truthy(egress.get("internal")):
             problems.append("network egress: must be internal (closed) by default")
-        if (networks.get("ingress") or {}).get("internal"):
-            problems.append("network ingress: an internal network cannot publish the API port")
+        edge = networks.get("edge")
+        if edge is None or _truthy(edge.get("internal")):
+            problems.append("network edge: must exist and not be internal (it publishes the API)")
     expected = NETWORKS[stack]
     for name, service in services.items():
         actual = _names(service.get("networks"))
@@ -210,8 +356,8 @@ def _networks(
             problems.append(
                 f"{name}: networks must be {sorted(expected[name])}, got {sorted(actual)}"
             )
-        if name not in expected and "egress" in actual:
-            problems.append(f"{name}: only the consumer may use egress")
+        if name not in expected and actual & {"egress", "edge"}:
+            problems.append(f"{name}: only the consumer may use egress, only {PUBLISHER} edge")
     return problems
 
 
@@ -238,8 +384,8 @@ def _lifecycle(services: Mapping[str, Mapping[str, Any]]) -> list[str]:
                 problems.append(f"{name}: stop_grace_period must be {STOP_GRACE}")
         if name in ONE_SHOT and restart != "no":
             problems.append(f'{name}: one-shot service needs restart "no", got {restart!r}')
-        if name in HEALTHCHECKED and not (service.get("healthcheck") or {}).get("test"):
-            problems.append(f"{name}: needs a healthcheck")
+        if name in HEALTHCHECKED and not _healthcheck_ok(service):
+            problems.append(f"{name}: needs an enabled healthcheck")
         if name in PINNED_IMAGES and "@sha256:" not in str(service.get("image", "")):
             problems.append(f"{name}: image must be pinned by digest")
         depends = service.get("depends_on") or {}
@@ -252,13 +398,25 @@ def _lifecycle(services: Mapping[str, Mapping[str, Any]]) -> list[str]:
     return problems
 
 
-def check_stack(model: Mapping[str, Any], stack: Stack) -> list[str]:
-    """Violations of the isolation policy in a Compose model of ``compose.yaml`` / ``.test``."""
+def check_stack(model: Mapping[str, Any], stack: Stack, root: str | None = None) -> list[str]:
+    """Violations of the isolation policy in a model of ``compose.yaml`` / ``.test.yaml``."""
     services: Mapping[str, Mapping[str, Any]] = model.get("services") or {}
     networks: Mapping[str, Any] = model.get("networks") or {}
-    problems: list[str] = []
+    declared: Mapping[str, Any] = model.get("volumes") or {}
+    # A named volume with driver options can be a bind of any host path in disguise.
+    problems = [
+        f"volume {volume}: only plain local volumes are allowed"
+        for volume, spec in sorted(declared.items())
+        if spec
+        and (
+            _set(spec.get("driver_opts"))
+            or spec.get("driver", "local") != "local"
+            or _set(spec.get("external"))
+        )
+    ]
     for name in sorted(services):
         problems += _hardening(name, services[name])
+        problems += _mounts(stack, name, services[name], set(declared), root)
     problems += _ports(stack, services)
     problems += _networks(stack, services, networks)
     problems += _secrets(stack, services)
@@ -266,38 +424,49 @@ def check_stack(model: Mapping[str, Any], stack: Stack) -> list[str]:
     return problems
 
 
-def check_bootstrap(model: Mapping[str, Any]) -> list[str]:
-    """Violations in ``compose.bootstrap.yaml``: no network, only the three capabilities."""
+def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[str]:
+    """Violations in ``compose.bootstrap.yaml``: no network, only the three capabilities, the
+    secrets directory as the one and only mount, no user override (the entrypoint drops
+    privileges itself)."""
     problems: list[str] = []
     services: Mapping[str, Mapping[str, Any]] = model.get("services") or {}
-    if set(services) != {"bootstrap", "bootstrap-test"}:
+    if set(services) != set(BOOTSTRAP_DIRS):
         problems.append(f"bootstrap: unexpected services {sorted(services)}")
     for name, service in sorted(services.items()):
+        problems += _isolation(name, service)
         if service.get("network_mode") != "none":
             problems.append(f"{name}: needs network_mode none")
-        if service.get("read_only") is not True:
-            problems.append(f"{name}: root filesystem must be read-only")
-        if "ALL" not in _as_list(service.get("cap_drop")):
-            problems.append(f"{name}: must drop all capabilities")
         if not set(_as_list(service.get("cap_add"))) <= BOOTSTRAP_CAPS:
             problems.append(f"{name}: may add only {sorted(BOOTSTRAP_CAPS)}")
-        if "no-new-privileges:true" not in _as_list(service.get("security_opt")):
-            problems.append(f"{name}: needs no-new-privileges")
+        if "user" in service:
+            problems.append(f"{name}: must not override the user")
         if service.get("secrets") or service.get("ports"):
             problems.append(f"{name}: must have no secrets and no ports")
+        binds = mounts(service)
+        expected = BOOTSTRAP_DIRS.get(name)
+        if (
+            len(binds) != 1
+            or binds[0].kind != "bind"
+            or _relative(binds[0].source, root) != expected
+        ):
+            problems.append(f"{name}: the only mount must be the bind of ./{expected}")
     return problems
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1 or args[0] not in {"local", "test", "bootstrap"}:
-        print("usage: compose_policy.py local|test|bootstrap < model.json", file=sys.stderr)
+    if len(args) not in (1, 2) or args[0] not in {"local", "test", "bootstrap"}:
+        print(
+            "usage: compose_policy.py local|test|bootstrap [PROJECT_DIR] < model.json",
+            file=sys.stderr,
+        )
         return 2
+    root = args[1] if len(args) == 2 else None
     model = json.load(sys.stdin)
     if args[0] == "bootstrap":
-        problems = check_bootstrap(model)
+        problems = check_bootstrap(model, root)
     else:
-        problems = check_stack(model, "local" if args[0] == "local" else "test")
+        problems = check_stack(model, "local" if args[0] == "local" else "test", root)
     for problem in problems:
         print(f"policy: {problem}")
     return 1 if problems else 0

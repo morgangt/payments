@@ -5,11 +5,15 @@
 #   docker compose --profile demo run --rm --no-deps smoke
 #   docker compose --profile demo down                                    # keeps the volumes
 #
-# Networks: `data` (PostgreSQL, RabbitMQ, migrate, api, consumer) and `delivery` (consumer,
-# webhook-mock, smoke, qa) are internal, without any route out of Docker. `ingress` carries
-# only the API port, published on 127.0.0.1. `egress` is the consumer's way to external
-# webhook receivers; it is closed (internal) unless EGRESS_INTERNAL=false (see .env.example).
+# Networks: `data` (PostgreSQL, RabbitMQ, migrate, api, consumer), `delivery` (consumer,
+# webhook-mock, smoke, qa) and `ingress` (api, api-proxy, smoke) are internal, without any
+# route out of Docker. Docker cannot publish a port from an internal network, so `api-proxy`
+# (a TCP forwarder, no secrets) is the only container on the non-internal `edge` network and
+# publishes the API on 127.0.0.1 only. `egress` is the consumer's way to external webhook
+# receivers; it is closed (internal) unless EGRESS_INTERNAL=false (see .env.example).
 # Nothing else is published: no database, AMQP, management or mock port.
+#
+# Images built here are tagged ${IMAGE_TAG:-local}; parallel stacks on one daemon set their own.
 #
 # Every service runs as uid:gid 10001:10001, owner of the 0600 secret files written by the
 # bootstrap service; each one sees only the secrets listed for it, under /run/secrets.
@@ -76,7 +80,8 @@ services:
           pg_isready -q -h 127.0.0.1 -U payments_admin -d payments &&
           PGPASSWORD="$$(cat /run/secrets/db_admin_password)"
           psql -X -q -At -h 127.0.0.1 -U payments_admin -d payments
-          -c "SELECT 1 FROM pg_namespace WHERE nspname = 'app'" | grep -qx 1
+          -c "SELECT count(*) FROM pg_default_acl d JOIN pg_roles r ON r.oid = d.defaclrole
+          WHERE r.rolname = 'migrator' AND d.defaclobjtype = 'r'" | grep -qx 1
       interval: 5s
       timeout: 5s
       start_period: 30s
@@ -91,7 +96,11 @@ services:
     entrypoint: ["bash", "/usr/local/bin/payments-rabbitmq-entrypoint"]
     command: ["rabbitmq-server"]
     environment:
-      RABBITMQ_NODENAME: rabbit@rabbitmq
+      # Erlang distribution (epmd 4369, node port 25672) only on loopback: the CLI tools of
+      # the healthcheck run in the same container, nobody on `data` needs it.
+      RABBITMQ_NODENAME: rabbit@localhost
+      ERL_EPMD_ADDRESS: 127.0.0.1
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -kernel inet_dist_use_interface {127,0,0,1}
       HOME: /var/lib/rabbitmq
     secrets:
       - amqp_password
@@ -123,7 +132,7 @@ services:
   migrate:
     <<: *hardening
     build: *runtime-build
-    image: payments-runtime:local
+    image: payments-runtime:${IMAGE_TAG:-local}
     command: ["alembic", "-c", "migrations/alembic.ini", "upgrade", "head"]
     environment:
       APP_ENV: ${APP_ENV:-local}
@@ -141,7 +150,7 @@ services:
   api:
     <<: *hardening
     # Built by `migrate` (one build per image); `up` and `build` build it first.
-    image: payments-runtime:local
+    image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
     command: ["python", "-m", "payments.api"]
     environment:
@@ -153,8 +162,6 @@ services:
     secrets:
       - api_key
       - db_api_password
-    ports:
-      - "127.0.0.1:${API_PORT:-8000}:8000"
     networks: [data, ingress]
     depends_on:
       migrate:
@@ -171,10 +178,36 @@ services:
       start_interval: 1s
       retries: 3
 
+  # The published side of the API: relays 127.0.0.1:${API_PORT}:8000 to api:8000 over the
+  # internal `ingress` network (tools/nginx-api-proxy.conf).
+  api-proxy:
+    <<: *hardening
+    image: nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+    entrypoint: ["nginx", "-e", "stderr", "-c", "/etc/payments/nginx.conf", "-g", "daemon off;"]
+    volumes:
+      - ./tools/nginx-api-proxy.conf:/etc/payments/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    networks: [ingress, edge]
+    depends_on:
+      api:
+        condition: service_healthy
+    mem_limit: 64m
+    pids_limit: 32
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "8000"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      start_interval: 1s
+      retries: 3
+
   consumer:
     <<: *hardening
     # Built by `migrate` (one build per image); `up` and `build` build it first.
-    image: payments-runtime:local
+    image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
     command: ["python", "-m", "payments.worker.main"]
     environment:
@@ -211,7 +244,7 @@ services:
     build:
       context: .
       target: mock
-    image: payments-mock:local
+    image: payments-mock:${IMAGE_TAG:-local}
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     secrets:
@@ -259,7 +292,7 @@ services:
     build:
       context: .
       target: qa
-    image: payments-qa:local
+    image: payments-qa:${IMAGE_TAG:-local}
     environment:
       APP_ENV: test
     volumes:
@@ -277,7 +310,10 @@ networks:
     internal: true
   delivery:
     internal: true
-  ingress: {}
+  ingress:
+    internal: true
+  # Only api-proxy: the one network a port can be published from.
+  edge: {}
   egress:
     internal: ${EGRESS_INTERNAL:-true}
 

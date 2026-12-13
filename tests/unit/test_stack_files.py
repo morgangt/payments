@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 pytestmark = pytest.mark.unit
 
@@ -160,6 +161,35 @@ def test_init_script_passes_passwords_through_the_environment() -> None:
         assert f"\\getenv pw_{variable[3:].lower()} {variable}" in script
     assert "--set=pw" not in script and "-v pw" not in script
     assert "SET log_min_error_statement = 'panic';" in script
+
+
+def test_init_script_runs_each_step_in_one_transaction() -> None:
+    calls = [
+        line.strip()
+        for line in _text("tools/init-db.sh").splitlines()
+        if line.strip().startswith("psql_admin --")
+    ]
+    assert len(calls) == 2
+    assert all("--single-transaction" in call for call in calls)
+    assert '--file="$SQL_FILE"' in calls[1]
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
+def test_postgres_is_healthy_only_after_the_last_init_step(name: str) -> None:
+    # The default privileges are created last, in the transaction of init-db.sql.
+    test = yaml.safe_load(_text(name))["services"]["postgres"]["healthcheck"]["test"]
+    assert "pg_default_acl" in test[1]
+    assert "rolname = 'migrator'" in test[1]
+    statements = _sql_statements(_text("tools/init-db.sql"))
+    assert statements[-2].startswith("ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app")
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
+def test_rabbitmq_distribution_listens_on_loopback_only(name: str) -> None:
+    env = yaml.safe_load(_text(name))["services"]["rabbitmq"]["environment"]
+    assert env["ERL_EPMD_ADDRESS"] == "127.0.0.1"
+    assert "inet_dist_use_interface {127,0,0,1}" in env["RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS"]
+    assert env["RABBITMQ_NODENAME"] == "rabbit@localhost"
 
 
 def test_pg_hba_accepts_scram_only() -> None:
@@ -406,6 +436,6 @@ def test_runtime_has_no_dev_tools_or_uv() -> None:
 def test_secrets_never_enter_the_build_context() -> None:
     ignored = set(_text(".dockerignore").split())
     assert {".secrets", ".secrets-test", "**/.secrets", "**/.secrets-test", ".git"} <= ignored
-    assert {".env", ".claude"} <= ignored
+    assert {".env*", "!.env.example", ".claude"} <= ignored
     gitignored = set(_text(".gitignore").split())
     assert {".secrets/", ".secrets-test/", ".env"} <= gitignored

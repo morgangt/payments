@@ -2,6 +2,7 @@
 # Always run under a project of its own, so volumes and networks never touch the local stack:
 #
 #   export QA_PROJECT="${QA_PROJECT:-payments-qa}"
+#   export IMAGE_TAG="$QA_PROJECT"     # image tags of its own: parallel runs share the daemon
 #   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test   # .secrets-test/
 #   docker compose -p "$QA_PROJECT" -f compose.test.yaml build
 #   docker compose -p "$QA_PROJECT" -f compose.test.yaml up -d --wait postgres rabbitmq webhook-mock
@@ -12,7 +13,7 @@
 # Differences from compose.yaml: secrets from .secrets-test/; PostgreSQL gets the test role
 # payments_test (CREATEDB, SET ROLE to the application roles) and RabbitMQ the test account
 # payments_test (management `administrator`, to create isolated vhosts); every network is
-# internal; APP_ENV=test.
+# internal (no api-proxy: no host port); APP_ENV=test.
 
 name: payments-qa
 
@@ -74,7 +75,8 @@ services:
           pg_isready -q -h 127.0.0.1 -U payments_admin -d payments &&
           PGPASSWORD="$$(cat /run/secrets/db_admin_password)"
           psql -X -q -At -h 127.0.0.1 -U payments_admin -d payments
-          -c "SELECT 1 FROM pg_namespace WHERE nspname = 'app'" | grep -qx 1
+          -c "SELECT count(*) FROM pg_default_acl d JOIN pg_roles r ON r.oid = d.defaclrole
+          WHERE r.rolname = 'migrator' AND d.defaclobjtype = 'r'" | grep -qx 1
       interval: 5s
       timeout: 5s
       start_period: 30s
@@ -88,7 +90,11 @@ services:
     entrypoint: ["bash", "/usr/local/bin/payments-rabbitmq-entrypoint"]
     command: ["rabbitmq-server"]
     environment:
-      RABBITMQ_NODENAME: rabbit@rabbitmq
+      # Erlang distribution (epmd 4369, node port 25672) only on loopback: the CLI tools of
+      # the healthcheck run in the same container, nobody on `data` needs it.
+      RABBITMQ_NODENAME: rabbit@localhost
+      ERL_EPMD_ADDRESS: 127.0.0.1
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -kernel inet_dist_use_interface {127,0,0,1}
       HOME: /var/lib/rabbitmq
       AMQP_TEST_USER: "true"
     secrets:
@@ -122,7 +128,7 @@ services:
   migrate:
     <<: *hardening
     build: *runtime-build
-    image: payments-runtime:qa
+    image: payments-runtime:${IMAGE_TAG:-local}
     command: ["alembic", "-c", "migrations/alembic.ini", "upgrade", "head"]
     environment:
       APP_ENV: test
@@ -139,7 +145,7 @@ services:
   api:
     <<: *hardening
     # Built by `migrate` (one build per image); `up` and `build` build it first.
-    image: payments-runtime:qa
+    image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
     command: ["python", "-m", "payments.api"]
     environment:
@@ -169,7 +175,7 @@ services:
   consumer:
     <<: *hardening
     # Built by `migrate` (one build per image); `up` and `build` build it first.
-    image: payments-runtime:qa
+    image: payments-runtime:${IMAGE_TAG:-local}
     pull_policy: never
     command: ["python", "-m", "payments.worker.main"]
     environment:
@@ -204,7 +210,7 @@ services:
     build:
       context: .
       target: mock
-    image: payments-mock:qa
+    image: payments-mock:${IMAGE_TAG:-local}
     secrets:
       - webhook_key
     volumes:
@@ -229,7 +235,7 @@ services:
     build:
       context: .
       target: qa
-    image: payments-qa:qa
+    image: payments-qa:${IMAGE_TAG:-local}
     environment:
       APP_ENV: test
     secrets:

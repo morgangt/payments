@@ -3,7 +3,8 @@
 .secrets
 .secrets-test
 .venv
-.env
+.env*
+!.env.example
 artifacts
 mutants
 htmlcov
