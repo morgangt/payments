@@ -32,7 +32,7 @@ TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 def _problem(response: httpx.Response, status: int, code: str) -> dict[str, Any]:
     assert response.status_code == status, response.text
     assert response.headers["content-type"] == "application/problem+json"
-    body = response.json()
+    body: dict[str, Any] = response.json()
     assert body["type"] == f"urn:payments:error:{code}"
     assert body["code"] == code
     assert body["status"] == status
@@ -871,7 +871,7 @@ async def test_storage_unavailable_during_insert_is_503() -> None:
     async def broken(_: Any) -> Any:
         raise StorageUnavailable
 
-    repo.create = broken  # type: ignore[method-assign]
+    repo.create = broken  # type: ignore[method-assign,assignment]
     async with client(app) as c:
         _problem(await post(c), 503, "service_unavailable")
 
@@ -882,7 +882,7 @@ async def test_unexpected_error_is_500_without_traceback() -> None:
     async def boom(_: Any) -> Any:
         raise RuntimeError("secret detail /etc/passwd")
 
-    repo.find_by_key = boom  # type: ignore[method-assign]
+    repo.find_by_key = boom  # type: ignore[method-assign,assignment]
     async with client(app) as c:
         r = await post(c)
     body = _problem(r, 500, "internal_error")
