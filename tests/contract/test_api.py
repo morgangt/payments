@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -9,9 +10,12 @@ from uuid import UUID, uuid7
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from payments.adapters.urlpolicy import UrlPolicy
-from payments.application.ports import StorageUnavailable
+from payments.api.auth import SecurityMiddleware
+from payments.application.ports import StorageError, StorageUnavailable
 from payments.domain.constants import (
     AppEnv,
     FailureCode,
@@ -884,3 +888,75 @@ async def test_unexpected_error_is_500_without_traceback() -> None:
     body = _problem(r, 500, "internal_error")
     assert "secret" not in r.text and "Traceback" not in r.text
     assert set(body) == {"type", "title", "status", "code", "request_id"}
+
+
+async def test_storage_error_is_500_without_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A failure a retry cannot fix (constraint, privilege, schema drift) is not an outage:
+    # 500 without Retry-After, so that clients do not hammer a broken deployment (§3.5).
+    app, repo = build()
+
+    async def rejected(_: UUID) -> None:
+        raise StorageError
+
+    monkeypatch.setattr(repo, "get", rejected)
+    async with client(app) as c:
+        r = await c.get(f"{URL}/{uuid7()}", headers=HEADERS)
+    _problem(r, 500, "internal_error")
+    assert "retry-after" not in r.headers
+
+
+# --- app-level fallbacks ------------------------------------------------------------------
+# The routes map their own errors; whatever escapes a route, or is raised by the framework
+# itself, still answers in the problem format. The probe route stands for "any route".
+
+
+def _with_probe(endpoint: Callable[..., Awaitable[Any]]) -> SecurityMiddleware:
+    app, _ = build()
+    inner: FastAPI = app.app  # type: ignore[assignment]
+    inner.add_api_route("/probe", endpoint, methods=["GET"])
+    return app
+
+
+@pytest.mark.case("API-10")
+async def test_framework_validation_error_is_a_problem_without_the_input() -> None:
+    async def typed(limit: int) -> dict[str, int]:
+        return {"limit": limit}
+
+    async with client(_with_probe(typed)) as c:
+        r = await c.get("/probe", params={"limit": "secret-value"}, headers=HEADERS)
+    body = _problem(r, 422, "validation_error")
+    assert body["errors"] == [{"field": "request", "reason": "invalid"}]
+    assert "secret-value" not in r.text
+
+
+@pytest.mark.case("API-10")
+@pytest.mark.parametrize("status", [400, 403, 418, 503])
+async def test_unexpected_framework_status_is_500(status: int) -> None:
+    async def failing() -> None:
+        raise StarletteHTTPException(status, detail="secret detail", headers={"X-Leak": "1"})
+
+    async with client(_with_probe(failing)) as c:
+        r = await c.get("/probe", headers=HEADERS)
+    _problem(r, 500, "internal_error")
+    assert "secret" not in r.text
+    assert "x-leak" not in r.headers
+
+
+@pytest.mark.case("API-10")
+async def test_storage_unavailable_escaping_a_route_is_503() -> None:
+    async def outage() -> None:
+        raise StorageUnavailable
+
+    async with client(_with_probe(outage)) as c:
+        r = await c.get("/probe", headers=HEADERS)
+    _problem(r, 503, "service_unavailable")
+    assert r.headers["retry-after"] == "2"
+
+
+@pytest.mark.case("QA-01")
+def test_openapi_schema_is_built_once() -> None:
+    app, _ = build()
+    inner: FastAPI = app.app  # type: ignore[assignment]
+    first = inner.openapi()
+    assert inner.openapi() is first
+    assert inner.openapi_schema is first
