@@ -46,10 +46,20 @@ Free text, identifiers, URLs, keys, e-mail addresses and anything else fail the 
 is left out of the report and named in ``problems`` by its path (an unacceptable field name is
 replaced with its position; at most 50 problems are listed), and the run fails, because the file
 itself is published with the artifacts.
+
+**Accepted residual risk.** The allowlist catches values that look like identifiers or secrets,
+not every way of spelling one out. These still pass, but only if the suite writes them on
+purpose: a hex secret split by underscores into runs of fewer than 8 characters
+(``k_0a1b2c3_d4e5f6a``), digits in groups of 3 or fewer (``n_411_111_111``), a card number as a
+list of integers (``[4111, 1111, 1111, 1111]``), and random ``[a-z0-9]`` tokens in names
+(``x7qz_k2vm``). Nothing the suite takes from a response or a log ends up there by accident:
+strings are only case IDs and status words, and numbers are counts and durations. Changes to
+what the suite writes into the summary need review with this list in mind.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -102,8 +112,10 @@ REPORTS: Final = (
 _E2E_KEYS: Final = frozenset({"project", "mode", "started_at", "finished_at", "host", "scenarios"})
 # The E2E suite's own project names (``e2e-`` and 8 random hex digits), or "" in the qa container.
 _PROJECT_RE: Final = re.compile(r"(?:e2e-[0-9a-f]{8}(?:-[a-z]{1,16})?)?")
+# ``[0-9]``, not ``\d``, which also matches the digits of other scripts (fullwidth, Arabic-Indic).
 _TIME_RE: Final = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
 _MODE_RE: Final = re.compile(r"qa|host")
 _MACHINE_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,15}")  # platform.machine()
@@ -111,7 +123,7 @@ _NAME_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,31}(?:/[a-z][a-z0-9_]{0,31})?")
 _DIGITS_RE: Final = re.compile(r"[0-9]{4,}")
 _HEX_RE: Final = re.compile(r"[0-9a-f]{8,}")
 _HOST_PARTS: Final = frozenset({"http", "https", "www", "mailto", "com", "net", "org", "ru", "io"})
-_CASE_RE: Final = re.compile(r"[A-Z]{2,4}-\d{2}")
+_CASE_RE: Final = re.compile(r"[A-Z]{2,4}-[0-9]{2}")
 _WORDS: Final = frozenset(
     {
         *(status.value for status in PaymentStatus),
@@ -322,17 +334,32 @@ class _Unreadable(Exception):
     """The E2E summary cannot be read as JSON; the message is the reason."""
 
 
+_OPEN_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
 def _load(path: Path) -> object:
+    """The parsed summary, checked through its open descriptor, never by name first.
+
+    A symlink is not followed (``O_NOFOLLOW``) and a FIFO does not block the open
+    (``O_NONBLOCK``), even if either replaced the file right after the caller looked at it.
+    """
     try:
-        info = path.lstat()
+        descriptor = os.open(path, _OPEN_FLAGS)
+    except OSError as exc:
+        reason = "not a regular file" if exc.errno == errno.ELOOP else exc.__class__.__name__
+        raise _Unreadable(reason) from None
+    try:
+        info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise _Unreadable("not a regular file")
         if info.st_size > _MAX_E2E_BYTES:
             raise _Unreadable("larger than 1 MiB")
-        with path.open("rb") as stream:
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
             raw = stream.read(_MAX_E2E_BYTES + 1)  # it may have grown since
     except OSError as exc:
         raise _Unreadable(exc.__class__.__name__) from None
+    finally:
+        os.close(descriptor)
     if len(raw) > _MAX_E2E_BYTES:
         raise _Unreadable("larger than 1 MiB")
     try:
@@ -463,13 +490,18 @@ def build(
     manifest: Mapping[str, Any],
     qa_summary: Mapping[str, Any],
     finished_at: str,
+    e2e: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """``summary.json`` of the run in ``artifacts``: see the module docstring."""
+    """``summary.json`` of the run in ``artifacts``: see the module docstring.
+
+    ``e2e`` is the section the caller already got from ``e2e_section``, so the report shows the
+    very summary the caller checked; without it the summary is read here.
+    """
     invocations = [i for i in qa_summary.get("invocations", []) if isinstance(i, dict)]
     tier = _tier(invocations)
     listed = list_artifacts(artifacts)
     reports = _reports(listed, tier)
-    e2e = e2e_section(artifacts)
+    e2e = dict(e2e_section(artifacts) if e2e is None else e2e)
     passed = qa_summary.get("passed") is True and e2e["status"] != "rejected"
     failed = e2e["status"] == "rejected" or any(
         item.get("exit_code") != 0 or item.get("interrupted") is not False for item in invocations
@@ -551,10 +583,15 @@ def write(
     manifest: Mapping[str, Any],
     qa_summary: Mapping[str, Any],
     finished_at: str,
+    e2e: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write ``summary.json`` and ``summary.md`` into ``artifacts``; return the report."""
     report = build(
-        artifacts=artifacts, manifest=manifest, qa_summary=qa_summary, finished_at=finished_at
+        artifacts=artifacts,
+        manifest=manifest,
+        qa_summary=qa_summary,
+        finished_at=finished_at,
+        e2e=e2e,
     )
     text = json.dumps(report, ensure_ascii=False, indent=1) + "\n"
     (artifacts / SUMMARY_JSON).write_text(text, encoding="utf-8")
