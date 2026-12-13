@@ -11,6 +11,12 @@ are checked separately and exactly: ``covered * 100 * d >= n * total`` for a thr
 ``n/d``, with no floats and no rounding. A zero denominator means "not applicable" only for
 a single file without that kind of element; for the package it is an error.
 
+A critical module may not hide code from measurement: a coverage pragma anywhere in it fails
+the gate, and every line that coverage reports as excluded must be explained by one of
+coverage's built-in default exclusions, an ``if TYPE_CHECKING:`` block or a ``...`` stub body
+(blank and comment-only lines next to them are matched by the same regexes). Anything else came
+from a custom exclusion pattern and fails.
+
 The critical set, modules the plan names but that do not exist yet, and the case IDs that
 must keep at least one test live in ``coverage-gate.toml``. Thresholds are fixed here on
 purpose: lowering them is a code change, not a configuration tweak.
@@ -24,6 +30,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -79,6 +86,8 @@ class Counts:
     num_branches: int
     covered_branches: int
     excluded_lines: int = 0
+    # Line numbers behind ``excluded_lines``; only meaningful for a single file.
+    excluded: tuple[int, ...] = ()
 
     def __add__(self, other: Counts) -> Counts:
         return Counts(
@@ -120,6 +129,79 @@ def meets(covered: int, total: int, threshold: Fraction) -> bool | None:
     if total == 0:
         return None
     return covered * 100 * threshold.denominator >= threshold.numerator * total
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    """``TYPE_CHECKING`` or ``typing.TYPE_CHECKING``, as coverage's default regex has it."""
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    return (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+    )
+
+
+def _is_ellipsis(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is Ellipsis
+    )
+
+
+def _span(node: ast.stmt, first: int | None = None) -> range:
+    return range(node.lineno if first is None else first, (node.end_lineno or node.lineno) + 1)
+
+
+def default_exclusions(source: str) -> frozenset[int]:
+    """Lines that coverage's default exclusion regexes may legitimately report as excluded.
+
+    These are ``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:`` with its body (not the
+    ``else`` branch, which coverage measures), functions whose whole body is ``...`` with their
+    decorators and signature, bare ``...`` statements, and blank or comment-only lines, which
+    the regexes' leading ``^\\s*`` drags in. Raises ``SyntaxError`` for unparsable source.
+    """
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    allowed = {
+        number
+        for number, text in enumerate(lines, start=1)
+        if not text.strip() or text.lstrip().startswith("#")
+    }
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.If)
+            and _is_type_checking(node.test)
+            and lines[node.lineno - 1].lstrip().startswith("if ")
+        ):
+            allowed.update(range(node.lineno, _span(node.body[-1]).stop))
+        elif (
+            isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and len(node.body) == 1
+            and _is_ellipsis(node.body[0])
+        ):
+            first = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+            allowed.update(_span(node, first))
+        elif isinstance(node, ast.stmt) and _is_ellipsis(node):
+            allowed.update(_span(node))
+    return frozenset(allowed)
+
+
+def hidden_lines(source: str, counts: Counts) -> list[int] | None:
+    """Excluded lines that no default exclusion explains; ``None`` when that is unknowable.
+
+    Unknowable means the report gave a count without the matching list of line numbers, or the
+    source does not parse; the caller treats both as a failure.
+    """
+    if len(counts.excluded) != counts.excluded_lines:
+        return None
+    try:
+        allowed = default_exclusions(source)
+    except SyntaxError:
+        return None
+    return sorted(set(counts.excluded) - allowed)
 
 
 def _is_relative_posix(value: str) -> bool:
@@ -217,7 +299,20 @@ def parse_coverage(data: object, root: Path) -> dict[str, Counts]:
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise GateError(f"coverage: {name} has an invalid {key}")
             values.append(value)
-        counts = Counts(*values)
+        excluded = entry.get("excluded_lines", [])
+        if not isinstance(excluded, list) or not all(
+            isinstance(line, int) and not isinstance(line, bool) and line > 0 for line in excluded
+        ):
+            raise GateError(f"coverage: {name} has an invalid excluded_lines list")
+        statements, covered_lines, branches, covered_branches, excluded_count = values
+        counts = Counts(
+            statements,
+            covered_lines,
+            branches,
+            covered_branches,
+            excluded_count,
+            tuple(sorted(set(excluded))),
+        )
         if (
             counts.covered_lines > counts.num_statements
             or counts.covered_branches > counts.num_branches
@@ -279,15 +374,23 @@ def evaluate(
         if not (root / path).is_file():
             result.problems.append(f"critical module is missing: {path}")
             continue
-        if _PRAGMA_RE.search((root / path).read_text(encoding="utf-8", errors="replace")):
+        source = (root / path).read_text(encoding="utf-8", errors="replace")
+        if _PRAGMA_RE.search(source):
             result.problems.append(f"critical module uses a coverage pragma: {path}")
         if path not in package_files:
             result.problems.append(f"critical module is not in the coverage report: {path}")
         elif package_files[path].num_statements == 0:
             result.problems.append(f"critical module has no statements: {path}")
         else:
-            if package_files[path].excluded_lines:
+            counts = package_files[path]
+            hidden = hidden_lines(source, counts) if counts.excluded_lines else []
+            if hidden is None:
                 result.problems.append(f"critical module has excluded lines: {path}")
+            elif hidden:
+                listed = ", ".join(map(str, hidden))
+                result.problems.append(
+                    f"critical module has excluded lines: {path} (lines {listed})"
+                )
             result.checks.extend(_checks("critical", path, package_files[path], CRITICAL))
 
     # A module that was never imported is absent from the report unless coverage was told

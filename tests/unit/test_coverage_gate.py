@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
+import subprocess
 import sys
 import tomllib
 from fractions import Fraction
@@ -21,7 +23,9 @@ from payments.tools.coverage_gate import (
     GateConfig,
     GateError,
     GateResult,
+    default_exclusions,
     evaluate,
+    hidden_lines,
     load_config,
     load_coverage,
     main,
@@ -535,6 +539,189 @@ def test_coverage_pragma_in_critical_module_fails(root: Path, line: str) -> None
 def test_pragma_like_text_without_comment_is_fine(root: Path) -> None:
     (root / SIGNING).write_text('NOTE = "pragma: no cover"\n', encoding="utf-8")
     assert _evaluate(root, _files(), "P0").passed
+
+
+STUBS = '''from __future__ import annotations
+
+import typing
+from typing import TYPE_CHECKING, Protocol, overload
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    ALIAS = int
+else:
+    ALIAS = str
+
+if typing.TYPE_CHECKING:  # comment
+    import os
+
+
+class Port(Protocol):
+    def one(self) -> int: ...
+
+    def two(
+        self,
+        value: int,
+    ) -> int: ...
+
+    def three(self) -> int:
+        """Documented."""
+        ...
+
+    async def four(self) -> None: ...
+
+
+@overload
+def pick(value: int) -> int: ...
+@overload
+def pick(value: str) -> str: ...
+def pick(value: int | str) -> int | str:
+    if TYPE_CHECKING and value:
+        return value
+    return value
+'''
+# 1-based numbers of the lines above.
+STUB_TYPE_CHECKING = {6, 7, 8, 9, 13, 14}
+STUB_ELSE = {10, 11}
+STUB_BODIES = {18, 20, 21, 22, 23, 27, 29, 32, 33, 34, 35}
+STUB_CODE = {1, 3, 4, 17, 25, 26, 36, 37, 38, 39}
+
+
+def test_default_exclusions_match_coverage_defaults() -> None:
+    allowed = default_exclusions(STUBS)
+    assert allowed >= STUB_TYPE_CHECKING | STUB_BODIES
+    assert not allowed & (STUB_ELSE | STUB_CODE)
+    assert {2, 5, 12, 15, 16} <= allowed  # blank lines
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import x\nif x:\n    pass\nelif TYPE_CHECKING:\n    y = 1\n",  # coverage: `^\s*if`
+        "if TYPE_CHECKING or x:\n    y = 1\n",
+        "if other.TYPE_CHECKING:\n    y = 1\n",
+        "if typing.typing.TYPE_CHECKING:\n    y = 1\n",
+        "def f():\n    '''Doc.'''\n    return ...\n",
+    ],
+)
+def test_default_exclusions_reject_lookalikes(source: str) -> None:
+    blank = {n for n, text in enumerate(source.splitlines(), 1) if not text.strip()}
+    assert default_exclusions(source) == frozenset(blank)
+
+
+def test_default_exclusions_need_valid_source() -> None:
+    with pytest.raises(SyntaxError):
+        default_exclusions("def broken(:\n")
+
+
+@pytest.mark.case("QA-04")
+def test_type_checking_and_stub_exclusions_in_critical_module_pass(root: Path) -> None:
+    (root / MONEY).write_text(STUBS, encoding="utf-8")
+    excluded = tuple(sorted(STUB_TYPE_CHECKING | STUB_BODIES | {5, 12}))
+    counts = Counts(50, 50, 20, 20, len(excluded), excluded)
+    assert _evaluate(root, _files({MONEY: counts}), "P0").passed
+
+
+@pytest.mark.case("QA-04")
+def test_custom_exclusion_in_critical_module_fails_with_lines(root: Path) -> None:
+    (root / MONEY).write_text(STUBS, encoding="utf-8")
+    excluded = (6, 7, 10, 11, 38)
+    result = _evaluate(root, _files({MONEY: Counts(50, 50, 20, 20, 5, excluded)}), "P0")
+    assert result.problems == [f"critical module has excluded lines: {MONEY} (lines 10, 11, 38)"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize(
+    ("source", "excluded"),
+    [
+        (STUBS, (6, 7)),  # the count says 3, the report lists 2
+        ("def broken(:\n", (1,)),  # cannot tell what is excluded
+    ],
+)
+def test_unverifiable_exclusions_in_critical_module_fail(
+    root: Path, source: str, excluded: tuple[int, ...]
+) -> None:
+    (root / MONEY).write_text(source, encoding="utf-8")
+    counts = Counts(50, 50, 20, 20, len(excluded) + (source == STUBS), excluded)
+    result = _evaluate(root, _files({MONEY: counts}), "P0")
+    assert result.problems == [f"critical module has excluded lines: {MONEY}"]
+
+
+def test_hidden_lines() -> None:
+    assert hidden_lines(STUBS, Counts(1, 1, 0, 0, 2, (6, 10))) == [10]
+    assert hidden_lines(STUBS, Counts(1, 1, 0, 0, 0)) == []
+    assert hidden_lines(STUBS, Counts(1, 1, 0, 0, 1)) is None
+    assert hidden_lines("(", Counts(1, 1, 0, 0, 1, (1,))) is None
+
+
+def test_parse_coverage_reads_excluded_line_numbers(tmp_path: Path) -> None:
+    report = _report({MONEY: _full()})
+    report["files"][MONEY]["summary"]["excluded_lines"] = 2
+    report["files"][MONEY]["excluded_lines"] = [9, 3, 9]
+    assert parse_coverage(report, tmp_path)[MONEY].excluded == (3, 9)
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize("value", ["1", [0], [-1], [True], ["3"], [1.0], {"1": 1}])
+def test_parse_coverage_rejects_bad_excluded_lines(tmp_path: Path, value: object) -> None:
+    report = _report({MONEY: _full()})
+    report["files"][MONEY]["excluded_lines"] = value
+    with pytest.raises(GateError, match="invalid excluded_lines list"):
+        parse_coverage(report, tmp_path)
+
+
+def _real_coverage(root: Path, report_section: str = "") -> dict[str, Counts]:
+    """Measure ``root/src/payments/domain/money.py`` with coverage.py itself."""
+    (root / "pyproject.toml").write_text(
+        '[tool.coverage.run]\nsource = ["src/payments"]\nbranch = true\nrelative_files = true\n'
+        + report_section,
+        encoding="utf-8",
+    )
+    (root / "src/payments/__init__.py").write_text("", encoding="utf-8")
+    (root / "src/payments/domain/__init__.py").write_text("", encoding="utf-8")
+    (root / "src/payments/adapters/__init__.py").write_text("", encoding="utf-8")
+    (root / "driver.py").write_text(
+        "import sys\nsys.path.insert(0, 'src')\n"
+        "import payments.adapters.signing\n"
+        "from payments.domain.money import pick\n"
+        "pick(1)\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COVERAGE_")}
+    for argv in (
+        [sys.executable, "-m", "coverage", "run", "driver.py"],
+        [sys.executable, "-m", "coverage", "json", "-q", "-o", "coverage.json"],
+    ):
+        done = subprocess.run(
+            argv, cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False
+        )
+        assert done.returncode == 0, done.stderr
+    return load_coverage(root / "coverage.json", root)
+
+
+@pytest.mark.case("QA-04")
+def test_real_report_with_default_exclusions_passes(root: Path) -> None:
+    (root / MONEY).write_text(STUBS, encoding="utf-8")
+    files = _real_coverage(root)
+    excluded = set(files[MONEY].excluded)
+    assert len(excluded) == files[MONEY].excluded_lines
+    assert {6, 7, 9, 13, 14, 18, 23, 27, 29, 33, 35} <= excluded
+    assert not excluded & (STUB_ELSE | STUB_CODE)
+    assert excluded <= default_exclusions(STUBS)
+    config = GateConfig("src/payments", (MONEY,))
+    result = evaluate(config, files, "P0", root, None)
+    assert result.problems == []
+    assert _statuses(result, "critical", MONEY) == {"lines": "fail", "branches": "fail"}  # line 38
+
+
+@pytest.mark.case("QA-04")
+def test_real_report_with_custom_exclusion_fails(root: Path) -> None:
+    (root / MONEY).write_text(STUBS, encoding="utf-8")
+    files = _real_coverage(root, '[tool.coverage.report]\nexclude_also = ["return value"]\n')
+    result = evaluate(GateConfig("src/payments", (MONEY,)), files, "P0", root, None)
+    assert result.problems == [f"critical module has excluded lines: {MONEY} (lines 38, 39)"]
 
 
 def test_counts_add_excluded_lines() -> None:
