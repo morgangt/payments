@@ -123,13 +123,39 @@ def test_roles_have_no_elevated_attributes() -> None:
         "migrator",
         "payments_api",
         "payments_worker",
+        "payments_it",
         "payments_test",
     ]
     for role in roles:
-        for attribute in ("NOSUPERUSER", "NOCREATEROLE", "NOREPLICATION", "NOBYPASSRLS"):
-            assert attribute in role.split(), role
-        assert ("CREATEDB" in role.split()) == role.startswith("CREATE ROLE payments_test")
-        assert re.search(r"PASSWORD :'pw_\w+'$", role), "password must be a psql variable"
+        words = role.split()
+        tester = words[2] == "payments_test"
+        for attribute in ("NOSUPERUSER", "NOREPLICATION", "NOBYPASSRLS"):
+            assert attribute in words, role
+        # Only the test account of the test stack creates databases and (its own) roles.
+        assert ("CREATEDB" in words) == tester
+        assert ("CREATEROLE" in words) == tester
+        assert ("NOCREATEROLE" in words) == (not tester)
+        if words[2] == "payments_it":
+            assert "NOLOGIN" in words and "PASSWORD" not in words
+        else:
+            assert re.search(r"PASSWORD :'pw_\w+'$", role), "password must be a psql variable"
+
+
+def test_test_account_rights_are_scoped_to_its_own_roles() -> None:
+    """payments_test administers payments_it only; the stack's roles it may just SET ROLE to."""
+    sql = _sql_statements(_init_sh_sql())
+    grants = [s for s in sql if s.startswith("GRANT") and " TO payments_test" in s]
+    assert grants == [
+        "GRANT migrator, payments_api, payments_worker TO payments_test WITH INHERIT FALSE, "
+        "SET TRUE",
+        "GRANT payments_it TO payments_test WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+        "GRANT CONNECT ON DATABASE postgres TO payments_test",
+        "GRANT SET ON PARAMETER deadlock_timeout TO payments_test",
+    ]
+    assert "ALTER ROLE payments_test SET createrole_self_grant = 'set, inherit'" in sql
+    test_branch = _init_sh_sql().split("\\if :with_test_role", 1)[1].split("\\endif", 1)[0]
+    for name in ("payments_it", "payments_test", "createrole_self_grant", "deadlock_timeout"):
+        assert name not in _init_sh_sql().replace(test_branch, ""), name
 
 
 def test_role_session_settings_follow_spec_2_3() -> None:
@@ -212,6 +238,10 @@ def test_pg_hba_accepts_scram_only() -> None:
     }
     app = next(rule for rule in rules if "payments_api" in rule[2])
     assert app[3] == "samenet"
+    # The login roles of the integration suites, by group membership: from `data` only.
+    assert [rule for rule in rules if rule[2].startswith("+")] == [
+        ["host", "all", "+payments_it", "samenet", "scram-sha-256"]
+    ]
 
 
 @pytest.mark.parametrize(

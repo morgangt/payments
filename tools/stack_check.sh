@@ -338,8 +338,8 @@ check "migrate: alembic upgrade head again" "${TEST[@]}" run --rm --no-deps migr
 expect "alembic_version holds the single head" "0001" admin "SELECT version_num FROM app.alembic_version"
 
 section "PostgreSQL: roles"
-expect "only payments_admin is a superuser; app roles cannot create roles, replicate or bypass RLS; only payments_test creates databases" \
-    "$(printf '%s\n' 'migrator|f|f|f|f|f' 'payments_admin|t|t|t|t|t' 'payments_api|f|f|f|f|f' 'payments_test|f|t|f|f|f' 'payments_worker|f|f|f|f|f')" \
+expect "only payments_admin is a superuser; app roles cannot create roles, replicate or bypass RLS; only payments_test creates databases and roles" \
+    "$(printf '%s\n' 'migrator|f|f|f|f|f' 'payments_admin|t|t|t|t|t' 'payments_api|f|f|f|f|f' 'payments_it|f|f|f|f|f' 'payments_test|f|t|t|f|f' 'payments_worker|f|f|f|f|f')" \
     admin "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname !~ '^pg_' ORDER BY 1"
 expect "no postgres/guest-style default role" "0" admin "SELECT count(*) FROM pg_roles WHERE rolname IN ('postgres', 'guest', 'admin')"
 expect "passwords are stored as SCRAM-SHA-256" "t" \
@@ -389,6 +389,18 @@ check "migrator: DDL in schema app (rolled back)" \
 refused "payments_test: no table privileges of its own" "$DENIED" tester "SELECT count(*) FROM app.payments"
 expect "payments_test: SET ROLE payments_api works (for integration tests)" "1" \
     tester "SET ROLE payments_api; SELECT count(*) FROM payments"
+refused "payments_test: cannot alter the stack's roles" "$DENIED" \
+    tester "ALTER ROLE payments_api NOLOGIN" postgres
+refused "payments_test: cannot grant itself the stack's roles" "$DENIED" \
+    tester "GRANT payments_api TO payments_test WITH INHERIT TRUE" postgres
+# pg_hba admits the role (it gets as far as the CONNECT privilege it lacks), then it is dropped.
+check "payments_test: a login role it creates in payments_it is admitted from the data network" \
+    "${TEST[@]}" exec -T postgres sh -c '
+        export PGPASSWORD="$(cat /run/secrets/db_test_password)"
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP ROLE IF EXISTS stack_check_it" -c "CREATE ROLE stack_check_it LOGIN IN ROLE payments_it PASSWORD '"'"'stack-check'"'"'" || exit 1
+        PGPASSWORD=stack-check psql -X -q -h postgres -U stack_check_it -d postgres -c "SELECT 1" 2>&1 | grep -q "permission denied for database"
+        status=$?
+        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP ROLE stack_check_it" && exit $status'
 check "payments_test: creates an isolated database and applies init-db.sql there" \
     "${TEST[@]}" exec -T postgres sh -c '
         export PGPASSWORD="$(cat /run/secrets/db_test_password)"
