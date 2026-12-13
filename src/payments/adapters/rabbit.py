@@ -161,9 +161,13 @@ def route_for(kind: TaskKind) -> Route:
 # --- messages (spec §5.2, §6.1) -----------------------------------------------------------
 
 
+class InvalidMessage(ValueError):
+    """A message this service must never send (§5.2): refused before anything goes out."""
+
+
 def _checked_body(body: bytes) -> bytes:
     if len(body) > MAX_ENVELOPE_BYTES:
-        raise ValueError("envelope exceeds the message size limit")
+        raise InvalidMessage("envelope exceeds the message size limit")
     return body
 
 
@@ -522,13 +526,13 @@ class PublishFailed(Exception):
 def _check_message(message: aio_pika.Message) -> None:
     """What every message of this service carries (§5.2); a gap is a bug, never sent."""
     if message.message_id is None:
-        raise ValueError("message_id is required to match basic.return")
+        raise InvalidMessage("message_id is required to match basic.return")
     if message.delivery_mode != DeliveryMode.PERSISTENT:
-        raise ValueError("messages must be persistent")
+        raise InvalidMessage("messages must be persistent")
     if message.content_type != CONTENT_TYPE:
-        raise ValueError(f"content_type must be {CONTENT_TYPE}")
+        raise InvalidMessage(f"content_type must be {CONTENT_TYPE}")
     if not message.type:
-        raise ValueError("type is required")
+        raise InvalidMessage("type is required")
     _checked_body(message.body)
 
 
@@ -539,7 +543,7 @@ class ConfirmedPublisher:
     serialized: aio-pika matches a return to its publish by ``message_id``, so two
     publishes in flight with the same id on one channel would be ambiguous. A message
     without ``message_id``, persistence, the JSON content type or a ``type``, or over the
-    size limit, is refused with ``ValueError`` before anything is sent.
+    size limit, is refused with :class:`InvalidMessage` before anything is sent.
     """
 
     def __init__(self, channel: AbstractChannel, publish_timeout: float) -> None:

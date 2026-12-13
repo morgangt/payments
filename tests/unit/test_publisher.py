@@ -24,6 +24,7 @@ from hypothesis import strategies as st
 from payments.adapters.rabbit import (
     DEAD_ROUTE,
     WORK_ROUTE,
+    InvalidMessage,
     PublishErrorCode,
     PublishFailed,
     Route,
@@ -545,11 +546,23 @@ async def test_message_refused_by_the_channel_is_an_invalid_task(
 ) -> None:
     # ConfirmedPublisher refuses an incomplete message before sending: no unknown outcome.
     task = make_task()
-    r = rig(claims=[task], results=[ValueError("type is required")])
+    r = rig(claims=[task], results=[InvalidMessage("type is required")])
     assert await r.publisher.step() is Outcome.FAILED
     assert r.store.failures == [(task.lease, PublishFailure.INVALID_TASK)]
     assert fields(caplog, "publisher.invalid_task")
     assert not fields(caplog, "publisher.publish_error")
+
+
+async def test_other_value_error_from_the_client_is_an_unknown_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Raised inside the client library, possibly after the frames went out.
+    task = make_task()
+    r = rig(claims=[task], results=[ValueError("bad frame")])
+    assert await r.publisher.step() is Outcome.BROKER_DOWN
+    assert r.store.failures == [(task.lease, PublishFailure.UNCONFIRMED)]
+    assert fields(caplog, "publisher.publish_error")
+    assert not fields(caplog, "publisher.invalid_task")
 
 
 async def test_corrupt_row_is_skipped(caplog: pytest.LogCaptureFixture) -> None:

@@ -62,6 +62,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from payments.adapters.rabbit import (
+    InvalidMessage,
     PublishErrorCode,
     PublishFailed,
     TopologyError,
@@ -308,9 +309,10 @@ class Publisher:
             failure = failure_for(exc.code)
         except TimeoutError:
             failure = PublishFailure.TIMEOUT
-        except ValueError:
+        except InvalidMessage:
             # Refused before anything was sent (a message without its required properties
-            # or over the size limit): the stored task is at fault, not the broker.
+            # or over the size limit): the stored task is at fault, not the broker. Any other
+            # ValueError comes from the client library and stays an unknown outcome below.
             self._log.error("publisher.invalid_task", **_ids(task))
             failure = PublishFailure.INVALID_TASK
         except asyncio.CancelledError:

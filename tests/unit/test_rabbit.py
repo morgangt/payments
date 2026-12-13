@@ -242,7 +242,7 @@ def test_quarantine_message_properties(raw: bytes, reason: QuarantineReason) -> 
 
 def test_body_size_limit_boundary() -> None:
     assert rabbit._checked_body(b"x" * MAX_ENVELOPE_BYTES) == b"x" * MAX_ENVELOPE_BYTES
-    with pytest.raises(ValueError, match="size limit"):
+    with pytest.raises(rabbit.InvalidMessage, match="size limit"):
         rabbit._checked_body(b"x" * (MAX_ENVELOPE_BYTES + 1))
 
 
@@ -672,7 +672,7 @@ def _with(**changes: Any) -> aio_pika.Message:
 )
 async def test_incomplete_message_is_never_sent(changes: dict[str, Any], match: str) -> None:
     publisher, channel = _publisher(Basic.Ack(delivery_tag=1))
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(rabbit.InvalidMessage, match=match):
         await publisher.publish(rabbit.WORK_ROUTE, _with(**changes))
     assert channel.exchange.calls == []
 
