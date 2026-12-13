@@ -62,9 +62,11 @@ own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``
 **Final report** (``payments.tools.run_report``). Every invocation, ``qa all`` and interrupted
 ones included, ends with SIGINT and SIGTERM held back (see ``Signals``): a signal that arrives
 meanwhile waits until the records are complete, the invocation is recorded as interrupted and
-the command exits with 130; a second one stops it at once. Under that hold it reads the
-E2E summary once, when there is one: if it fails the anonymisation check, a failed
-``report/e2e-summary`` step is added, its problem paths go to stderr and the command fails.
+the command exits with 130; a second one stops it at once. One that comes after the records
+are written finds the command finished and changes nothing: the exit code is the recorded one.
+Under that hold it reads the E2E summary once, when there is one: if it fails the
+anonymisation check, a failed ``report/e2e-summary`` step is added, its problem paths go to
+stderr and the command fails.
 Then it rewrites ``qa-summary.json``, ``summary.json`` and ``summary.md`` from what it read,
 so the last command of a run leaves the final
 version: run ID, commit, inputs hash, tier, start and end times, the latest status of every
@@ -73,6 +75,13 @@ tier P1), the checked E2E summary, and every file of the run directory with its 
 SHA-256. ``passed`` there is the verdict of ``qa-summary.json`` and additionally requires an E2E
 summary, when present, to pass the anonymisation check; ``complete`` says that no required
 report is missing. No environment value is copied into it.
+
+**When a write fails** the error is printed and the command exits with 2 (130 if interrupted),
+and the files may not agree: ``qa-summary.json`` is written first, so ``summary.json`` can still
+show the previous write (the next command of the run rewrites it), and a failed rewrite after a
+held signal leaves the first record, which says the invocation was not interrupted. The rewrite
+replaces only this invocation's own record. qa takes no lock, though: two commands at once in
+one run directory can still lose a record.
 
 **What the host or CI supplies** (the qa image has neither ``.git`` nor Docker), to the command
 that starts the run (``qa check`` or ``qa all``), e.g. ``docker compose run -e QA_COMMIT_SHA
@@ -846,23 +855,31 @@ def _gate_passed(invocations: Sequence[Mapping[str, Any]]) -> bool:
 
 
 def write_summary(
-    run: Run, invocation: Mapping[str, Any], *, replace_last: bool = False
+    run: Run, invocation: Mapping[str, Any], *, replaces: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     """Append ``invocation`` to ``qa-summary.json`` and recompute the run's verdict.
 
-    ``replace_last`` puts it in place of the last invocation instead: the same one, written
-    again with what happened while it was being written.
+    ``replaces`` is this invocation's own earlier record: ``invocation`` is the same one, written
+    again with what happened while it was being written. It takes the place of the latest record
+    equal to ``replaces``, never of another command's; if there is none, it is appended.
     """
     summary = load_summary(run)
     invocations: list[dict[str, Any]] = summary["invocations"]
-    if replace_last:
-        invocations.pop()
-    invocations.append(dict(invocation))
+    own = None if replaces is None else json.loads(json.dumps(replaces))  # as it was written
+    index = next((i for i in reversed(range(len(invocations))) if invocations[i] == own), None)
+    if index is None:
+        invocations.append(dict(invocation))
+    else:
+        invocations[index] = dict(invocation)
     summary["gate_passed"] = _gate_passed(invocations)
     summary["passed"] = summary["gate_passed"] and all(
         item.get("exit_code") == 0 and item.get("interrupted") is False for item in invocations
     )
-    _write_json(run.artifacts / SUMMARY, summary)
+    path = run.artifacts / SUMMARY
+    try:
+        _write_json(path, summary)
+    except OSError as exc:
+        raise UsageError(f"{path}: cannot write ({exc.__class__.__name__})") from None
     return summary
 
 
@@ -989,24 +1006,30 @@ def main(
         invocation = record(interrupted=interrupted or seen > 0)
         written = _write_records(run, invocation, e2e)
         if written and len(signals.received) > seen and not invocation["interrupted"]:
-            invocation = record(interrupted=True)  # the records must say what the exit code says
-            written = _write_records(run, invocation, e2e, replace_last=True)
-    interrupted = invocation["interrupted"] or bool(signals.received)
-    exit_code: int = 130 if interrupted else invocation["exit_code"]
-    if written:
-        verdict = "INTERRUPTED" if interrupted else "PASSED" if exit_code == 0 else "FAILED"
-        print(render(run, command, results, verdict))
-    if interrupted:
-        print("qa: interrupted", file=sys.stderr)
+            first, invocation = invocation, record(interrupted=True)  # as the exit code will say
+            written = _write_records(run, invocation, e2e, replaces=first)
+        # The exit code is the recorded one: a signal from here on finds the command finished.
+        # Only when nothing could be recorded does a held signal count on its own.
+        interrupted = invocation["interrupted"] or (not written and bool(signals.received))
+        exit_code: int = 130 if interrupted else invocation["exit_code"]
+        if written:
+            verdict = "INTERRUPTED" if interrupted else "PASSED" if exit_code == 0 else "FAILED"
+            print(render(run, command, results, verdict))
+        if interrupted:
+            print("qa: interrupted", file=sys.stderr)
     return exit_code if written else exit_code or 2
 
 
 def _write_records(
-    run: Run, invocation: Mapping[str, Any], e2e: Mapping[str, Any], *, replace_last: bool = False
+    run: Run,
+    invocation: Mapping[str, Any],
+    e2e: Mapping[str, Any],
+    *,
+    replaces: Mapping[str, Any] | None = None,
 ) -> bool:
     """Write ``invocation`` into ``qa-summary.json``, rewrite the report; ``False`` on error."""
     try:
-        summary = write_summary(run, invocation, replace_last=replace_last)
+        summary = write_summary(run, invocation, replaces=replaces)
     except UsageError as exc:
         print(f"qa: error: {exc}", file=sys.stderr)
         return False

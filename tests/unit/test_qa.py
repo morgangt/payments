@@ -11,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1286,6 +1287,89 @@ def test_a_signal_while_the_records_fail_to_be_written(
     err = capsys.readouterr().err
     assert "cannot write the run report (OSError)" in err
     assert "qa: interrupted" in err
+
+
+def test_a_signal_after_the_records_are_written_changes_nothing(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = qa.signal_guard
+
+    @contextmanager
+    def late() -> Iterator[qa.Signals]:
+        with guard() as signals:
+            yield signals
+            signal.raise_signal(signal.SIGTERM)  # still held, but the records are final
+
+    monkeypatch.setattr(qa, "signal_guard", late)
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    [invocation] = _summary(root)["invocations"]
+    assert (invocation["exit_code"], invocation["interrupted"]) == (0, False)
+    captured = capsys.readouterr()
+    assert "qa unit: PASSED" in captured.out
+    assert "qa: interrupted" not in captured.err
+
+
+def test_a_failed_rewrite_after_a_signal_keeps_the_exit_code(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Documented: the report may lag behind ``qa-summary.json``, which is written first."""
+    write = run_report.write
+    calls: list[int] = []
+
+    def flaky(**kwargs: Any) -> dict[str, Any]:
+        calls.append(len(calls))
+        if len(calls) > 1:
+            raise OSError
+        signal.raise_signal(signal.SIGTERM)
+        return write(**kwargs)
+
+    monkeypatch.setattr(run_report, "write", flaky)
+    assert _qa(root, env, FakeExecute(), "unit") == 130
+    [invocation] = _summary(root)["invocations"]
+    assert (invocation["exit_code"], invocation["interrupted"]) == (130, True)
+    assert _report(root)["result"] == "in progress"  # the first write: not interrupted
+    err = capsys.readouterr().err
+    assert "cannot write the run report (OSError)" in err
+    assert "qa: interrupted" in err
+
+
+def test_a_summary_that_cannot_be_written(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write = qa._write_json
+
+    def refused(path: Path, payload: Mapping[str, Any]) -> None:
+        if path.name == qa.SUMMARY:
+            raise PermissionError(path)
+        write(path, payload)
+
+    monkeypatch.setattr(qa, "_write_json", refused)
+    assert _qa(root, env, FakeExecute(), "unit") == 2
+    assert not (root / "artifacts" / qa.SUMMARY).exists()
+    err = capsys.readouterr().err
+    assert f"{qa.SUMMARY}: cannot write (PermissionError)" in err
+
+
+def test_a_rewrite_replaces_only_its_own_record(root: Path, env: dict[str, str]) -> None:
+    run = qa.open_run(root, root / "artifacts", env, fresh=True)
+    own = {"command": "unit", "exit_code": 0, "interrupted": False, "steps": [], "s": 1.5}
+    other = {"command": "test", "exit_code": 0, "interrupted": False, "steps": []}
+    qa.write_summary(run, own)
+    qa.write_summary(run, other)  # another qa in the same run directory, meanwhile
+    again = own | {"exit_code": 130, "interrupted": True}
+    assert qa.write_summary(run, again, replaces=own)["invocations"] == [again, other]
+    # Its own record is gone (rewritten by someone else): the new one is added, nothing dropped.
+    late = again | {"s": 2.5}
+    assert qa.write_summary(run, late, replaces=own)["invocations"] == [again, other, late]
 
 
 def test_signal_guard_restores_a_handler_installed_outside_python(
