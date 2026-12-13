@@ -302,3 +302,57 @@ async def test_stop_broker_does_not_wait_for_a_handler_again(
         release.set()
     assert elapsed < 2
     assert worker_settings.shutdown_seconds > 2  # the graceful timeout it replaced
+
+
+def _consumers_active(server: RabbitServer, vhost: str) -> list[bool]:
+    return sorted(row["active"] for row in server.consumers(vhost))
+
+
+@pytest.mark.case("MQ-09")
+async def test_second_subscriber_stays_idle_until_the_active_one_leaves(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """``x-single-active-consumer`` on ``payments.new`` (spec §5.1): a second worker started by
+    mistake gets nothing while the first one consumes, and takes over when it disconnects."""
+    release = asyncio.Event()
+
+    async def hold(_message: RabbitMessage) -> None:
+        await release.wait()
+
+    async def ack(message: RabbitMessage) -> None:
+        await message.ack()
+
+    active, standby = Recorder(action=hold), Recorder(action=ack)
+    first = rabbit.create_broker(worker_settings, rabbit_server.password)
+    rabbit.subscribe_work_queue(first, active)
+    await first.start()
+    try:
+        await _eventually(lambda: _consumers_active(rabbit_server, vhost) == [True])
+        async with _running(worker_settings, rabbit_server, standby):
+            # Both are registered; the broker marks only the first one active.
+            await _eventually(lambda: _consumers_active(rabbit_server, vhost) == [False, True])
+
+            await _send(topology, b"one", b"two")
+            await active.wait(1)
+            # The active one holds "one" unacknowledged (prefetch 1), so "two" stays ready
+            # although the standby subscriber is idle: the broker does not hand it over.
+            await _eventually(lambda: _counts(rabbit_server, vhost) == (1, 1))
+            assert _consumers_active(rabbit_server, vhost) == [False, True]
+            assert active.deliveries == [(b"one", False)]
+            assert standby.deliveries == []
+
+            # The active subscriber disconnects with "one" unacknowledged.
+            await rabbit.stop_broker(first, 0.1)
+            await standby.wait(2)
+            await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+            assert _consumers_active(rabbit_server, vhost) == [True]
+    finally:
+        release.set()
+        await first.stop()
+
+    assert active.deliveries == [(b"one", False)]
+    # "one" comes back marked as redelivered; nothing is lost or handled twice by the standby.
+    assert sorted(standby.deliveries) == [(b"one", True), (b"two", False)]
