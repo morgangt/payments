@@ -7,6 +7,8 @@ configuration error stops the process before it serves traffic. Secret values ar
 
 from __future__ import annotations
 
+import re
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Annotated, Any, Self
 
@@ -16,8 +18,10 @@ from sqlalchemy.engine import URL
 
 from payments.adapters.urlpolicy import PolicyConfigError, UrlPolicy
 from payments.domain.constants import AppEnv, WebhookUrlPolicy, url_policy_for
+from payments.observability import register_secret
 
-MIN_SECRET_LENGTH = 32
+_SECRET_FORMAT = re.compile(r"[0-9a-fA-F]{64}")
+_FORBIDDEN_DB_USERS = frozenset({"postgres", "migrator", "payments_test"})
 
 
 class ConfigError(RuntimeError):
@@ -33,9 +37,29 @@ def read_secret(directory: Path, name: str) -> SecretStr:
         raise ConfigError(f"secret '{name}' is missing") from None
     except OSError, UnicodeDecodeError:
         raise ConfigError(f"secret '{name}' is unreadable") from None
-    if len(value) < MIN_SECRET_LENGTH or any(c.isspace() for c in value):
-        raise ConfigError(f"secret '{name}' is malformed")
+    if not _SECRET_FORMAT.fullmatch(value):
+        raise ConfigError(f"secret '{name}' is malformed: expected 64 hex characters")
+    register_secret(value)
     return SecretStr(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ApiSecrets:
+    api_key: SecretStr
+    db_password: SecretStr
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerSecrets:
+    webhook_key: SecretStr
+    db_password: SecretStr
+    amqp_password: SecretStr
+
+
+def _require_distinct(secrets: ApiSecrets | WorkerSecrets) -> None:
+    values = [value.get_secret_value().lower() for value in astuple(secrets)]
+    if len(set(values)) != len(values):
+        raise ConfigError("secrets must be pairwise distinct")
 
 
 class _Base(BaseSettings):
@@ -52,7 +76,7 @@ class _Base(BaseSettings):
     db_name: str = "payments"
     db_pool_size: int = Field(default=10, ge=1, le=100)
     db_pool_max_overflow: int = Field(default=10, ge=0, le=100)
-    db_pool_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    db_pool_timeout_seconds: float = Field(default=3.0, gt=0, le=3)
 
     webhook_url_policy: WebhookUrlPolicy | None = None
     webhook_allowed_urls: Annotated[tuple[str, ...], NoDecode] = ()
@@ -67,6 +91,13 @@ class _Base(BaseSettings):
     @property
     def url_policy_mode(self) -> WebhookUrlPolicy:
         return self.webhook_url_policy or url_policy_for(self.app_env)
+
+    @field_validator("db_user", check_fields=False)
+    @classmethod
+    def _no_shared_db_role(cls, value: str) -> str:
+        if value in _FORBIDDEN_DB_USERS:
+            raise ConfigError("DB_USER must be the service's own role")
+        return value
 
     def build_url_policy(self) -> UrlPolicy:
         try:
@@ -94,6 +125,12 @@ class ApiSettings(_Base):
     def load_db_password(self) -> SecretStr:
         return read_secret(self.secrets_dir, "db_api_password")
 
+    def load_secrets(self) -> ApiSecrets:
+        """Read every secret the API needs; called before serving traffic."""
+        secrets = ApiSecrets(self.load_api_key(), self.load_db_password())
+        _require_distinct(secrets)
+        return secrets
+
     @model_validator(mode="after")
     def _check(self) -> Self:
         self.build_url_policy()
@@ -115,7 +152,7 @@ class WorkerSettings(_Base):
     publish_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     webhook_deadline_seconds: float = Field(default=5.0, gt=0, le=60)
     webhook_connect_seconds: float = Field(default=2.0, gt=0, le=60)
-    shutdown_seconds: float = Field(default=20.0, gt=0, le=300)
+    shutdown_seconds: float = Field(default=20.0, gt=0, le=25)  # stop_grace_period is 30 s
     heartbeat_path: Path = Path("/tmp/worker-heartbeat.json")  # noqa: S108 - tmpfs in compose
     heartbeat_interval_seconds: float = Field(default=5.0, gt=0, le=60)
 
@@ -128,6 +165,21 @@ class WorkerSettings(_Base):
     def load_webhook_key(self) -> SecretStr:
         return read_secret(self.secrets_dir, "webhook_key")
 
+    def load_secrets(self) -> WorkerSecrets:
+        """Read every secret the worker needs; called before consuming."""
+        secrets = WorkerSecrets(
+            self.load_webhook_key(), self.load_db_password(), self.load_amqp_password()
+        )
+        _require_distinct(secrets)
+        return secrets
+
+    @field_validator("amqp_user")
+    @classmethod
+    def _no_guest(cls, value: str) -> str:
+        if value == "guest":
+            raise ConfigError("AMQP_USER must not be guest")
+        return value
+
     @model_validator(mode="after")
     def _check(self) -> Self:
         if self.outbox_lease_seconds < self.publish_timeout_seconds + 10:
@@ -137,14 +189,13 @@ class WorkerSettings(_Base):
         self.build_url_policy()
         return self
 
-    def amqp_url(self, password: SecretStr) -> str:
+    def amqp_url(self) -> str:
+        """Broker URL without credentials; the password is passed to the client separately."""
         from yarl import URL as YURL
 
         return str(
             YURL.build(
                 scheme="amqp",
-                user=self.amqp_user,
-                password=password.get_secret_value(),
                 host=self.amqp_host,
                 port=self.amqp_port,
                 path="/" + self.amqp_vhost,

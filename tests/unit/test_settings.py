@@ -45,7 +45,10 @@ def test_secret_trailing_newline_trimmed(tmp_path: Path) -> None:
 
 
 @pytest.mark.case("SEC-09")
-@pytest.mark.parametrize("content", ["", "short", "a" * 31, "a" * 32 + " b" + "c" * 30])
+@pytest.mark.parametrize(
+    "content",
+    ["", "short", "a" * 63, "a" * 65, "g" * 64, "a" * 31 + " " + "a" * 32, "ж" * 64, "a" * 200],
+)
 def test_malformed_secret_blocks_start(tmp_path: Path, content: str) -> None:
     (tmp_path / "api_key").write_text(content, encoding="utf-8")
     with pytest.raises(ConfigError, match="malformed") as exc:
@@ -82,11 +85,92 @@ def test_urls_never_print_passwords(secrets_dir: Path) -> None:
     api = ApiSettings(secrets_dir=secrets_dir)
     url = api.database_url(api.db_user, api.load_db_password())
     assert SECRETS["db_api_password"] not in repr(url)
+    assert SECRETS["db_api_password"] not in str(url)
     assert url.render_as_string(hide_password=False).count(SECRETS["db_api_password"]) == 1
     worker = WorkerSettings(secrets_dir=secrets_dir)
-    amqp = worker.amqp_url(worker.load_amqp_password())
-    assert amqp.startswith("amqp://payments:") and amqp.endswith("@rabbitmq:5672/payments")
-    assert SECRETS["amqp_password"] not in repr(worker)
+    assert worker.amqp_url() == "amqp://rabbitmq:5672/payments"
+
+
+@pytest.mark.case("SEC-09")
+def test_load_secrets_reads_everything_eagerly(secrets_dir: Path) -> None:
+    api = ApiSettings(secrets_dir=secrets_dir).load_secrets()
+    worker = WorkerSettings(secrets_dir=secrets_dir).load_secrets()
+    assert api.api_key.get_secret_value() == SECRETS["api_key"]
+    assert worker.amqp_password.get_secret_value() == SECRETS["amqp_password"]
+    assert SECRETS["api_key"] not in repr(api)
+    assert SECRETS["webhook_key"] not in repr(worker)
+    (secrets_dir / "webhook_key").unlink()
+    with pytest.raises(ConfigError, match="webhook_key"):
+        WorkerSettings(secrets_dir=secrets_dir).load_secrets()
+
+
+@pytest.mark.case("SEC-09")
+@pytest.mark.parametrize(
+    ("settings_cls", "first", "second"),
+    [
+        (ApiSettings, "api_key", "db_api_password"),
+        (WorkerSettings, "webhook_key", "db_worker_password"),
+        (WorkerSettings, "amqp_password", "db_worker_password"),
+        (WorkerSettings, "webhook_key", "amqp_password"),
+    ],
+)
+def test_equal_secrets_block_start(
+    secrets_dir: Path,
+    settings_cls: type[ApiSettings] | type[WorkerSettings],
+    first: str,
+    second: str,
+) -> None:
+    (secrets_dir / second).write_text(SECRETS[first].upper(), encoding="utf-8")
+    with pytest.raises(ConfigError, match="distinct") as exc:
+        settings_cls(secrets_dir=secrets_dir).load_secrets()
+    assert SECRETS[first] not in str(exc.value).lower()
+
+
+@pytest.mark.case("SEC-08")
+def test_read_secrets_are_scrubbed_from_logs(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import logging
+
+    from payments.observability import JsonFormatter, get_logger
+
+    password = WorkerSettings(secrets_dir=secrets_dir).load_amqp_password().get_secret_value()
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter("t"))
+    logger = logging.getLogger("payments.test.scrub")
+    logger.addHandler(handler)
+    try:
+        get_logger("payments.test.scrub").error("x", reason=password)
+    finally:
+        logger.removeHandler(handler)
+    err = capsys.readouterr().err
+    assert password not in err
+    assert "[redacted]" in err
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [("DB_USER", "postgres"), ("DB_USER", "migrator"), ("AMQP_USER", "guest")],
+)
+def test_shared_or_default_accounts_rejected(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ConfigError):
+        WorkerSettings(secrets_dir=secrets_dir)
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"), [("DB_POOL_TIMEOUT_SECONDS", "3.5"), ("SHUTDOWN_SECONDS", "26")]
+)
+def test_limits_from_spec(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    from pydantic import ValidationError
+
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ValidationError):
+        WorkerSettings(secrets_dir=secrets_dir)
 
 
 def test_lease_must_cover_publish_timeout(
