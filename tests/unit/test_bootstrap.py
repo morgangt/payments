@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -463,6 +464,76 @@ def test_failed_write_leaves_no_partial_file(
     code, output = _run(secrets_dir, capsys)
     assert code == 0
     assert "2 kept" in output
+
+
+def test_secret_is_never_visible_under_its_name_while_being_written(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run killed between creating the file and writing it must not leave an empty or partial
+    # file under the final name: the next run would refuse it as malformed.
+    visible_while_writing: list[set[str]] = []
+    real_write = bootstrap._write_all
+
+    def watching_write(fd: int, data: bytes) -> None:
+        visible_while_writing.append({p.name for p in secrets_dir.iterdir()} & set(LOCAL_SECRETS))
+        real_write(fd, data)
+
+    monkeypatch.setattr(bootstrap, "_write_all", watching_write)
+    code, _ = _run(secrets_dir, capsys)
+    assert code == 0
+    # The n-th value is written while exactly the n−1 finished secrets are visible.
+    assert [len(names) for names in visible_while_writing] == list(range(len(LOCAL_SECRETS)))
+    assert sorted(p.name for p in secrets_dir.iterdir()) == sorted(LOCAL_SECRETS)
+
+
+def test_entry_appearing_meanwhile_is_neither_replaced_nor_left_with_debris(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    planted = secrets_dir / LOCAL_SECRETS[0]
+    real_write = bootstrap._write_all
+
+    def racing_write(fd: int, data: bytes) -> None:
+        if not planted.exists():
+            _put(planted, VALID)  # another writer wins the name after the check
+        real_write(fd, data)
+
+    monkeypatch.setattr(bootstrap, "_write_all", racing_write)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert "File exists" in output
+    assert planted.read_text() == VALID
+    assert [p.name for p in secrets_dir.iterdir()] == [planted.name]
+
+
+@pytest.mark.parametrize("error", [errno.EPERM, errno.EOPNOTSUPP])
+def test_filesystem_without_hard_links_falls_back_to_writing_in_place(
+    secrets_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: int,
+) -> None:
+    def no_links(*args: object, **kwargs: object) -> None:
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(os, "link", no_links)
+    code, _ = _run(secrets_dir, capsys)
+    assert code == 0
+    contents = _contents(secrets_dir)
+    assert sorted(contents) == sorted(LOCAL_SECRETS)
+    assert all(HEX64.fullmatch(raw.decode()) for raw in contents.values())
+
+
+def test_other_link_errors_are_reported_without_debris(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_link(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "link", broken_link)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert "Input/output error" in output
+    assert list(secrets_dir.iterdir()) == []
 
 
 def test_short_writes_are_completed(

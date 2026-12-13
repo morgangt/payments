@@ -11,6 +11,9 @@ The directory (absolute) and profile may also come from ``SECRETS_DIR`` and
 Every secret is 32 bytes from the OS CSPRNG written as 64 lowercase hex characters without a
 trailing newline, one file per secret, mode 0600. Missing files are created; existing files are
 never rewritten, only validated (readers strip trailing whitespace, so a stray newline is fine).
+A new file appears under its name only once it is complete: it is written and flushed under a
+hidden temporary name and then hard-linked into place, so a run killed half-way leaves at most
+a stray ``.<name>.<random>.partial`` that nothing reads, never a truncated secret.
 The run fails when a file is malformed or open to group/others, when the directory is writable
 by group/others, or when two secrets are equal: in particular the API key and
 the webhook signing key, which no runtime container can compare (§8.2). Values never reach the
@@ -59,6 +62,10 @@ PROFILES: Final[Mapping[str, tuple[str, ...]]] = {"local": LOCAL_SECRETS, "test"
 _HEX_RE: Final = re.compile(rb"[0-9a-fA-F]{64}")
 _GROUP_OTHER: Final = 0o077
 _GROUP_OTHER_WRITE: Final = stat.S_IWGRP | stat.S_IWOTH
+_PARTIAL_SUFFIX: Final = ".partial"
+# A filesystem without hard links (some bind mounts of desktop Docker) answers with these.
+_NO_HARD_LINKS: Final = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+_NEW_FILE: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class BootstrapError(Exception):
@@ -194,12 +201,10 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view) :]
 
 
-def _create(path: Path, value: str) -> None:
-    """Create one secret file: never replaces an existing entry, mode 0600 whatever the umask,
-    flushed to disk. A partially written file is removed so the next run starts clean."""
-    fd = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, FILE_MODE
-    )
+def _write_new(path: Path, value: str) -> None:
+    """Write ``value`` to a new file at ``path`` (never an existing entry), mode 0600 whatever
+    the umask, flushed to disk. A partially written file is removed."""
+    fd = os.open(path, _NEW_FILE, FILE_MODE)
     try:
         os.fchmod(fd, FILE_MODE)
         _write_all(fd, value.encode("ascii"))
@@ -209,6 +214,27 @@ def _create(path: Path, value: str) -> None:
         raise
     finally:
         os.close(fd)
+
+
+def _create(path: Path, value: str) -> None:
+    """Create one secret file that is complete from the moment its name exists.
+
+    The value goes to a hidden temporary file in the same directory (a random name, so two
+    runs never share it), which is then hard-linked to ``path``: ``link`` fails rather than
+    replaces an existing entry. Where the filesystem has no hard links the file is written in
+    place, as a last resort.
+    """
+    partial = path.with_name(f".{path.name}.{secrets.token_hex(8)}{_PARTIAL_SUFFIX}")
+    try:
+        _write_new(partial, value)
+        try:
+            os.link(partial, path, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            _write_new(path, value)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def _fsync_directory(directory: Path) -> None:
