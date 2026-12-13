@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, cast
+from typing import Any, Final
 from uuid import UUID
 
 import aio_pika
@@ -47,10 +47,10 @@ from aiormq.exceptions import ChannelAccessRefused
 from faststream import AckPolicy
 from faststream.rabbit import Channel, RabbitBroker, RabbitMessage, RabbitQueue
 from faststream.rabbit.subscriber import RabbitSubscriber
-from faststream.rabbit.utils import RabbitClientProperties
 from faststream.security import SASLPlaintext
 from pamqp.commands import Basic
 from pydantic import SecretStr
+from yarl import URL
 
 from payments.domain.constants import MAX_ENVELOPE_BYTES, PREFETCH, TaskKind
 from payments.domain.messages import AnyEnvelope, InvalidMessageEnvelope
@@ -227,13 +227,12 @@ def create_broker(
     connection is named in the management UI like the publishing one, and a broker that
     does not answer fails the connect after ``connect_timeout`` instead of holding the start.
     """
+    # FastStream turns ``client_properties`` into URL query keys, and aiormq takes the name
+    # only from ``?name=``: a ``connection_name`` property would never reach the broker.
+    url = URL(settings.amqp_url()).update_query(name=SUBSCRIBER_CONNECTION_NAME)
     return RabbitBroker(
-        settings.amqp_url(),
+        str(url),
         security=SASLPlaintext(username=settings.amqp_user, password=password.get_secret_value()),
-        # Passed on as a URL query parameter, which aio-pika reads; the TypedDict omits it.
-        client_properties=cast(
-            "RabbitClientProperties", {"connection_name": SUBSCRIBER_CONNECTION_NAME}
-        ),
         timeout=connect_timeout,
         logger=broker_logger(),
         reconnect_interval=RECONNECT_INTERVAL_SECONDS,

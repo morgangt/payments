@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID, uuid7
 
 import aio_pika
+import aiormq
 import pytest
 from aio_pika.abc import DeliveryMode, ExchangeType
 from aiormq.abc import DeliveredMessage
@@ -29,6 +30,7 @@ from hypothesis import strategies as st
 from pamqp.commands import Basic, Queue
 from pamqp.header import ContentHeader
 from pydantic import SecretStr
+from yarl import URL
 
 from payments.adapters import rabbit
 from payments.adapters.rabbit import (
@@ -280,6 +282,18 @@ async def test_connect_passes_credentials_as_keywords(monkeypatch: pytest.Monkey
     assert captured["timeout"] == rabbit.CONNECT_TIMEOUT_SECONDS
 
 
+async def test_publishing_connection_announces_its_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_socket(self: aio_pika.RobustConnection, **_: object) -> None:
+        return None
+
+    monkeypatch.setattr(aio_pika.RobustConnection, "connect", no_socket)
+    settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
+    connection: Any = await rabbit.connect(settings, SecretStr("e" * 64), name="payments-pub")
+    assert _announced_name(connection.url, connection.kwargs["client_properties"]) == (
+        "payments-pub"
+    )
+
+
 def test_broker_url_has_no_credentials() -> None:
     # FastStream drops a user from the URL it shows anyway: check the URL that is passed in.
     settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
@@ -291,12 +305,19 @@ def test_broker_url_has_no_credentials() -> None:
     assert isinstance(broker, RabbitBroker)
 
 
+def _announced_name(url: object, client_properties: dict[str, Any] | None = None) -> object:
+    """The ``connection_name`` aiormq sends in Connection.StartOk for these arguments."""
+    connection = aiormq.Connection(URL(str(url)), client_properties=client_properties)
+    return connection._client_properties(**(client_properties or {})).get("connection_name")
+
+
 def test_broker_connection_is_named_and_bounded() -> None:
     settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
     broker: Any = rabbit.create_broker(settings, SecretStr("e" * 64), connect_timeout=3.5)
     connection = broker._connection_kwargs
     assert connection["timeout"] == 3.5
-    assert connection["url"].endswith("?connection_name=payments-worker-subscriber")
+    # FastStream hands aio-pika only the URL: the name must survive that way.
+    assert _announced_name(connection["url"]) == rabbit.SUBSCRIBER_CONNECTION_NAME
     default: Any = rabbit.create_broker(settings, SecretStr("e" * 64))
     assert default._connection_kwargs["timeout"] == rabbit.CONNECT_TIMEOUT_SECONDS
 

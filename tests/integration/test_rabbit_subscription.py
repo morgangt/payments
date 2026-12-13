@@ -257,6 +257,32 @@ async def test_subscription_requires_declared_queue(
         await broker.stop()
 
 
+async def test_both_worker_connections_carry_their_names(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """The names the broker reports, so an operator can tell the two connections apart."""
+    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    rabbit.subscribe_work_queue(broker, Recorder())
+    await broker.start()
+    try:
+        rows = await asyncio.to_thread(
+            rabbit_server.ctl_json, "list_connections", "-p", vhost, "client_properties"
+        )
+    finally:
+        await broker.stop()
+    names = sorted(
+        value
+        for row in rows
+        for key, _type, value in row["client_properties"]
+        if key == "connection_name"
+    )
+    # The publishing one is the fixture's connection, opened by rabbit.connect.
+    assert names == ["it-publisher", rabbit.SUBSCRIBER_CONNECTION_NAME]
+
+
 async def test_subscription_ready_follows_the_consumer_and_its_channel(
     rabbit_server: RabbitServer,
     vhost: str,
