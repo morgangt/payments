@@ -4,14 +4,24 @@
 what the scenarios measured: counts, durations and the p50/p95 latency of the load sanity run.
 It never holds payment or event IDs, keys, URLs or response bodies.
 
-qa checks the file before publishing it (``payments.tools.run_report.check_e2e_summary``) and
-fails the command on any problem. Scenario and field names are one or two ``/``-joined parts
-``[a-z][a-z0-9_]*`` of at most 32 characters, without a run of 4 digits or 8 hex characters.
-Values are ``null``, booleans, integers below 10^9, finite floats below 10^6 with at most three
-decimals, case IDs (``OPS-12``) or known status words (``succeeded``, ``succeeded/delivered``),
-lists of up to 100 of those, or objects of the same kind, three levels at most. Free text fails
-the run, so counts go in as objects keyed by status, never as a sentence, and durations are
-rounded.
+qa checks the file before publishing it (``payments.tools.run_report.check_e2e_summary``, whose
+docstring is the full rule set) and fails the command on any problem:
+
+* top level: only ``project`` (``e2e-<8 hex>[-<word>]`` or ``""``), ``mode`` (``qa`` or
+  ``host``), ``started_at`` and ``finished_at`` (ISO 8601), ``host`` (``cpus``, ``machine``) and
+  ``scenarios``;
+* scenario and field names: one or two ``/``-joined parts ``[a-z][a-z0-9_]*`` of at most 32
+  characters, with no run of 4 or more digits, no run of 8 or more hex characters and no URL or
+  host part (``http``, ``https``, ``www``, ``mailto``, ``com``, ``net``, ``org``, ``ru``,
+  ``io``, split on ``_`` and ``/``);
+* values: ``null``, booleans, integers below 10^9 in magnitude, finite floats below 10^6 with at
+  most three decimals, case IDs (``OPS-12``), or a status word of the service or a test outcome
+  (``succeeded``, ``not_ready``, ``passed``), alone or two joined by ``/``
+  (``succeeded/delivered``); lists of up to 100 such scalars, or objects of the same kind, three
+  levels at most.
+
+Free text fails the run, so counts go in as objects keyed by status, never as a sentence, and
+durations are rounded.
 """
 
 from __future__ import annotations
