@@ -337,21 +337,43 @@ class _Unreadable(Exception):
 _OPEN_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
-def _load(path: Path) -> object:
-    """The parsed summary, checked through its open descriptor, never by name first.
+class NotRegularFile(OSError):
+    """The path is a symlink, a directory, a FIFO or a device, not a regular file."""
 
-    A symlink is not followed (``O_NOFOLLOW``) and a FIFO does not block the open
-    (``O_NONBLOCK``), even if either replaced the file right after the caller looked at it.
+
+def open_regular(path: Path) -> tuple[int, os.stat_result]:
+    """A descriptor of the regular file ``path`` and its ``fstat``; the caller closes it.
+
+    The file is checked through the open descriptor, never by name first: a symlink is not
+    followed (``O_NOFOLLOW``) and a FIFO does not block the open (``O_NONBLOCK``), even if
+    either replaced the file right after the caller looked at it. Both, like anything else that
+    is not a regular file, raise ``NotRegularFile``.
     """
     try:
         descriptor = os.open(path, _OPEN_FLAGS)
     except OSError as exc:
-        reason = "not a regular file" if exc.errno == errno.ELOOP else exc.__class__.__name__
-        raise _Unreadable(reason) from None
+        if exc.errno == errno.ELOOP:
+            raise NotRegularFile(errno.ELOOP, "a symbolic link", str(path)) from None
+        raise
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
-            raise _Unreadable("not a regular file")
+            raise NotRegularFile(errno.EINVAL, "not a regular file", str(path))
+    except OSError:
+        os.close(descriptor)
+        raise
+    return descriptor, info
+
+
+def _load(path: Path) -> object:
+    """The parsed summary, read through ``open_regular``."""
+    try:
+        descriptor, info = open_regular(path)
+    except NotRegularFile:
+        raise _Unreadable("not a regular file") from None
+    except OSError as exc:
+        raise _Unreadable(exc.__class__.__name__) from None
+    try:
         if info.st_size > _MAX_E2E_BYTES:
             raise _Unreadable("larger than 1 MiB")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
@@ -396,9 +418,9 @@ def e2e_section(artifacts: Path) -> dict[str, Any]:
 # --- artifacts ------------------------------------------------------------------------------
 
 
-def _sha256(path: Path) -> str:
+def _sha256(descriptor: int) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with os.fdopen(descriptor, "rb", closefd=False) as stream:
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -407,8 +429,10 @@ def _sha256(path: Path) -> str:
 def list_artifacts(artifacts: Path) -> list[dict[str, Any]]:
     """Every file under ``artifacts`` with its size and SHA-256, sorted by path.
 
-    Only regular files are hashed; symbolic links are listed but never followed, and anything
-    that cannot be read is listed with an ``error``. The report files themselves are left out.
+    Only regular files are hashed, through ``open_regular``; symbolic links are listed but never
+    followed, and anything that cannot be read (or was replaced by something that is not a
+    regular file since the directory was listed) is listed with an ``error``. The report files
+    themselves are left out.
     """
     listed: list[dict[str, Any]] = []
 
@@ -439,8 +463,12 @@ def _describe(path: Path, artifacts: Path) -> dict[str, Any]:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
             return entry | {"type": "symlink" if stat.S_ISLNK(info.st_mode) else "other"}
-        entry["bytes"] = info.st_size
-        entry["sha256"] = _sha256(path)
+        descriptor, info = open_regular(path)  # it may have been replaced since the look
+        try:
+            entry["bytes"] = info.st_size
+            entry["sha256"] = _sha256(descriptor)
+        finally:
+            os.close(descriptor)
     except OSError as exc:
         entry["error"] = exc.__class__.__name__
     return entry

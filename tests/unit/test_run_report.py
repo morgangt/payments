@@ -518,6 +518,16 @@ def test_e2e_section_read_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert e2e_section(tmp_path)["problems"] == ["$: OSError"]
 
 
+def test_e2e_section_error_while_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_e2e(tmp_path, "{}")
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(run_report.os, "fdopen", broken)
+    assert e2e_section(tmp_path)["problems"] == ["$: OSError"]
+
+
 def test_e2e_section_that_grew_after_the_size_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -616,6 +626,24 @@ def test_links_and_special_files_are_listed_but_not_read(tmp_path: Path) -> None
         {"path": "dir", "type": "symlink", "bytes": None, "sha256": None},
         {"path": "fifo", "type": "other", "bytes": None, "sha256": None},
         {"path": "key", "type": "symlink", "bytes": None, "sha256": None},
+    ]
+
+
+def test_files_replaced_after_the_look_are_not_followed_nor_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FIFO or a link that took a file's place after ``lstat`` is not read: no hang, no leak."""
+    target = tmp_path / "elsewhere"
+    target.write_text("s3cr3t", encoding="utf-8")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    os.mkfifo(artifacts / "fifo")  # nobody writes: a blocking open would hang here
+    (artifacts / "key").symlink_to(target)
+    regular = target.lstat()
+    monkeypatch.setattr(Path, "lstat", lambda path: regular)  # the look before the swap
+    assert list_artifacts(artifacts) == [
+        {"path": "fifo", "type": "file", "bytes": None, "sha256": None, "error": "NotRegularFile"},
+        {"path": "key", "type": "file", "bytes": None, "sha256": None, "error": "NotRegularFile"},
     ]
 
 
