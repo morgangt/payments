@@ -9,7 +9,7 @@ import logging
 from typing import Any
 from uuid import uuid7
 
-import asyncpg  # type: ignore[import-untyped]
+import asyncpg
 import pytest
 from sqlalchemy import exc as sa_exc
 

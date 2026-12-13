@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-import asyncpg  # type: ignore[import-untyped]
+import asyncpg
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 IMAGE: Final = "postgres:17"

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid7
 
-import asyncpg  # type: ignore[import-untyped]
+import asyncpg
 import pytest
 
 from payments.db.models import SCHEMA_REVISION

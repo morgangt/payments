@@ -83,7 +83,7 @@ markers = [
     "unit: pure tests without infrastructure",
     "property: Hypothesis property tests",
     "contract: OpenAPI / JSON Schema / signature vector checks",
-    "integration: real PostgreSQL and RabbitMQ",
+    "integration: real PostgreSQL and RabbitMQ; deselected by default, run with -m integration",
     "concurrency: concurrent requests through barriers",
     "fault: worker child processes and crash points",
     "e2e: against running compose services",
