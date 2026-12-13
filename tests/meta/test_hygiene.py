@@ -7,6 +7,9 @@
 The checks read the syntax tree and the comment tokens, so the names quoted in this file do
 not trip them. The one exception is the code coverage measures: coverage matches its pragma
 patterns against raw lines, a string included, so those files are read the same way.
+
+mutmut's run leaves this module out (``[tool.mutmut]``): in its copy a critical module holds
+every mutant side by side, so a scan of ``src/`` there would judge all of them at once.
 """
 
 from __future__ import annotations
