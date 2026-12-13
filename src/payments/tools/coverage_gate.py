@@ -13,9 +13,11 @@ a single file without that kind of element; for the package it is an error.
 
 A critical module may not hide code from measurement: a coverage pragma anywhere in it fails
 the gate, and every line that coverage reports as excluded must be explained by one of
-coverage's built-in default exclusions, an ``if TYPE_CHECKING:`` block or a ``...`` stub body
-(blank and comment-only lines next to them are matched by the same regexes). Anything else came
-from a custom exclusion pattern and fails.
+coverage's built-in default exclusions in a place where it cannot hide a branch: a genuine
+``if TYPE_CHECKING:`` block at module or class level, or a ``def``/``class`` whose whole body is
+``...``, neither right after a compound statement (see ``default_exclusions``). Coverage drops
+every arc that lands on an excluded line, so anything else (a custom pattern, ``...`` as the
+body of an ``if``, a block after a loop) could report 100% for a path that never ran.
 
 The critical set, modules the plan names but that do not exist yet, and the case IDs that
 must keep at least one test live in ``coverage-gate.toml``. Thresholds are fixed here on
@@ -39,7 +41,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from payments.tools.cases_report import TIERS, ReportError, read_case_tests, tier_rank
 
@@ -131,16 +133,97 @@ def meets(covered: int, total: int, threshold: Fraction) -> bool | None:
     return covered * 100 * threshold.denominator >= threshold.numerator * total
 
 
-def _is_type_checking(test: ast.expr) -> bool:
-    """``TYPE_CHECKING`` or ``typing.TYPE_CHECKING``, as coverage's default regex has it."""
+# A statement after one of these can be reached by several arcs (the false branch of an ``if``,
+# the end of a loop, ``try``/``with`` exits). Coverage drops every arc that lands on an excluded
+# line, so excluding the next statement would silently delete a branch of this one.
+_COMPOUND: Final = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.TryStar,
+    ast.With,
+    ast.AsyncWith,
+    ast.Match,
+)
+_STUB_SCOPES: Final = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+_TYPE_CHECKING_SCOPES: Final = (ast.Module, ast.ClassDef)
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """Names that ``node`` binds in its scope; ``["*"]`` for a star import."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+            return [name]
+        case ast.ImportFrom(names=aliases):  # ``import`` is handled by the caller
+            return [alias.asname or alias.name for alias in aliases]
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            return [name]
+        case ast.arg(arg=name):
+            return [name]
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            return list(names)
+        case ast.ExceptHandler(name=str() as name):
+            return [name]
+        case ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name):
+            return [name]
+        case ast.MatchMapping(rest=str() as name):
+            return [name]
+        case ast.TypeVar(name=name) | ast.ParamSpec(name=name) | ast.TypeVarTuple(name=name):
+            return [name]
+        case ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING", ctx=ast.Store()):
+            return ["typing.TYPE_CHECKING"]  # monkeypatching the flag itself
+    return []
+
+
+def _trusted_flags(tree: ast.Module) -> frozenset[str]:
+    """Spellings of the flag that really are ``typing.TYPE_CHECKING`` in this module.
+
+    ``TYPE_CHECKING`` counts only when ``from typing import TYPE_CHECKING`` is its one kind of
+    binding, ``typing.TYPE_CHECKING`` only when ``import typing`` is. Any other binding of the
+    name (assignment, another import, a loop or ``with`` target, a parameter, ``global``, a star
+    import) could make the block run, so the block is then treated as ordinary code.
+    """
+    trusted: dict[str, bool] = {}
+
+    def mark(name: str, *, genuine: bool) -> None:
+        trusted[name] = trusted.get(name, True) and genuine
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0:
+            for alias in node.names:
+                name = alias.asname or alias.name
+                genuine = alias.name == "TYPE_CHECKING" and name == "TYPE_CHECKING"
+                mark(name, genuine=genuine)
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                mark(name, genuine=alias.name == "typing" and name == "typing")
+            continue
+        for name in _bound_names(node):
+            if name == "*":
+                mark("TYPE_CHECKING", genuine=False)
+                mark("typing", genuine=False)
+            elif name == "typing.TYPE_CHECKING":
+                mark("typing", genuine=False)
+            else:
+                mark(name, genuine=False)
+    flags = set()
+    if trusted.get("TYPE_CHECKING"):
+        flags.add("TYPE_CHECKING")
+    if trusted.get("typing"):
+        flags.add("typing.TYPE_CHECKING")
+    return frozenset(flags)
+
+
+def _flag(test: ast.expr) -> str | None:
     if isinstance(test, ast.Name):
-        return test.id == "TYPE_CHECKING"
-    return (
-        isinstance(test, ast.Attribute)
-        and test.attr == "TYPE_CHECKING"
-        and isinstance(test.value, ast.Name)
-        and test.value.id == "typing"
-    )
+        return test.id
+    if isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name):
+        return f"{test.value.id}.{test.attr}"
+    return None
 
 
 def _is_ellipsis(node: ast.stmt) -> bool:
@@ -151,6 +234,15 @@ def _is_ellipsis(node: ast.stmt) -> bool:
     )
 
 
+def _is_stub(node: ast.stmt) -> bool:
+    """A ``def`` or ``class`` whose whole body is a single ``...``."""
+    return (
+        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+        and len(node.body) == 1
+        and _is_ellipsis(node.body[0])
+    )
+
+
 def _span(node: ast.stmt, first: int | None = None) -> range:
     return range(node.lineno if first is None else first, (node.end_lineno or node.lineno) + 1)
 
@@ -158,34 +250,47 @@ def _span(node: ast.stmt, first: int | None = None) -> range:
 def default_exclusions(source: str) -> frozenset[int]:
     """Lines that coverage's default exclusion regexes may legitimately report as excluded.
 
-    These are ``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:`` with its body (not the
-    ``else`` branch, which coverage measures), functions whose whole body is ``...`` with their
-    decorators and signature, bare ``...`` statements, and blank or comment-only lines, which
-    the regexes' leading ``^\\s*`` drags in. Raises ``SyntaxError`` for unparsable source.
+    Coverage drops every arc that lands on an excluded line, so an exclusion is harmless only
+    where no branch can land on it. Accepted are:
+
+    * ``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:`` with its body (not the ``else``
+      branch, which coverage measures), at module or class level, when the flag is genuinely
+      ``typing.TYPE_CHECKING`` (see ``_trusted_flags``);
+    * a ``def`` or ``class`` whose whole body is ``...`` (a stub), with decorators and signature,
+      at module, class or function level;
+    * blank and comment-only lines, which the regexes' leading ``^\\s*`` drags in.
+
+    Both kinds must not follow a compound statement (``if``, loops, ``try``, ``with``,
+    ``match``), whose exits would land on them. A ``...`` among other statements or as the body
+    of ``if``/``for``/``while``/``else``/``except`` is never accepted: it would hide a branch.
+    Raises ``SyntaxError`` for unparsable source.
     """
     tree = ast.parse(source)
     lines = source.splitlines()
+    flags = _trusted_flags(tree)
     allowed = {
         number
         for number, text in enumerate(lines, start=1)
         if not text.strip() or text.lstrip().startswith("#")
     }
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.If)
-            and _is_type_checking(node.test)
-            and lines[node.lineno - 1].lstrip().startswith("if ")
-        ):
-            allowed.update(range(node.lineno, _span(node.body[-1]).stop))
-        elif (
-            isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-            and len(node.body) == 1
-            and _is_ellipsis(node.body[0])
-        ):
-            first = min([node.lineno, *(item.lineno for item in node.decorator_list)])
-            allowed.update(_span(node, first))
-        elif isinstance(node, ast.stmt) and _is_ellipsis(node):
-            allowed.update(_span(node))
+    allowed.add(len(lines) + 1)  # the empty "line" after the final newline
+    for scope in ast.walk(tree):
+        if not isinstance(scope, _STUB_SCOPES):
+            continue
+        for index, node in enumerate(scope.body):
+            if index and isinstance(scope.body[index - 1], _COMPOUND):
+                continue
+            if (
+                isinstance(scope, _TYPE_CHECKING_SCOPES)
+                and isinstance(node, ast.If)
+                and _flag(node.test) in flags
+                and lines[node.lineno - 1].lstrip().startswith("if ")
+            ):
+                allowed.update(range(node.lineno, _span(node.body[-1]).stop))
+            elif _is_stub(node):
+                decorated = cast("ast.FunctionDef | ast.ClassDef", node).decorator_list
+                first = min([node.lineno, *(item.lineno for item in decorated)])
+                allowed.update(_span(node, first))
     return frozenset(allowed)
 
 
