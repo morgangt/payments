@@ -20,9 +20,11 @@ import json
 import secrets
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from types import TracebackType
 from typing import Any, Final, Literal, Protocol
 from uuid import UUID
 
@@ -33,14 +35,14 @@ from sqlalchemy.engine import Connection, ExceptionContext
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.util import await_only
 
-from payments.application.ports import StoredPayment, WorkerStorage
+from payments.application.ports import StoredPayment, TaskSnapshot, WorkerStorage
 from payments.application.process_payment import ProcessPaymentStage
 from payments.application.process_task import ProcessTask
 from payments.application.send_webhook import SendWebhookStage
 from payments.application.tasks import TaskOutcome
 from payments.db.listen import CHANNEL
 from payments.db.session import WORKER_COMMAND_TIMEOUT_SECONDS
-from payments.db.worker_storage import PgWorkerStorage, worker_engine
+from payments.db.worker_storage import PgWorkerStorage, PgWorkerTransaction, worker_engine
 from payments.domain.constants import (
     MOCK_WEBHOOK_URL,
     DeliveryError,
@@ -313,6 +315,53 @@ def _record(row: asyncpg.Record) -> OutboxRecord:
     )
 
 
+class CountingStorage:
+    """The adapter, counting transactions that wrote and whose COMMIT then returned.
+
+    A COMMIT that failed or whose reply was lost is not counted: from the handler's side
+    nothing is known to be durable.
+    """
+
+    def __init__(self, storage: PgWorkerStorage, log: StatementLog) -> None:
+        self._storage = storage
+        self._log = log
+
+    async def load_task(self, message_id: UUID) -> TaskSnapshot | None:
+        return await self._storage.load_task(message_id)
+
+    async def probe(self) -> bool:
+        return await self._storage.probe()
+
+    def transaction(self) -> AbstractAsyncContextManager[PgWorkerTransaction, None]:
+        return _CountedScope(self._storage.transaction(), self._log)
+
+
+class _CountedScope:
+    def __init__(
+        self, scope: AbstractAsyncContextManager[PgWorkerTransaction, None], log: StatementLog
+    ) -> None:
+        self._scope = scope
+        self._log = log
+        self._tx: PgWorkerTransaction | None = None
+
+    async def __aenter__(self) -> PgWorkerTransaction:
+        self._tx = await self._scope.__aenter__()
+        return self._tx
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        assert self._tx is not None
+        wrote = exc is None and bool(self._tx.connection.info.pop("writes", False))
+        await self._scope.__aexit__(exc_type, exc, tb)
+        # Only reached when COMMIT returned without an error.
+        if wrote:
+            self._log.writes += 1
+
+
 class PgHarness:
     """The real adapter, its engine behind a :class:`PgProxy`, and a superuser for arranging."""
 
@@ -337,11 +386,11 @@ class PgHarness:
         self._listener = listener
         self._notified = 0
         self._terminate_next_commit = False
-        self._storage = PgWorkerStorage(engine)
+        self._storage = CountingStorage(PgWorkerStorage(engine), self.log)
         self._install_events()
 
     @property
-    def storage(self) -> PgWorkerStorage:
+    def storage(self) -> CountingStorage:
         return self._storage
 
     def on_notify(self, *_: object) -> None:
@@ -366,8 +415,8 @@ class PgHarness:
 
         @event.listens_for(sync_engine, "commit")
         def on_commit(conn: Connection) -> None:
-            if conn.info.pop("writes", False):
-                self.log.writes += 1
+            # Counted by CountingStorage once COMMIT returned; here only forgotten.
+            conn.info.pop("writes", None)
             if self._terminate_next_commit:
                 self._terminate_next_commit = False
                 driver = conn.connection.driver_connection
