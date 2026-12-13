@@ -12,13 +12,20 @@ recognise and is flagged too; ``error``, ``exception``, ``critical`` and ``log``
 alone on other receivers, because ``task.exception()``, ``parser.error()`` and ``math.log()``
 are not logging. The service logs only through :mod:`payments.observability`; the standard
 library's ``logging`` would bypass the field allowlist and is not used anywhere else.
+
+A method handed to a function of the same module (``_emit(log.info, action, **fields)``) is
+followed into that function: there it may only be called, with fields named in the allowlist
+or passed through from the function's own ``**fields``. A logger handed to a function of the
+same module must land in a parameter annotated ``Logger``, so the calls on it are checked
+there; otherwise even its ``error()`` calls, which the scan leaves alone on unknown receivers,
+would go unchecked.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final, cast
@@ -181,7 +188,9 @@ def coverage_problems(tree: ast.AST) -> list[str]:
     * a module that imports the logger from observability holds it somewhere visible;
     * a module that holds a logger calls it at least once;
     * no ``debug``/``info``/``warning`` call goes to a receiver the scan does not know;
-    * no method of a logger leaves the call it belongs to (see :func:`escaped_methods`).
+    * no method of a logger leaves the call it belongs to (see :func:`escaped_methods`);
+    * a function handed a method only calls it, with allowed fields (:func:`forwarder_problems`);
+    * a function handed a logger takes it as a ``Logger`` (:func:`unannotated_loggers`).
     """
     receivers = logger_receivers(tree)
     problems: list[str] = []
@@ -198,7 +207,170 @@ def coverage_problems(tree: ast.AST) -> list[str]:
         f"line {line}: {what} hides log calls from the scan"
         for line, what in escaped_methods(tree, receivers)
     )
+    problems.extend(f"line {line}: {what}" for line, what in forwarder_problems(tree, receivers))
+    problems.extend(f"line {line}: {what}" for line, what in unannotated_loggers(tree, receivers))
     return problems
+
+
+type _Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _functions(tree: ast.AST) -> dict[str, list[_Function]]:
+    """Every function and method of the module by name; a class stands for its ``__init__``."""
+    found: dict[str, list[_Function]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            found.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.ClassDef):
+            found.setdefault(node.name, []).extend(
+                item
+                for item in node.body
+                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
+                and item.name == "__init__"
+            )
+    return found
+
+
+def _callee(call: ast.Call, functions: dict[str, list[_Function]]) -> list[_Function]:
+    """The definitions in this module a call may reach: ``f(...)``, ``self.f(...)``, ``C(...)``."""
+    name = dotted(call.func) or ""
+    head, _, last = name.rpartition(".")
+    if head in {"", "self", "cls"}:
+        return functions.get(last, [])
+    return []
+
+
+def _parameters(function: _Function, bound: bool) -> list[ast.arg]:
+    """Positional parameters as a call sees them (``self``/``cls`` of a method dropped)."""
+    positional = [*function.args.posonlyargs, *function.args.args]
+    is_method = bound or function.name == "__init__"
+    return positional[1:] if is_method and positional else positional
+
+
+def _passed_from_kwargs(node: ast.expr, kwarg: str | None) -> bool:
+    """``**fields`` itself, or ``{k: v for k, v in fields.items() if ...}`` of it."""
+    if kwarg is None:
+        return False
+    if isinstance(node, ast.Name):
+        return node.id == kwarg
+    if not isinstance(node, ast.DictComp) or len(node.generators) != 1:
+        return False
+    loop = node.generators[0]
+    return (
+        isinstance(loop.target, ast.Tuple)
+        and len(loop.target.elts) == 2
+        and isinstance(node.key, ast.Name)
+        and ast.unparse(loop.target.elts[0]) == node.key.id
+        and ast.unparse(loop.iter) == f"{kwarg}.items()"
+    )
+
+
+def _forwarded_fields(call: ast.Call, kwarg: str | None) -> list[str]:
+    """Problems with the fields of a call inside a forwarder."""
+    problems: list[str] = []
+    names: list[str] = []
+    for keyword in call.keywords:
+        if keyword.arg is not None:
+            names.append(keyword.arg)
+        elif isinstance(keyword.value, ast.Dict) and all(
+            isinstance(key, ast.Constant) and isinstance(key.value, str)
+            for key in keyword.value.keys
+        ):
+            names.extend(str(cast(ast.Constant, key).value) for key in keyword.value.keys)
+        elif not _passed_from_kwargs(keyword.value, kwarg):
+            problems.append(f"**{ast.unparse(keyword.value)} cannot be read by the scan")
+    unknown = sorted(set(names) - _NOT_FIELDS - ALLOWED_FIELDS)
+    if unknown:
+        problems.append(f"fields outside the allowlist {unknown}")
+    return problems
+
+
+def forwarder_problems(tree: ast.AST, receivers: set[str]) -> list[tuple[int, str]]:
+    """Inside every function that receives a logger method: what it does with it.
+
+    The method parameter may only be called; such a call may add fields from the allowlist and
+    pass on the function's own ``**fields``. Anything else — storing the method, handing it on,
+    unpacking an unknown mapping — would log fields this scan never sees.
+    """
+    functions = _functions(tree)
+    found: set[tuple[int, str]] = set()
+    for call in calls(tree):
+        if not call.args or not _methods(call.args[0], receivers):
+            continue
+        for function in _callee(call, functions):
+            parameters = _parameters(function, bound="." in (dotted(call.func) or ""))
+            if not parameters:
+                continue
+            method = parameters[0].arg
+            kwarg = function.args.kwarg.arg if function.args.kwarg else None
+            used = {
+                id(node.func)
+                for node in calls(function)
+                if isinstance(node.func, ast.Name) and node.func.id == method
+            }
+            for node in ast.walk(function):
+                if isinstance(node, ast.Call) and id(node.func) in used:
+                    found.update(
+                        (node.lineno, f"{function.name}() forwards {problem}")
+                        for problem in _forwarded_fields(node, kwarg)
+                    )
+                elif (
+                    isinstance(node, ast.Name)
+                    and node.id == method
+                    and isinstance(node.ctx, ast.Load)
+                    and id(node) not in used
+                ):
+                    found.add((node.lineno, f"{function.name}() lets the logger method escape"))
+    return sorted(found)
+
+
+def _receiving_parameter(
+    call: ast.Call, function: _Function, argument: ast.expr, bound: bool
+) -> ast.arg | None:
+    for keyword in call.keywords:
+        if keyword.value is argument and keyword.arg is not None:
+            named = [
+                *function.args.posonlyargs,
+                *function.args.args,
+                *function.args.kwonlyargs,
+            ]
+            return next((arg for arg in named if arg.arg == keyword.arg), function.args.kwarg)
+    positional = _parameters(function, bound)
+    index = next((i for i, arg in enumerate(call.args) if arg is argument), None)
+    if index is None:  # f(**log): no parameter takes it as a whole
+        return None
+    if index < len(positional):
+        return positional[index]
+    return function.args.vararg
+
+
+def unannotated_loggers(tree: ast.AST, receivers: set[str]) -> list[tuple[int, str]]:
+    """A logger handed to a function of this module whose parameter is not a ``Logger``.
+
+    Calls on that parameter would be invisible to the scan (``error()`` on an unknown receiver
+    is not even flagged). Functions of other modules are checked where they are defined: there,
+    a logger parameter is a receiver only if it is annotated.
+    """
+    functions = _functions(tree)
+    found: set[tuple[int, str]] = set()
+    for call in calls(tree):
+        arguments: Sequence[ast.expr] = [*call.args, *(k.value for k in call.keywords)]
+        for argument in arguments:
+            if ast.unparse(argument) not in receivers:
+                continue
+            for function in _callee(call, functions):
+                bound = "." in (dotted(call.func) or "")
+                parameter = _receiving_parameter(call, function, argument, bound)
+                if parameter is None or not _is_logger_type(parameter.annotation):
+                    name = "?" if parameter is None else parameter.arg
+                    found.add(
+                        (
+                            call.lineno,
+                            f"{ast.unparse(argument)} goes to {function.name}({name}), "
+                            "which is not annotated Logger",
+                        )
+                    )
+    return sorted(found)
 
 
 def escaped_methods(tree: ast.AST, receivers: set[str]) -> list[tuple[int, str]]:
@@ -470,6 +642,94 @@ def test_logger_receivers() -> None:
             "_emit(log.info, 'y', count=2)\n",
             [],
         ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(method, action, **fields):\n"
+            "    method(action, **{k: v for k, v in fields.items() if v is not None})\n"
+            "    method(action, count=1, **fields)\n"
+            "_emit(log.info, 'y', count=2)\n",
+            [],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(method, action, **fields):\n"
+            "    method(action, body=b, **fields)\n"
+            "    method(action, **{'headers': h, 'count': 1})\n"
+            "_emit(log.info, 'y', count=2)\n",
+            [
+                "line 3: _emit() forwards fields outside the allowlist ['body']",
+                "line 4: _emit() forwards fields outside the allowlist ['headers']",
+            ],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(method, action, **fields):\n"
+            "    method(action, **extra)\n"
+            "    method(action, **{k: v for k, v in extra.items()})\n"
+            "_emit(log.info, 'y')\n",
+            [
+                "line 3: _emit() forwards **extra cannot be read by the scan",
+                "line 4: _emit() forwards **{k: v for k, v in extra.items()} cannot be read "
+                "by the scan",
+            ],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(method, action, **fields):\n"
+            "    handlers.append(method)\n"
+            "    other(method, action)\n"
+            "_emit(log.info, 'y')\n",
+            [
+                "line 3: _emit() lets the logger method escape",
+                "line 4: _emit() lets the logger method escape",
+            ],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "log.info('x')\n"
+            "def helper(lg, n):\n"
+            "    lg.error('x', body=b)\n"
+            "helper(log, 1)\n",
+            ["line 5: log goes to helper(lg), which is not annotated Logger"],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "def helper(n: int, lg: Logger) -> None:\n"
+            "    lg.error('x')\n"
+            "helper(1, lg=log)\n"
+            "helper(1, log)\n",
+            [],
+        ),
+        (
+            "class C:\n"
+            "    def __init__(self, logger: Logger) -> None:\n"
+            "        self._log = logger\n"
+            "        self._log.info('x')\n"
+            "    def run(self, *, sink, **rest):\n"
+            "        sink.error('x')\n"
+            "    def go(self):\n"
+            "        self.run(sink=self._log)\n"
+            "        self.run(other=self._log)\n"
+            "        Sink(self._log)\n"
+            "class Sink:\n"
+            "    def __init__(self, out, *more):\n"
+            "        self.out = out\n"
+            "def spread(*items):\n"
+            "    pass\n"
+            "def none():\n"
+            "    pass\n"
+            "spread(1, get_logger('b'))\n"
+            "none(get_logger('b'))\n"
+            "none(**get_logger('b'))\n",
+            [
+                "line 8: self._log goes to run(sink), which is not annotated Logger",
+                "line 9: self._log goes to run(rest), which is not annotated Logger",
+                "line 10: self._log goes to __init__(out), which is not annotated Logger",
+                "line 18: get_logger('b') goes to spread(items), which is not annotated Logger",
+                "line 19: get_logger('b') goes to none(?), which is not annotated Logger",
+                "line 20: get_logger('b') goes to none(?), which is not annotated Logger",
+            ],
+        ),
     ],
     ids=[
         "clean",
@@ -483,6 +743,13 @@ def test_logger_receivers() -> None:
         "inner-logger",
         "bound-method-in-a-list",
         "conditional-and-forwarded",
+        "forwarder-passes-fields-on",
+        "forwarder-adds-fields",
+        "forwarder-unknown-mapping",
+        "forwarder-leaks-the-method",
+        "unannotated-helper",
+        "annotated-helper",
+        "unannotated-parameters",
     ],
 )
 def test_scan_blind_spots(source: str, expected: list[str]) -> None:
