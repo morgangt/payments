@@ -28,6 +28,7 @@ from pydantic import SecretStr, ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
+from payments.adapters import rabbit
 from payments.observability import ALLOWED_FIELDS, JsonFormatter, get_logger
 from payments.settings import ConfigError, DiagSettings
 from payments.tools import diag
@@ -86,7 +87,7 @@ def stuck_row(age: float) -> StuckRow:
 
 HEALTHY_BROKER = BrokerReport(
     "ok",
-    {diag.WORK_QUEUE: QueueStats(0, 1), diag.DEAD_LETTER_QUEUE: QueueStats(0, 0)},
+    {rabbit.QUEUE_WORK: QueueStats(0, 1), rabbit.QUEUE_DLQ: QueueStats(0, 0)},
 )
 
 
@@ -340,7 +341,7 @@ def test_publish_lag_boundary(lag: float | None, verdict: Verdict) -> None:
 def test_broker_checks(
     dlq: QueueStats | None, work: QueueStats | None, expected: dict[str, Verdict]
 ) -> None:
-    broker = BrokerReport("ok", {diag.WORK_QUEUE: work, diag.DEAD_LETTER_QUEUE: dlq})
+    broker = BrokerReport("ok", {rabbit.QUEUE_WORK: work, rabbit.QUEUE_DLQ: dlq})
     verdicts = _verdicts(diag.evaluate(make_summary(), broker))
     assert {name: verdicts[name] for name in expected} == expected
 
@@ -378,7 +379,7 @@ def _attention() -> tuple[DbSummary, BrokerReport, tuple[Check, ...]]:
         stuck_count=5, oldest_stuck_at=rows[0].published_at, stuck_rows=rows, old_rows=12
     )
     broker = BrokerReport(
-        "ok", {diag.WORK_QUEUE: QueueStats(3, 1), diag.DEAD_LETTER_QUEUE: QueueStats(2, 0)}
+        "ok", {rabbit.QUEUE_WORK: QueueStats(3, 1), rabbit.QUEUE_DLQ: QueueStats(2, 0)}
     )
     return summary, broker, diag.evaluate(summary, broker)
 
@@ -419,9 +420,7 @@ def test_broker_lines() -> None:
         make_summary(), BrokerReport("unavailable", error="ConnectionRefusedError"), ()
     )
     assert "broker              unavailable (ConnectionRefusedError)" in unavailable
-    missing = diag.summary_table(
-        make_summary(), BrokerReport("ok", {diag.DEAD_LETTER_QUEUE: None}), ()
-    )
+    missing = diag.summary_table(make_summary(), BrokerReport("ok", {rabbit.QUEUE_DLQ: None}), ())
     assert "payments.dlq not declared" in missing
     unknown = diag.summary_table(
         make_summary(),
@@ -454,7 +453,7 @@ def test_summary_json() -> None:
         "p95_ms": 4750.0,
     }
     assert document["dlq_depth"] == 2
-    assert document["broker"]["queues"][diag.DEAD_LETTER_QUEUE] == {"messages": 2, "consumers": 0}
+    assert document["broker"]["queues"][rabbit.QUEUE_DLQ] == {"messages": 2, "consumers": 0}
     assert {c["name"]: c["verdict"] for c in document["checks"]} == {
         "stuck_rows": "fail",
         "publish_lag_seconds": "ok",
@@ -635,7 +634,7 @@ def test_log_summary_healthy_and_without_broker(records: io.StringIO) -> None:
 
 def test_log_summary_missing_queue_and_unreachable_broker(records: io.StringIO) -> None:
     log = get_logger("payments.diag.test")
-    missing = BrokerReport("ok", {diag.DEAD_LETTER_QUEUE: None, diag.WORK_QUEUE: QueueStats(0, 1)})
+    missing = BrokerReport("ok", {rabbit.QUEUE_DLQ: None, rabbit.QUEUE_WORK: QueueStats(0, 1)})
     diag.log_summary(log, make_summary(), missing, diag.evaluate(make_summary(), missing))
     down = BrokerReport("unavailable", error="ProbableAuthenticationError")
     diag.log_summary(log, make_summary(), down, diag.evaluate(make_summary(), down))
@@ -1032,9 +1031,7 @@ def test_cli_healthy_table() -> None:
 
 def test_cli_attention_json() -> None:
     summary, _, _ = _attention()
-    broker = FakeBroker(
-        {diag.WORK_QUEUE: QueueStats(0, 1), diag.DEAD_LETTER_QUEUE: QueueStats(2, 0)}
-    )
+    broker = FakeBroker({rabbit.QUEUE_WORK: QueueStats(0, 1), rabbit.QUEUE_DLQ: QueueStats(2, 0)})
     code, out, _ = run("--json", database=FakeDatabase(summary), broker=broker)
     assert code == diag.EXIT_ATTENTION
     assert json.loads(out)["dlq_depth"] == 2

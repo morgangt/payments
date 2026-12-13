@@ -57,6 +57,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from payments.adapters.rabbit import QUEUE_DLQ, QUEUE_WORK
 from payments.domain.constants import (
     PUBLISH_DELAY_WARNING_SECONDS,
     FailureCode,
@@ -75,10 +76,7 @@ PUBLISH_LAG_LIMIT_SECONDS: Final = PUBLISH_DELAY_WARNING_SECONDS  # §5.3: warn 
 DLQ_DEPTH_LIMIT: Final = 0
 MIN_CONSUMERS: Final = 1
 
-# Topology names of spec §5.1. Kept here until the broker adapter exports them.
-WORK_QUEUE: Final = "payments.new"
-DEAD_LETTER_QUEUE: Final = "payments.dlq"
-QUEUES: Final = (WORK_QUEUE, DEAD_LETTER_QUEUE)
+QUEUES: Final = (QUEUE_WORK, QUEUE_DLQ)  # §5.1
 
 WORK_KINDS: Final = (TaskKind.PAYMENT_PROCESS.value, TaskKind.WEBHOOK_SEND.value)
 DEAD_KINDS: Final = (TaskKind.PAYMENT_DEAD.value, TaskKind.WEBHOOK_DEAD.value)
@@ -390,7 +388,7 @@ def _broker_checks(broker: BrokerReport) -> list[Check]:
 
     A queue that is not declared fails its check: the topology is broken (§5.1).
     """
-    dlq, work = (broker.queues.get(name) for name in (DEAD_LETTER_QUEUE, WORK_QUEUE))
+    dlq, work = (broker.queues.get(name) for name in (QUEUE_DLQ, QUEUE_WORK))
     known = broker.state == "ok"
     return [
         Check("dlq_depth", None, DLQ_DEPTH_LIMIT, "max", Verdict.FAIL)
@@ -772,7 +770,7 @@ def _checks_json(checks: Iterable[Check]) -> list[dict[str, Any]]:
 
 
 def summary_json(summary: DbSummary, broker: BrokerReport, checks: Sequence[Check]) -> str:
-    dlq = broker.queues.get(DEAD_LETTER_QUEUE)
+    dlq = broker.queues.get(QUEUE_DLQ)
     document: dict[str, Any] = {
         "generated_at": format_timestamp(summary.now),
         "exit_code": exit_code(checks),
@@ -1059,7 +1057,7 @@ def log_summary(
     for check in checks:
         if check.verdict is not Verdict.OK:
             log.warning("diag.check", reason=check.name, state=check.verdict.value)
-    dlq = broker.queues.get(DEAD_LETTER_QUEUE)
+    dlq = broker.queues.get(QUEUE_DLQ)
     code = exit_code(checks)
     _emit(
         log.info if code == EXIT_OK else log.warning,
