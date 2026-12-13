@@ -6,24 +6,32 @@
 #
 # Proves against real containers what tests/unit/test_compose_policy.py and test_stack_files.py
 # check statically: PostgreSQL roles and privileges on the migrated tables, the RabbitMQ
-# accounts, container hardening, networks and the loopback-only API port.
+# accounts, container hardening, networks, the loopback-only API port and that nothing but the
+# consumer (and only with EGRESS_INTERNAL=false) has a route out of Docker.
 #
 # Works in throw-away projects, never in `payments` or `payments-qa`:
 #   $STACK_CHECK_PROJECT (default payments-stackcheck)   compose.test.yaml: PostgreSQL,
 #       RabbitMQ, webhook-mock, migrations (upgrade -> downgrade -> upgrade)
-#   $STACK_CHECK_PROJECT-local                            compose.yaml: the API port binding,
-#       served by a stub in the runtime image
+#   $STACK_CHECK_PROJECT-local                            compose.yaml: PostgreSQL, migrate,
+#       the API (python -m payments.api) behind api-proxy on 127.0.0.1:$STACK_CHECK_API_PORT
+#   $STACK_CHECK_PROJECT-egress                           compose.yaml, EGRESS_INTERNAL=false
+# Images are tagged $STACK_CHECK_IMAGE_TAG (default stackcheck-<pid>) and removed at the end,
+# so parallel runs and the stacks of the checkout never share a tag. The egress probe connects
+# to $STACK_CHECK_EGRESS_TARGET (default 1.1.1.1:443); the open-egress case needs the internet.
 # Secrets come from bootstrap / bootstrap-test (.secrets/, .secrets-test/): existing files are
-# kept, values are never printed. Both projects end with `down -v`. Not part of `pytest tests`.
+# kept, values are never printed. Every project ends with `down -v`. Not part of `pytest tests`.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 readonly PROJECT="${STACK_CHECK_PROJECT:-payments-stackcheck}"
 export API_PORT="${STACK_CHECK_API_PORT:-18000}"
-readonly RUNTIME_IMAGE=payments-runtime:qa
+export IMAGE_TAG="${STACK_CHECK_IMAGE_TAG:-stackcheck-$$}"
+readonly RUNTIME_IMAGE="payments-runtime:$IMAGE_TAG"
 readonly APP_USER=10001:10001
+readonly EGRESS_TARGET="${STACK_CHECK_EGRESS_TARGET:-1.1.1.1:443}"
 TEST=(docker compose -p "$PROJECT" -f compose.test.yaml)
 LOCAL=(docker compose -p "$PROJECT-local" -f compose.yaml)
+EGRESS=(env EGRESS_INTERNAL=false docker compose -p "$PROJECT-egress" -f compose.yaml)
 BOOT=(docker compose -p "$PROJECT-bootstrap" -f compose.bootstrap.yaml)
 
 passed=0
@@ -38,6 +46,7 @@ fail() {
     printf 'FAIL  %s%s\n' "$1" "${2:+  [$2]}"
     failed=$((failed + 1))
 }
+note() { printf 'NOTE  %s\n' "$1"; }
 squash() { tr '\n' ' ' | sed 's/  */ /g; s/ $//' | cut -c1-200; }
 
 # check NAME CMD...: CMD must exit 0.
@@ -74,12 +83,16 @@ refused() {
 cleanup() {
     local code=$?
     if [[ "${STACK_CHECK_KEEP:-0}" == 1 ]]; then
-        printf '\nSTACK_CHECK_KEEP=1: projects %s and %s-local left running\n' "$PROJECT" "$PROJECT"
+        printf '\nSTACK_CHECK_KEEP=1: projects %s, %s-local and %s-egress and images :%s left\n' \
+            "$PROJECT" "$PROJECT" "$PROJECT" "$IMAGE_TAG"
         return
     fi
-    docker rm -f "$PROJECT-api-stub" >/dev/null 2>&1 || true
-    "${LOCAL[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-    "${TEST[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+    "${EGRESS[@]}" --profile demo --profile qa down -v --remove-orphans --rmi local >/dev/null 2>&1 || true
+    "${LOCAL[@]}" --profile demo --profile qa down -v --remove-orphans --rmi local >/dev/null 2>&1 || true
+    "${TEST[@]}" down -v --remove-orphans --rmi local >/dev/null 2>&1 || true
+    "${BOOT[@]}" down --remove-orphans --rmi local >/dev/null 2>&1 || true
+    docker image rm "payments-runtime:$IMAGE_TAG" "payments-mock:$IMAGE_TAG" \
+        "payments-qa:$IMAGE_TAG" >/dev/null 2>&1 || true
     exit "$code"
 }
 trap cleanup EXIT
@@ -173,6 +186,45 @@ amqp_probe() {
         "$RUNTIME_IMAGE" python -c "$AMQP_PROBE"
 }
 
+# --- egress: a TCP connect to $EGRESS_TARGET and a DNS lookup of a public name ----------------
+
+readonly EGRESS_PROBE='
+import errno
+import socket
+import sys
+
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    socket.create_connection((host, port), timeout=5).close()
+    tcp = "connected"
+except OSError as exc:
+    tcp = "unreachable" if exc.errno == errno.ENETUNREACH else f"error:{exc}"
+try:
+    socket.getaddrinfo("example.com", 443)
+    dns = "resolves"
+except OSError:
+    dns = "no-dns"
+print(tcp, dns)
+'
+# The same in bash, for the postgres and rabbitmq images.
+readonly EGRESS_PROBE_SH='
+if err="$( (exec 3<>"/dev/tcp/$0/$1") 2>&1)"; then tcp=connected
+elif [[ "$err" == *"Network is unreachable"* ]]; then tcp=unreachable
+else tcp="error:$err"; fi
+if getent ahosts example.com >/dev/null 2>&1; then dns=resolves; else dns=no-dns; fi
+echo "$tcp $dns"'
+readonly NO_ROUTE="unreachable no-dns"
+
+# egress_run COMPOSE-ARRAY-NAME SERVICE: the probe in a one-off container of SERVICE (same image,
+# user, networks and hardening; dependencies are not started).
+egress_run() {
+    local -n compose="$1"
+    "${compose[@]}" run --rm --no-deps -T --entrypoint python "$2" \
+        -c "$EGRESS_PROBE" "${EGRESS_TARGET%:*}" "${EGRESS_TARGET##*:}" 2>/dev/null
+}
+egress_exec_py() { docker exec "$1" python -c "$EGRESS_PROBE" "${EGRESS_TARGET%:*}" "${EGRESS_TARGET##*:}"; }
+egress_exec_sh() { docker exec "$1" bash -c "$EGRESS_PROBE_SH" "${EGRESS_TARGET%:*}" "${EGRESS_TARGET##*:}"; }
+
 # --- container hardening ------------------------------------------------------------------------
 
 hardening() {
@@ -201,12 +253,21 @@ hardening() {
 
 networks_of() { docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$1" | squash; }
 internal_flags() { docker network inspect -f '{{.Internal}}' "$@" | squash; }
-# http_status_line PORT: first line of GET / on 127.0.0.1:PORT, with bash's /dev/tcp (no curl).
+# http_status_line PORT PATH: first line of GET PATH on 127.0.0.1:PORT, with bash's /dev/tcp.
 http_status_line() (
     exec 3<>"/dev/tcp/127.0.0.1/$1"
-    printf 'GET / HTTP/1.0\r\n\r\n' >&3
+    printf 'GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n' "$2" >&3
     head -n 1 <&3 | tr -d '\r'
 )
+# wait_http PORT PATH: until something answers HTTP there, at most 30 s.
+wait_http() {
+    local _
+    for _ in $(seq 30); do
+        [[ "$(http_status_line "$1" "$2" 2>/dev/null)" == HTTP/* ]] && return 0
+        sleep 1
+    done
+    return 1
+}
 
 # ================================================================================================
 
@@ -237,7 +298,7 @@ policy() {
     docker compose "$@" config --format json |
         docker run -i --rm --network none --read-only --user "$APP_USER" \
             -v "$PWD/tools/compose_policy.py:/opt/policy/compose_policy.py:ro" \
-            "$RUNTIME_IMAGE" python -I /opt/policy/compose_policy.py "$kind"
+            "$RUNTIME_IMAGE" python -I /opt/policy/compose_policy.py "$kind" "$PWD"
 }
 check "policy: resolved compose.yaml (all profiles)" \
     policy local -f compose.yaml --profile demo --profile qa
@@ -264,7 +325,8 @@ expect "secret files: mode 600, owner 10001, 64 bytes" "9" secret_files
 section "Start: postgres, rabbitmq, webhook-mock (up --wait), migrations (run --rm)"
 # Fresh volumes, so the init scripts run with the files of this checkout.
 "${TEST[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-"${LOCAL[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+"${LOCAL[@]}" --profile demo --profile qa down -v --remove-orphans >/dev/null 2>&1 || true
+"${EGRESS[@]}" --profile demo --profile qa down -v --remove-orphans >/dev/null 2>&1 || true
 check "up -d --wait postgres rabbitmq webhook-mock" \
     "${TEST[@]}" up -d --wait --wait-timeout 180 postgres rabbitmq webhook-mock
 check "migrate: alembic upgrade head" "${TEST[@]}" run --rm --no-deps migrate
@@ -353,6 +415,15 @@ done
 expect "rendered definitions: tmpfs file 0600, no plaintext password" "600 10001 0" \
     "${TEST[@]}" exec -T rabbitmq sh -c 'printf "%s %s " "$(stat -c %a /run/rabbitmq-init/definitions.json)" "$(stat -c %u /run/rabbitmq-init/definitions.json)"; grep -c -F -f /run/secrets/amqp_password /run/rabbitmq-init/definitions.json || true'
 
+# Listening sockets of epmd (4369) and the Erlang distribution (25672), IPv4 and IPv6.
+rabbit_dist_listeners() {
+    "${TEST[@]}" exec -T rabbitmq awk \
+        '$4 == "0A" && ($2 ~ /:1111$/ || $2 ~ /:6448$/) { print $2 }' \
+        /proc/net/tcp /proc/net/tcp6 | sort | squash
+}
+expect "epmd and the Erlang distribution listen on loopback only (127.0.0.1, epmd also ::1)" \
+    "00000000000000000000000001000000:1111 0100007F:1111 0100007F:6448" rabbit_dist_listeners
+
 section "Containers: hardening and networks (OPS-03)"
 for service in postgres rabbitmq webhook-mock; do
     hardening "$service" "$("${TEST[@]}" ps -q "$service")"
@@ -365,17 +436,73 @@ expect "data and delivery networks are internal" "true true" \
     internal_flags "${PROJECT}_data" "${PROJECT}_delivery"
 expect "test stack: no egress network" "" docker network ls -q --filter "name=^${PROJECT}_egress\$"
 
-section "API port of the local stack: 127.0.0.1 only"
-check "start the api service with a stub server (--service-ports)" \
-    "${LOCAL[@]}" run -d --service-ports --no-deps --name "$PROJECT-api-stub" api \
-    python -m http.server 8000 --bind 0.0.0.0
-sleep 2
-expect "published as 127.0.0.1:$API_PORT only" "8000/tcp -> 127.0.0.1:$API_PORT" docker port "$PROJECT-api-stub"
-expect "reachable on loopback" "HTTP/1.0 200 OK" http_status_line "$API_PORT"
-hardening "api (runtime image)" "$PROJECT-api-stub"
-expect "api: on data and ingress networks" "${PROJECT}-local_data ${PROJECT}-local_ingress" networks_of "$PROJECT-api-stub"
-expect "local data network is internal, ingress is not (it publishes the port)" "true false" \
-    internal_flags "${PROJECT}-local_data" "${PROJECT}-local_ingress"
+section "Local stack: the API behind api-proxy, 127.0.0.1 only"
+note "payments.tools.health (PR for #46) and payments.worker.main are not on main yet, so the"
+note "api healthcheck cannot pass and the consumer cannot run: api and api-proxy are started"
+note "with --no-deps and checked through /health/*; the consumer is probed in one-off containers."
+check "local: up -d --wait postgres (init in one transaction, healthy after the last step)" \
+    "${LOCAL[@]}" up -d --wait --wait-timeout 120 postgres
+check "local: migrate" "${LOCAL[@]}" run --rm --no-deps migrate
+check "local: up -d --no-deps api (python -m payments.api)" "${LOCAL[@]}" up -d --no-deps api
+check "local: up -d --wait --no-deps api-proxy (healthy)" \
+    "${LOCAL[@]}" up -d --wait --wait-timeout 60 --no-deps api-proxy
+api_cid="$("${LOCAL[@]}" ps -q api)"
+proxy_cid="$("${LOCAL[@]}" ps -q api-proxy)"
+check "127.0.0.1:$API_PORT answers HTTP (api-proxy -> api)" wait_http "$API_PORT" /health/live
+expect "GET /health/live without X-API-Key: 401 (the key guards health too)" \
+    "HTTP/1.1 401 Unauthorized" http_status_line "$API_PORT" /health/live
+# With the key: a hardened one-off on the host network, the key file mounted read-only.
+ready_with_key() {
+    docker run --rm --network host --user "$APP_USER" --read-only --cap-drop ALL \
+        --security-opt no-new-privileges:true --memory 128m --pids-limit 32 \
+        --mount "type=bind,source=$PWD/.secrets/api_key,target=/run/secrets/api_key,readonly" \
+        "$RUNTIME_IMAGE" python -c '
+import sys, urllib.request
+key = open("/run/secrets/api_key").read().strip()
+request = urllib.request.Request(sys.argv[1], headers={"X-API-Key": key})
+with urllib.request.urlopen(request, timeout=5) as response:
+    print(response.status, response.read().decode())' "http://127.0.0.1:$API_PORT/health/ready"
+}
+expect "GET /health/ready with the key through 127.0.0.1:$API_PORT: database up, schema at head" \
+    '200 {"status":"ok"}' ready_with_key
+expect "api-proxy: publishes 127.0.0.1:$API_PORT only" "8000/tcp -> 127.0.0.1:$API_PORT" docker port "$proxy_cid"
+expect "api: publishes nothing itself" "" docker port "$api_cid"
+hardening "api" "$api_cid"
+hardening "api-proxy" "$proxy_cid"
+expect "api-proxy: no secrets" "" docker exec "$proxy_cid" sh -c 'ls /run/secrets 2>/dev/null || true'
+expect "api: on data and ingress networks" "${PROJECT}-local_data ${PROJECT}-local_ingress" networks_of "$api_cid"
+expect "api-proxy: on edge and ingress networks" "${PROJECT}-local_edge ${PROJECT}-local_ingress" networks_of "$proxy_cid"
+refused "api-proxy: cannot reach PostgreSQL (not on data)" 'bad address|timed out|unreachable|refused' \
+    docker exec "$proxy_cid" nc -z -w 2 postgres 5432
+expect "local postgres: healthy, default privileges of migrator in place" "1" \
+    "${LOCAL[@]}" exec -T postgres sh -c 'PGPASSWORD="$(cat /run/secrets/db_admin_password)" psql -X -q -At -h 127.0.0.1 -U payments_admin -d payments -c "SELECT count(*) FROM pg_default_acl d JOIN pg_roles r ON r.oid = d.defaclrole WHERE r.rolname = '"'"'migrator'"'"' AND d.defaclobjtype = '"'"'r'"'"'"'
+
+section "Egress: no route out except the consumer with EGRESS_INTERNAL=false ($EGRESS_TARGET)"
+expect "api: no route out, no external DNS" "$NO_ROUTE" egress_exec_py "$api_cid"
+for service in migrate consumer smoke qa; do
+    expect "$service (one-off, EGRESS_INTERNAL default): no route out, no external DNS" \
+        "$NO_ROUTE" egress_run LOCAL "$service"
+done
+expect "webhook-mock: no route out, no external DNS" "$NO_ROUTE" \
+    egress_exec_py "$("${TEST[@]}" ps -q webhook-mock)"
+for service in postgres rabbitmq; do
+    expect "$service: no route out, no external DNS" "$NO_ROUTE" \
+        egress_exec_sh "$("${TEST[@]}" ps -q "$service")"
+done
+expect "local postgres: no route out, no external DNS" "$NO_ROUTE" \
+    egress_exec_sh "$("${LOCAL[@]}" ps -q postgres)"
+expect "local networks: data, delivery, ingress and egress internal; edge not" \
+    "true true true true false" \
+    internal_flags "${PROJECT}-local_data" "${PROJECT}-local_delivery" "${PROJECT}-local_ingress" \
+    "${PROJECT}-local_egress" "${PROJECT}-local_edge"
+note "api-proxy is on edge, which is not internal (Docker publishes ports only from such a"
+note "network), so it has a route out; it holds no secrets, runs a fixed TCP relay to api:8000"
+note "and is on no network but ingress and edge."
+expect "EGRESS_INTERNAL=false: consumer (one-off) connects out and resolves public names" \
+    "connected resolves" egress_run EGRESS consumer
+expect "EGRESS_INTERNAL=false: api (one-off) still has no route out" "$NO_ROUTE" egress_run EGRESS api
+expect "EGRESS_INTERNAL=false: only egress is not internal" "false true" \
+    internal_flags "${PROJECT}-egress_egress" "${PROJECT}-egress_data"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [[ "$failed" == 0 ]]
