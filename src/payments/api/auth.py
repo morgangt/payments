@@ -44,12 +44,9 @@ class SecurityMiddleware:
         request_id = str(uuid7())
         token = request_id_var.set(request_id)
         started = False
-        completed = False
 
         async def send_with_headers(message: Message) -> None:
-            nonlocal started, completed
-            if message["type"] == "http.response.body" and not message.get("more_body", False):
-                completed = True
+            nonlocal started
             if message["type"] == "http.response.start":
                 started = True
                 headers = [
@@ -69,13 +66,16 @@ class SecurityMiddleware:
                 )
                 return
             await self.app(scope, receive, send_with_headers)
-        except Exception:  # last-resort boundary: never leak a traceback
+            if not started:
+                log.error("http.no_response")
+                await _send_problem(send_with_headers, 500, "internal_error")
+        except Exception:  # noqa: BLE001 - last-resort boundary, never leak a traceback
             log.error("http.unhandled_error", exc=True)  # noqa: TRY400
-            if completed:
-                return  # e.g. Starlette re-raises after its own 500 handler has answered
-            if started:
-                raise  # the server closes the connection; nothing safe can be sent now
-            await _send_problem(send_with_headers, 500, "internal_error")
+            # After a complete response (Starlette re-raises after its own 500 handler) there is
+            # nothing to do; after a partial one, returning makes the server drop the
+            # connection. Re-raising would let the server log the exception text.
+            if not started:
+                await _send_problem(send_with_headers, 500, "internal_error")
         finally:
             request_id_var.reset(token)
 
