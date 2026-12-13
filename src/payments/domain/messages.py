@@ -151,7 +151,9 @@ def parse_work_envelope(raw: bytes) -> WorkEnvelope:
         raise EnvelopeRejected(QuarantineReason.INVALID_ENVELOPE)
     if version != ENVELOPE_VERSION:
         raise EnvelopeRejected(QuarantineReason.UNSUPPORTED_VERSION)
-    model = _WORK_MODELS.get(data.get("kind"))  # type: ignore[arg-type]
+    kind = data.get("kind")
+    # A list or an object is unhashable: check the type before the lookup, not after.
+    model = _WORK_MODELS.get(kind) if isinstance(kind, str) else None
     if model is None:
         raise EnvelopeRejected(QuarantineReason.INVALID_ENVELOPE)
     try:

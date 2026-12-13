@@ -71,10 +71,6 @@ def _validate(message: IncomingMessage) -> WorkEnvelope:
     return envelope
 
 
-def _id_of(envelope: WorkEnvelope | None) -> UUID | None:
-    return None if envelope is None else UUID(envelope.message_id)
-
-
 def _reject(reason: QuarantineReason, digest: str) -> TaskOutcome:
     """The body or its properties cannot be trusted: quarantine without naming any id."""
     log.error("task.quarantined", reason=reason)
@@ -94,19 +90,25 @@ class ProcessTask:
 
     async def __call__(self, message: IncomingMessage) -> TaskOutcome:
         digest = body_sha256(message.body)
-        envelope: WorkEnvelope | None = None
         try:
             envelope = _validate(message)
-            return await self._handle(envelope, digest)
         except EnvelopeRejected as exc:
             return _reject(exc.reason, digest)
+        except Exception:  # noqa: BLE001
+            # A body that breaks validation itself is untrusted and has no id to count failures
+            # by; a retry would block the queue forever, so it is quarantined as malformed.
+            log.error("task.validation_error", exc=True)  # noqa: TRY400
+            return _reject(QuarantineReason.INVALID_ENVELOPE, digest)
+        message_id = UUID(envelope.message_id)
+        try:
+            return await self._handle(envelope, digest)
         except StorageUnavailable:
-            log.warning("task.storage_unavailable", message_id=_id_of(envelope))
-            return TaskOutcome.retry(_id_of(envelope))
+            log.warning("task.storage_unavailable", message_id=message_id)
+            return TaskOutcome.retry(message_id)
         except Exception:  # noqa: BLE001
             # Nothing was committed; the subscriber counts the failure and decides (§6.1).
-            log.error("task.handler_error", exc=True, message_id=_id_of(envelope))  # noqa: TRY400
-            return TaskOutcome.handler_error(digest, _id_of(envelope))
+            log.error("task.handler_error", exc=True, message_id=message_id)  # noqa: TRY400
+            return TaskOutcome.handler_error(digest, message_id)
 
     async def _handle(self, envelope: WorkEnvelope, digest: str) -> TaskOutcome:
         snapshot = await self._storage.load_task(UUID(envelope.message_id))

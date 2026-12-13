@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -13,6 +14,8 @@ from typing import Any
 from uuid import UUID, uuid7
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from payments.application import process_task as module
@@ -388,19 +391,86 @@ async def test_unexpected_error_is_a_handler_error(worker: Worker, stream: io.St
     assert "internal.example" not in stream.getvalue()
 
 
-async def test_error_before_the_envelope_is_known(
-    worker: Worker, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.case("MQ-04")
+@pytest.mark.parametrize(
+    "kind", [[], {}, ["payment.process"], {"payment.process": 1}, 1, 1.5, True, None]
+)
+async def test_non_string_kind_is_quarantined_by_hash(worker: Worker, kind: object) -> None:
+    body = canonical_bytes({**_valid_body(), "kind": kind})
+    outcome = await worker.handle(
+        IncomingMessage(body, None, None, "payment.process", "application/json")
+    )
+    assert_quarantined(outcome, QuarantineReason.INVALID_ENVELOPE, body, None)
+    assert worker.storage.loads == 0
+
+
+@pytest.mark.case("MQ-04")
+@pytest.mark.parametrize("body", [b'{"version":1,"kind":[]}', b'{"version":1,"kind":{}}'])
+async def test_minimal_forged_bodies_are_quarantined(worker: Worker, body: bytes) -> None:
+    outcome = await worker.handle(IncomingMessage(body, None, None, None, None))
+    assert_quarantined(outcome, QuarantineReason.INVALID_ENVELOPE, body, None)
+
+
+@pytest.mark.case("MQ-04", "MQ-10")
+async def test_validation_crash_is_quarantined_not_retried(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, stream: io.StringIO
 ) -> None:
+    """Defence in depth: a validator bug must not leave a poison message without a key."""
+
     def explode(_: bytes) -> PaymentProcessEnvelope:
         raise RecursionError
 
     monkeypatch.setattr(module, "parse_work_envelope", explode)
     row = worker.storage.add_payment()
     outcome = await worker.run(row)
-    assert outcome.disposition is Disposition.HANDLER_ERROR
-    assert outcome.message_id is None
-    assert outcome.quarantine is not None
-    assert outcome.quarantine.source_message_id is None
+    assert_quarantined(outcome, QuarantineReason.INVALID_ENVELOPE, message_for(row).body, None)
+    assert worker.storage.loads == 0
+    [entry] = [e for e in entries(stream) if e["action"] == "task.validation_error"]
+    assert (entry["level"], entry["error_type"]) == ("ERROR", "RecursionError")
+
+
+json_values = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.text(max_size=20),
+    lambda children: (
+        st.lists(children, max_size=3) | st.dictionaries(st.text(max_size=12), children, max_size=3)
+    ),
+    max_leaves=10,
+)
+envelope_like = st.fixed_dictionaries(
+    {},
+    optional={
+        "version": st.one_of(st.just(1), json_values),
+        "message_id": st.one_of(st.uuids().map(str), json_values),
+        "payment_id": st.one_of(st.uuids().map(str), json_values),
+        "kind": st.one_of(st.sampled_from(["payment.process", "webhook.send"]), json_values),
+        "attempt": st.one_of(st.integers(0, 4), json_values),
+        "event_id": st.one_of(st.uuids().map(str), json_values),
+    },
+)
+
+
+@pytest.mark.case("MQ-04")
+@given(st.one_of(json_values, envelope_like), st.booleans())
+def test_arbitrary_json_never_yields_an_unkeyed_handler_error(
+    value: object, with_properties: bool
+) -> None:
+    body = json.dumps(value).encode()
+    keys = value if isinstance(value, dict) else {}
+
+    def prop(name: str) -> str | None:
+        item = keys.get(name)
+        return item if with_properties and isinstance(item, str) else None
+
+    message = IncomingMessage(
+        body, prop("message_id"), prop("payment_id"), prop("kind"), "application/json"
+    )
+    outcome = asyncio.run(make_worker().handle(message))
+    assert not (outcome.disposition is Disposition.HANDLER_ERROR and outcome.message_id is None)
+    assert outcome.disposition in {Disposition.QUARANTINE, Disposition.ACK}
+    if outcome.message_id is None:
+        assert outcome.disposition is Disposition.QUARANTINE
+        assert outcome.quarantine is not None
+        assert outcome.quarantine.body_sha256 == sha(body)
 
 
 # --- outcomes -----------------------------------------------------------------------------
