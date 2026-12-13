@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from payments.domain.constants import FailureCode, PaymentStatus, WebhookStatus
@@ -78,6 +78,11 @@ class PaymentRepository(Protocol):
         ...
 
 
+# A technical failure is not a value: it can only be expressed by raising
+# GatewayUnavailableBeforeExecution, so the stage cannot mistake it for a business result.
+type GatewayOutcome = Literal[ProcessOutcome.SUCCEEDED, ProcessOutcome.DECLINED]
+
+
 @dataclass(frozen=True, slots=True)
 class GatewayRequest:
     """One ``payment.process`` attempt as seen by the gateway (spec §6.2).
@@ -95,7 +100,7 @@ class GatewayRequest:
 
 
 class PaymentGateway(Protocol):
-    async def charge(self, request: GatewayRequest) -> ProcessOutcome:
+    async def charge(self, request: GatewayRequest) -> GatewayOutcome:
         """Run the operation outside any transaction.
 
         Returns ``SUCCEEDED`` or ``DECLINED`` (a final business result). Raises

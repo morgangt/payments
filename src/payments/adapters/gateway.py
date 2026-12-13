@@ -26,7 +26,7 @@ import secrets
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from payments.application.ports import GatewayRequest
+from payments.application.ports import GatewayOutcome, GatewayRequest
 from payments.domain.constants import (
     GATEWAY_FAILURE_MODE,
     GATEWAY_MAX_DELAY_SECONDS,
@@ -50,13 +50,13 @@ _MAX_DELAY_MS: Final = round(GATEWAY_MAX_DELAY_SECONDS * _MS_PER_SECOND)
 DELAY_CHOICES: Final = _MAX_DELAY_MS - _MIN_DELAY_MS + 1
 # Distinct actions so a gateway refusal is never confused with broker or delivery trouble
 # (spec §7.3).
-_ACTIONS: Final = {
+_ACTIONS: Final[dict[GatewayOutcome, str]] = {
     ProcessOutcome.SUCCEEDED: "gateway.approved",
     ProcessOutcome.DECLINED: "gateway.declined",
 }
 
 
-def emulated_outcome(simulate_decline: bool, mode: GatewayFailureMode) -> ProcessOutcome:
+def emulated_outcome(simulate_decline: bool, mode: GatewayFailureMode) -> GatewayOutcome:
     """Pure decision: the stored draw and the mode, nothing else.
 
     Raises :class:`GatewayUnavailableBeforeExecution` for a negative draw in ``transient``.
@@ -95,7 +95,7 @@ class EmulatedGateway:
     def mode(self) -> GatewayFailureMode:
         return self._mode
 
-    async def charge(self, request: GatewayRequest) -> ProcessOutcome:
+    async def charge(self, request: GatewayRequest) -> GatewayOutcome:
         if not 1 <= request.attempt <= MAX_ATTEMPTS:
             raise ValueError("unexpected process attempt")
         delay = delay_seconds(self._randbelow)
