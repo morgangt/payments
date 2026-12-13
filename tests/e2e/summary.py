@@ -116,7 +116,10 @@ def sec10_part(summary: Summary, part: str) -> Iterator[None]:
     (``E2E_INTERNET=1``). The part is ``passed`` when the body completes and ``failed`` when
     anything escapes it (an assertion, a timeout, Ctrl-C); a part that did not run (deselected,
     left out by ``-k``, or its stand never came up) stays ``null``. Each part writes its own
-    field, so the section is there whichever of them ran.
+    field, so the section is there whichever of them ran. Only the body counts: a fixture that
+    fails in its teardown afterwards (removing the stand) leaves ``passed`` here, while pytest
+    reports the error. In qa mode (``E2E_API_URL``) SEC-10 is deselected, so the summary has
+    no ``sec10`` section at all.
     """
     if part not in SEC10_PARTS:
         raise ValueError(f"unknown SEC-10 part {part!r}")

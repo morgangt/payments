@@ -204,7 +204,7 @@ services:
       test: ["CMD", "python", "-m", "payments.tools.health", "worker"]
       interval: 10s
       timeout: 5s
-      start_period: 20s
+      start_period: 35s  # START_TIMEOUT_SECONDS (30 s) of the worker + one heartbeat (5 s)
       start_interval: 1s
       retries: 3
 

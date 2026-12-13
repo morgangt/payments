@@ -37,13 +37,18 @@
 # rejected no call for a bad signature (it records only calls with a valid signature, §7.1);
 # the QA reports exist in artifacts/; no value of .secrets*/ appears in artifacts/ or in the
 # log (QA-06 "без секретов"; read by a uid 10001 container without network, from read-only
-# mounts, and only the file names of hits are reported). The scan passes only if both targets
-# (ROOT/artifacts/ and LOG) exist and were read completely, every entry under .secrets*/ was
-# read as a usable value (see SCAN_SECRETS) and there was at least one: a scan that read
-# nothing has checked nothing. `--scan-secrets --container ROOT LOG` runs the same container
-# scan on ROOT; `--scan-secrets ROOT LOG` runs it with the host user's permissions, which after
-# bootstrap (.secrets*/ are 0700 of uid 10001) read no secret and so fail. Both exit 1 on a
-# hit or on any of the problems above. The webhook mock and the database are read
+# mounts, and only the file names of hits are reported). The scan passes only if it ran, both
+# targets (ROOT/artifacts/ and LOG) exist and were read completely, every entry under
+# .secrets*/ was read as a usable value and there was at least one: a scan that read nothing
+# has checked nothing. It does not run when ROOT contains ":" (docker run -v cannot mount it),
+# when the Dockerfile has no `ARG PYTHON_IMAGE` (the image it runs in) or when `docker run`
+# fails. A value is the whole file with trailing whitespace stripped, as the services read it:
+# a file of whitespace only is empty, and a non-empty line after the first one (also after an
+# empty first line) makes it multi-line; both fail, as does an entry that is not a regular
+# file (see SCAN_SECRETS). `--scan-secrets --container ROOT LOG` runs the same container scan
+# on ROOT; `--scan-secrets ROOT LOG` runs it with the host user's permissions, which after
+# bootstrap (.secrets*/ are 0755, the files in them 0600 of uid 10001) read no secret and so
+# fail. Both exit 1 on a hit or on any of the problems above. The webhook mock and the database are read
 # from inside their containers (python -m payments.tools.diag, python -m webhook_mock.cli): no
 # Python is needed on the host. Secrets are never printed, nor passed in an argument or the
 # environment of a process (the host's /proc/*/cmdline shows those).
