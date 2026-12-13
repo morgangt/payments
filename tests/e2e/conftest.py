@@ -13,7 +13,8 @@ OPS-03, OPS-04, OPS-05, OPS-06, OPS-08, OPS-10, SEC-10) need Docker and therefor
 **In the qa container** (§8.3, ``qa e2e`` against the running stack; ``E2E_API_URL`` is set by
 ``compose.test.yaml``): only the scenarios that need nothing but the running services (OPS-12,
 through the ``target`` fixture) are selected; the Docker-driving ones are deselected and
-reported, never skipped.
+reported once each, never skipped. ``E2E_INTERNET`` changes nothing there: the internet part of
+SEC-10 drives Docker too.
 
 ``session``: a fresh project ``e2e-<random>`` (or ``$E2E_PROJECT``) from ``compose.test.yaml``
 with ``IMAGE_TAG`` set to the project name. Its name is printed first. Secrets come from
@@ -72,10 +73,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             config.hook.pytest_deselected(items=online)
             items[:] = [item for item in items if item not in online]
     if os.environ.get("E2E_API_URL"):
+        # From what is still selected: an item deselected above must not be counted twice.
         host_only = [
-            item
-            for item in e2e_items
-            if HOST_ONLY_FIXTURES & set(getattr(item, "fixturenames", ()))
+            item for item in items if HOST_ONLY_FIXTURES & set(getattr(item, "fixturenames", ()))
         ]
         if host_only:
             config.hook.pytest_deselected(items=host_only)
@@ -84,12 +84,15 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 def pytest_report_header(config: pytest.Config) -> list[str]:
     lines = []
-    if os.environ.get("E2E_API_URL"):
+    in_qa = bool(os.environ.get("E2E_API_URL"))
+    if in_qa:
         lines.append(
             "e2e: against the running stack (E2E_API_URL); Docker-driving scenarios deselected"
         )
     if not e2e.internet_enabled():
-        lines.append(f"e2e: {INTERNET_MARKER} scenarios deselected (set {e2e.INTERNET_ENV}=1)")
+        # In the qa container the internet scenarios drive Docker too: the variable changes nothing.
+        hint = "" if in_qa else f" (set {e2e.INTERNET_ENV}=1)"
+        lines.append(f"e2e: {INTERNET_MARKER} scenarios deselected{hint}")
     return lines
 
 

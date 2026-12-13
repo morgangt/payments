@@ -1,17 +1,28 @@
 """The anonymised E2E summary in the run's artifacts (test plan §9.4, §9.7).
 
 ``$ARTIFACTS_DIR/e2e-summary.json`` (``artifacts/`` by default, next to ``cases.json``) holds
-what the scenarios measured: counts, durations and the p50/p95 latency of the load sanity run.
-It never holds payment or event IDs, keys, URLs or response bodies.
+what the scenarios measured: counts, durations, the p50/p95 latency of the load sanity run and
+the outcome of each SEC-10 part. It never holds payment or event IDs, keys, URLs or response
+bodies.
 
-qa checks the file before publishing it (``payments.tools.run_report.check_e2e_summary``) and
-fails the command on any problem. Scenario and field names are one or two ``/``-joined parts
-``[a-z][a-z0-9_]*`` of at most 32 characters, without a run of 4 digits or 8 hex characters.
-Values are ``null``, booleans, integers below 10^9, finite floats below 10^6 with at most three
-decimals, case IDs (``OPS-12``) or known status words (``succeeded``, ``succeeded/delivered``),
-lists of up to 100 of those, or objects of the same kind, three levels at most. Free text fails
-the run, so counts go in as objects keyed by status, never as a sentence, and durations are
-rounded.
+qa checks the file before publishing it (``payments.tools.run_report.check_e2e_summary``, whose
+docstring is the full rule set) and fails the command on any problem:
+
+* top level: only ``project`` (``e2e-<8 hex>[-<word>]`` or ``""``), ``mode`` (``qa`` or
+  ``host``), ``started_at`` and ``finished_at`` (ISO 8601), ``host`` (``cpus``, ``machine``) and
+  ``scenarios``;
+* scenario and field names: one or two ``/``-joined parts ``[a-z][a-z0-9_]*`` of at most 32
+  characters, with no run of 4 or more digits, no run of 8 or more hex characters and no URL or
+  host part (``http``, ``https``, ``www``, ``mailto``, ``com``, ``net``, ``org``, ``ru``,
+  ``io``, split on ``_`` and ``/``);
+* values: ``null``, booleans, integers below 10^9 in magnitude, finite floats below 10^6 with at
+  most three decimals, case IDs (``OPS-12``), or a status word of the service or a test outcome
+  (``succeeded``, ``not_ready``, ``passed``), alone or two joined by ``/``
+  (``succeeded/delivered``); lists of up to 100 such scalars, or objects of the same kind, three
+  levels at most.
+
+Free text fails the run, so counts go in as objects keyed by status, never as a sentence, and
+durations are rounded.
 """
 
 from __future__ import annotations
@@ -21,7 +32,8 @@ import math
 import os
 import platform
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -93,9 +105,25 @@ def unsettled_section(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {"settled": False, "states": api.state_counts(rows)}
 
 
-def sec10_section(*, internet: bool) -> dict[str, Any]:
-    """SEC-10: whether its internet part (public DNS, ``E2E_INTERNET=1``) was selected too."""
-    return {"case": "SEC-10", "sec10_internet": internet}
+SEC10_PARTS: Final = ("hermetic", "internet")
+
+
+@contextmanager
+def sec10_part(summary: Summary, part: str) -> Iterator[None]:
+    """Record how one SEC-10 part ended in the ``sec10`` section of the summary.
+
+    ``hermetic`` is the part without the internet, ``internet`` the public-DNS part
+    (``E2E_INTERNET=1``). The part is ``passed`` when the body completes and ``failed`` when
+    anything escapes it (an assertion, a timeout, Ctrl-C); a part that did not run (deselected,
+    left out by ``-k``, or its stand never came up) stays ``null``. Each part writes its own
+    field, so the section is there whichever of them ran.
+    """
+    if part not in SEC10_PARTS:
+        raise ValueError(f"unknown SEC-10 part {part!r}")
+    section = summary.scenario("sec10", {"case": "SEC-10"} | dict.fromkeys(SEC10_PARTS))
+    section[part] = "failed"  # until the body completes
+    yield
+    section[part] = "passed"
 
 
 class Summary:
@@ -112,6 +140,11 @@ class Summary:
 
     def record(self, name: str, values: Mapping[str, Any]) -> None:
         self.data["scenarios"][name] = dict(values)
+
+    def scenario(self, name: str, initial: Mapping[str, Any]) -> dict[str, Any]:
+        """The section ``name`` to fill in place, created from ``initial`` on first use."""
+        section: dict[str, Any] = self.data["scenarios"].setdefault(name, dict(initial))
+        return section
 
     def write(self) -> Path:
         self.data["finished_at"] = _now()
