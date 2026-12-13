@@ -1,26 +1,23 @@
 """``payments-api`` / ``python -m payments.api``: serve the API with uvicorn.
 
-Uvicorn runs with ``log_config=None`` (its own handlers would print plain text, spec §7.3),
+The settings, the logging and the secrets are read once, here; uvicorn gets the finished app.
+It runs with ``log_config=None`` (its own handlers would print plain text, spec §7.3),
 without the access log, the ``Server`` header and proxy header trust: the API sits directly
 behind the published port and does not believe client-supplied forwarding headers.
 """
 
 from __future__ import annotations
 
-from typing import Final
-
 import uvicorn
 
-from payments.api.asgi import load_settings
-
-FACTORY: Final = "payments.api.asgi:create"
+from payments.api.asgi import build_or_exit, load_settings
 
 
 def main() -> None:
     settings = load_settings()
+    app = build_or_exit(settings)
     uvicorn.run(
-        FACTORY,
-        factory=True,
+        app,
         host=settings.api_host,
         port=settings.api_port,
         log_config=None,

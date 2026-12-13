@@ -15,12 +15,13 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from uvicorn.importer import import_from_string
 
 from payments.api import __main__ as entry
 from payments.api import asgi
 from payments.api.auth import SecurityMiddleware
 from payments.db import session
-from payments.observability import JsonFormatter
+from payments.observability import JsonFormatter, configure_logging
 from payments.settings import ApiSettings, ConfigError
 from tests.integration.support import lifespan
 
@@ -198,18 +199,21 @@ def test_process_start_failure_is_json_without_traceback(
 
 
 @pytest.mark.usefixtures("restore_logging")
-def test_main_runs_uvicorn_without_its_log_config(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_runs_uvicorn_without_its_log_config(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: calls.append((a, kw)))
+    monkeypatch.setenv("SECRETS_DIR", str(secrets_dir))
     monkeypatch.setenv("API_HOST", "127.0.0.1")
     monkeypatch.setenv("API_PORT", "8123")
 
     entry.main()
 
     [(args, kwargs)] = calls
-    assert args == ("payments.api.asgi:create",)
+    [app] = args
+    assert isinstance(app, SecurityMiddleware)
     assert kwargs == {
-        "factory": True,
         "host": "127.0.0.1",
         "port": 8123,
         "log_config": None,
@@ -228,6 +232,49 @@ def test_default_bind_is_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (settings.api_host, settings.api_port) == ("127.0.0.1", 8000)
 
 
-def test_factory_path_is_importable() -> None:
-    module, _, name = entry.FACTORY.partition(":")
-    assert getattr(sys.modules[module], name) is asgi.create
+@pytest.mark.usefixtures("restore_logging")
+def test_main_reads_the_configuration_once(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded: list[ApiSettings] = []
+    configured: list[str] = []
+
+    class Counted(ApiSettings):
+        def model_post_init(self, context: Any, /) -> None:
+            loaded.append(self)
+
+    def configure(service: str, level: str = "INFO") -> None:
+        configured.append(level)
+        configure_logging(service, level)
+
+    def run(app: Any, **kwargs: Any) -> None:
+        # What uvicorn does before serving: a factory is imported and called.
+        if kwargs.get("factory"):
+            import_from_string(app)()
+
+    monkeypatch.setattr(asgi, "ApiSettings", Counted)
+    monkeypatch.setattr(asgi, "configure_logging", configure)
+    monkeypatch.setattr(uvicorn, "run", run)
+    monkeypatch.setenv("SECRETS_DIR", str(secrets_dir))
+    monkeypatch.setenv("LOG_LEVEL", "WARNING")
+
+    entry.main()
+
+    assert len(loaded) == 1
+    # JSON from the first line on, then the configured level: once each.
+    assert configured == ["INFO", "WARNING"]
+
+
+@pytest.mark.usefixtures("restore_logging")
+def test_main_exits_on_a_bad_secret_before_uvicorn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("uvicorn started"))
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+
+    with pytest.raises(SystemExit) as exc:
+        entry.main()
+
+    assert exc.value.code == 1
+    [line] = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["error_code"] == "ConfigError"
