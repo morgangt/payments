@@ -15,9 +15,10 @@ A critical module may not hide code from measurement: a coverage pragma anywhere
 the gate, and every line that coverage reports as excluded must be explained by one of
 coverage's built-in default exclusions in a place where it cannot hide a branch: a genuine
 ``if TYPE_CHECKING:`` block at module or class level, or a ``def``/``class`` whose whole body is
-``...``, neither right after a compound statement (see ``default_exclusions``). Coverage drops
-every arc that lands on an excluded line, so anything else (a custom pattern, ``...`` as the
-body of an ``if``, a block after a loop) could report 100% for a path that never ran.
+``...``, neither right after a compound statement, or a docstring with a line of only ``...``
+(see ``default_exclusions``). Coverage drops every arc that lands on an excluded line, so
+anything else (a custom pattern, ``...`` as the body of an ``if``, a block after a loop) could
+report 100% for a path that never ran.
 
 The critical set, modules the plan names but that do not exist yet, and the case IDs that
 must keep at least one test live in ``coverage-gate.toml``. Thresholds are fixed here on
@@ -176,29 +177,45 @@ def _bound_names(node: ast.AST) -> list[str]:
 
 
 _SETTERS: Final = frozenset({"setattr", "delattr"})
+# Built-ins that hand out a module namespace: what is done with it later cannot be followed.
+_NAMESPACES: Final = frozenset({"globals", "locals", "vars"})
+_MUTATORS: Final = frozenset({"update", "setdefault", "__setitem__", "__delitem__", "__ior__"})
 
 
 def _patches_flag(node: ast.AST) -> bool:
     """Whether ``node`` may rebind the flag behind the module's back.
 
-    That is a store to any ``*.TYPE_CHECKING`` attribute, ``setattr``/``delattr`` or a keyword
-    argument, dict key or subscript store with the literal name ``TYPE_CHECKING`` (as in
-    ``globals()["TYPE_CHECKING"] = True`` or ``vars().update(TYPE_CHECKING=True)``), and any
-    assignment into ``sys.modules`` (a substitute ``typing``).
+    That is a store to any ``*.TYPE_CHECKING`` attribute; ``setattr``/``delattr`` with the
+    literal name ``TYPE_CHECKING`` or with a computed name (``"TYPE_" + "CHECKING"``); a keyword
+    argument, dict key or subscript store with the literal name (as in
+    ``builtins.__dict__["TYPE_CHECKING"] = True``); any call of ``globals()``, ``locals()`` or
+    ``vars()``, whose namespace may be updated by any means later; and any change of
+    ``sys.modules`` (a substitute ``typing``): an assignment, ``|=``, or ``update``,
+    ``setdefault`` and the like.
+
+    Still out of reach: ``exec``/``eval``, ``importlib`` and aliases of a namespace obtained
+    otherwise (``d = typing.__dict__``). Such code only gets in on purpose; code review keeps
+    it out.
     """
     name: ast.expr | None = None
     match node:
-        case ast.Attribute(attr="TYPE_CHECKING", ctx=ast.Store() | ast.Del()):
+        case ast.Attribute(attr="TYPE_CHECKING" | "modules", ctx=ast.Store() | ast.Del()):
             return True
         case ast.Subscript(value=ast.Attribute(attr="modules"), ctx=ast.Store() | ast.Del()):
             return True
         case ast.Subscript(slice=name, ctx=ast.Store() | ast.Del()):
             pass
+        case ast.Call(func=ast.Name(id=func)) if func in _NAMESPACES:
+            return True
+        case ast.Call(func=ast.Attribute(value=ast.Attribute(attr="modules"), attr=method)):
+            return method in _MUTATORS
         case ast.Call(func=ast.Name(id=func) | ast.Attribute(attr=func), args=args, keywords=kw):
             if any(keyword.arg == "TYPE_CHECKING" for keyword in kw):
                 return True
             if func in _SETTERS and len(args) > 1:
                 name = args[1]
+                if not isinstance(name, ast.Constant):
+                    return True
         case ast.Dict(keys=keys):
             return any(_is_flag_name(key) for key in keys)
     return _is_flag_name(name)
@@ -302,9 +319,12 @@ def default_exclusions(source: str) -> frozenset[int]:
       ``typing.TYPE_CHECKING`` (see ``_trusted_flags``);
     * a ``def`` or ``class`` whose whole body is ``...`` (a stub), with decorators and signature,
       at module, class or function level;
+    * the docstring of a module, class or function: a line of it that is only ``...`` makes
+      coverage exclude the whole string, which is the first statement of its scope, so no
+      branch can land on it;
     * blank and comment-only lines, which the regexes' leading ``^\\s*`` drags in.
 
-    Both kinds must not follow a compound statement (``if``, loops, ``try``, ``with``,
+    The first two kinds must not follow a compound statement (``if``, loops, ``try``, ``with``,
     ``match``), whose exits would land on them. A ``...`` among other statements or as the body
     of ``if``/``for``/``while``/``else``/``except`` is never accepted: it would hide a branch.
     Raises ``SyntaxError`` for unparsable source.
@@ -321,6 +341,8 @@ def default_exclusions(source: str) -> frozenset[int]:
     for scope in ast.walk(tree):
         if not isinstance(scope, _STUB_SCOPES):
             continue
+        if scope.body and _is_docstring(scope.body[0]):
+            allowed.update(_span(scope.body[0]))
         for index, node in enumerate(scope.body):
             if index and isinstance(scope.body[index - 1], _COMPOUND):
                 continue
