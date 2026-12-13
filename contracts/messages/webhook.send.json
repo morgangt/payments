@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://payments.local/contracts/messages/webhook.send.json",
+  "title": "webhook.send",
+  "description": "Work task: deliver the signed event to the client webhook. Routed to payments.commands / payments.new.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "message_id",
+    "payment_id",
+    "kind",
+    "attempt",
+    "event_id"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "message_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "description": "outbox.id"
+    },
+    "payment_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "kind": {
+      "const": "webhook.send"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  },
+  "examples": [
+    {
+      "version": 1,
+      "message_id": "019b1a2c-3d51-7a1b-8c2d-3e4f5a6b7c8d",
+      "payment_id": "019b1a2c-3d4e-7f60-8a9b-0c1d2e3f4a5b",
+      "kind": "webhook.send",
+      "attempt": 1,
+      "event_id": "019b1a2c-4a1f-7c2d-9e8f-1a2b3c4d5e6f"
+    }
+  ]
+}

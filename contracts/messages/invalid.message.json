@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://payments.local/contracts/messages/invalid.message.json",
+  "title": "invalid.message",
+  "description": "Quarantine diagnostics. AMQP message_id is 'sha256:' + body_sha256; original bytes and headers are never copied.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "reason",
+    "body_sha256"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "reason": {
+      "enum": [
+        "invalid_envelope",
+        "unsupported_version",
+        "unknown_message",
+        "inconsistent_state",
+        "oversize",
+        "handler_error"
+      ]
+    },
+    "body_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "source_message_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  },
+  "examples": [
+    {
+      "version": 1,
+      "reason": "invalid_envelope",
+      "body_sha256": "bf82ebc2753ebe78bfce58e641dc416c7e8ba347641dbad9cea3f5c4d88237c9"
+    },
+    {
+      "version": 1,
+      "reason": "handler_error",
+      "body_sha256": "bf82ebc2753ebe78bfce58e641dc416c7e8ba347641dbad9cea3f5c4d88237c9",
+      "source_message_id": "019b1a2c-3d50-7a1b-8c2d-3e4f5a6b7c8d"
+    }
+  ]
+}
