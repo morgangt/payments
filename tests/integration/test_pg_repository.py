@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import replace
 from decimal import Decimal
@@ -14,7 +15,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from payments.application.ports import StorageUnavailable
+from payments.application.ports import StorageError, StorageUnavailable
 from payments.db import repo as repo_module
 from payments.db.models import SCHEMA_REVISION
 from payments.db.repo import OUTBOX_CHANNEL, PgPaymentRepository
@@ -47,7 +48,9 @@ def _engine(settings: ApiSettings) -> AsyncEngine:
     )
 
 
-def _assert_opaque(exc: pytest.ExceptionInfo[StorageUnavailable]) -> None:
+def _assert_opaque(
+    exc: pytest.ExceptionInfo[StorageUnavailable] | pytest.ExceptionInfo[StorageError],
+) -> None:
     # Nothing from the driver travels with the exception: no SQL, no parameters, no DSN.
     assert str(exc.value) == ""
     assert exc.value.__cause__ is None
@@ -97,7 +100,7 @@ async def test_failed_task_insert_rolls_back_the_payment(
     # The envelope names another message id: ck_payload_ids rejects the outbox row.
     broken = replace(payment, task_payload={**payment.task_payload, "message_id": str(uuid7())})
 
-    with pytest.raises(StorageUnavailable) as exc:
+    with pytest.raises(StorageError) as exc:
         await repo.create(broken)
 
     _assert_opaque(exc)
@@ -202,7 +205,7 @@ async def test_get_maps_a_finished_payment(repo: PgPaymentRepository, admin: Any
     ],
     ids=["currency", "amount", "request_hash", "idempotency_key", "description_length"],
 )
-async def test_rejected_row_is_unavailable_without_details(
+async def test_rejected_row_is_an_error_not_an_outage(
     repo: PgPaymentRepository,
     admin: Any,
     caplog: pytest.LogCaptureFixture,
@@ -210,14 +213,16 @@ async def test_rejected_row_is_unavailable_without_details(
 ) -> None:
     payment = new_payment(**changes)
 
-    with pytest.raises(StorageUnavailable) as exc:
+    with pytest.raises(StorageError) as exc:
         await repo.create(payment)
 
     _assert_opaque(exc)
     assert await outbox_rows(admin, payment.payment_id) == []
-    events = db_events(caplog.records)
-    assert events[-1]["component"] == "create"
-    assert events[-1]["error_code"] in {"integrity_violation", "db_error"}
+    [event] = db_events(caplog.records, "db.failed")
+    assert event["component"] == "create"
+    # A retry would fail the same way: CHECK (23514) or a too long value (22001).
+    assert event["error_code"] in {"IntegrityError:23514", "DataError:22001"}
+    assert db_events(caplog.records) == []
 
 
 async def test_unique_violation_other_than_the_key_is_not_a_replay(
@@ -227,11 +232,32 @@ async def test_unique_violation_other_than_the_key_is_not_a_replay(
     await repo.create(first)
     clash = new_payment(payment_id=first.payment_id)  # another key, the same primary key
 
-    with pytest.raises(StorageUnavailable) as exc:
+    with pytest.raises(StorageError) as exc:
         await repo.create(clash)
 
     _assert_opaque(exc)
-    assert db_events(caplog.records)[-1]["error_code"] == "integrity_violation"
+    assert db_events(caplog.records, "db.failed")[-1]["error_code"] == "IntegrityError:23505"
+
+
+async def test_missing_privilege_is_an_error_not_an_outage(
+    repo: PgPaymentRepository, admin: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    payment = new_payment()
+    await admin.execute(f"REVOKE INSERT ON outbox FROM {pg.API_ROLE}")
+    try:
+        with pytest.raises(StorageError) as exc:
+            await repo.create(payment)
+    finally:
+        await admin.execute(f"GRANT INSERT ON outbox TO {pg.API_ROLE}")
+
+    _assert_opaque(exc)
+    [record] = [r for r in caplog.records if r.getMessage() == "db.failed"]
+    assert record.levelno == logging.ERROR
+    assert record.fields == {  # type: ignore[attr-defined]
+        "component": "create",
+        "error_code": "ProgrammingError:42501",
+    }
+    assert await count_by_key(admin, payment.idempotency_key) == 0  # T1 rolled back
 
 
 @pytest.mark.case("IDE-08")
@@ -448,9 +474,13 @@ async def test_notify_after_commit_only_for_a_new_payment(
         assert await asyncio.wait_for(received.get(), 5) == OUTBOX_CHANNEL
 
         await repo.create(new_payment(payment.idempotency_key))  # lost race: nothing new
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(received.get(), 0.5)
+
         await repo.create(new_payment())
         assert await asyncio.wait_for(received.get(), 5) == OUTBOX_CHANNEL
-        assert received.empty()
+        with pytest.raises(TimeoutError):  # exactly one per new payment
+            await asyncio.wait_for(received.get(), 0.5)
     finally:
         await listener.close()
 

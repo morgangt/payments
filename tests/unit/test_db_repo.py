@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import uuid7
 
 import asyncpg  # type: ignore[import-untyped]
 import pytest
 from sqlalchemy import exc as sa_exc
 
-from payments.application.ports import StorageUnavailable
+from payments.application.ports import StorageError, StorageUnavailable
 from payments.db.repo import PgPaymentRepository, classify
+from payments.observability import JsonFormatter
 
 pytestmark = pytest.mark.unit
 
@@ -36,28 +38,53 @@ def _dbapi(kind: type[sa_exc.DBAPIError], sqlstate: str | None) -> sa_exc.DBAPIE
         (sa_exc.TimeoutError("QueuePool limit"), "pool_timeout"),
         (TimeoutError(), "client_timeout"),
         (_dbapi(sa_exc.OperationalError, "55P03"), "lock_timeout"),
-        (_dbapi(sa_exc.DBAPIError, "57014"), "statement_timeout"),
-        (_dbapi(sa_exc.IntegrityError, "23514"), "integrity_violation"),
-        (_dbapi(sa_exc.DBAPIError, "23505"), "integrity_violation"),
-        (asyncpg.exceptions.CheckViolationError("x"), "integrity_violation"),
         (asyncpg.exceptions.LockNotAvailableError("x"), "lock_timeout"),
+        (_dbapi(sa_exc.DBAPIError, "57014"), "statement_timeout"),
+        (_dbapi(sa_exc.DBAPIError, "40001"), "serialization_failure"),
+        (asyncpg.exceptions.DeadlockDetectedError("x"), "deadlock"),
         (_dbapi(sa_exc.OperationalError, "08006"), "connection_failed"),
-        (_dbapi(sa_exc.InterfaceError, None), "connection_failed"),
-        (ConnectionRefusedError(), "connection_failed"),
         (asyncpg.exceptions.ConnectionDoesNotExistError("x"), "connection_failed"),
-        (_dbapi(sa_exc.DataError, "22001"), "db_error"),
-        (asyncpg.exceptions.InvalidPasswordError("x"), "db_error"),
-        (sa_exc.NoResultFound(), "db_error"),
+        (asyncpg.exceptions.InterfaceError("connection is closed"), "connection_failed"),
+        (ConnectionRefusedError(), "connection_failed"),
+        (OSError("connect to 10.0.0.1:5432 failed for payments_api"), "connection_failed"),
+        (asyncpg.exceptions.TooManyConnectionsError("x"), "insufficient_resources"),
+        (_dbapi(sa_exc.OperationalError, "53100"), "insufficient_resources"),
+        (asyncpg.exceptions.AdminShutdownError("x"), "server_shutdown"),
+        (asyncpg.exceptions.CannotConnectNowError("x"), "server_shutdown"),
+        (asyncpg.exceptions.InvalidPasswordError("x"), "auth_failed"),
+        (asyncpg.exceptions.InvalidCatalogNameError("x"), "database_missing"),
     ],
 )
-def test_classify(error: BaseException, code: str) -> None:
-    assert classify(error) == code
+def test_transient_failures(error: BaseException, code: str) -> None:
+    assert classify(error) == (True, code)
 
 
-def test_invalidated_connection_is_a_connection_failure() -> None:
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (_dbapi(sa_exc.IntegrityError, "23514"), "IntegrityError:23514"),
+        (_dbapi(sa_exc.IntegrityError, "23505"), "IntegrityError:23505"),
+        (asyncpg.exceptions.CheckViolationError("x"), "CheckViolationError:23514"),
+        (_dbapi(sa_exc.ProgrammingError, "42501"), "ProgrammingError:42501"),
+        (_dbapi(sa_exc.ProgrammingError, "42P01"), "ProgrammingError:42P01"),
+        (_dbapi(sa_exc.ProgrammingError, "42703"), "ProgrammingError:42703"),
+        (_dbapi(sa_exc.DataError, "22001"), "DataError:22001"),
+        (_dbapi(sa_exc.InterfaceError, None), "InterfaceError"),
+        (_dbapi(sa_exc.DBAPIError, "XX000"), "DBAPIError:XX000"),
+        (sa_exc.NoResultFound(), "NoResultFound"),
+        (sa_exc.CompileError("x"), "CompileError"),
+        (sa_exc.ArgumentError("x"), "ArgumentError"),
+        (asyncpg.exceptions.InternalClientError("x"), "InternalClientError"),
+    ],
+)
+def test_failures_a_retry_cannot_fix(error: BaseException, code: str) -> None:
+    assert classify(error) == (False, code)
+
+
+def test_invalidated_connection_is_transient() -> None:
     error = _dbapi(sa_exc.DBAPIError, "XX000")
     error.connection_invalidated = True
-    assert classify(error) == "connection_failed"
+    assert classify(error) == (True, "connection_failed")
 
 
 class _Failing:
@@ -70,16 +97,22 @@ class _Failing:
         raise self.error
 
 
+def _opaque(exc: pytest.ExceptionInfo[Exception]) -> None:
+    assert str(exc.value) == ""
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__ is True
+
+
 @pytest.mark.parametrize(
     "error",
     [
-        _dbapi(sa_exc.IntegrityError, "23514"),
         _dbapi(sa_exc.OperationalError, "08006"),
+        _dbapi(sa_exc.DBAPIError, "57014"),
         OSError("connect to 10.0.0.1:5432 failed for payments_api"),
-        asyncpg.exceptions.InternalClientError("x"),
+        sa_exc.TimeoutError("QueuePool limit"),
     ],
 )
-async def test_errors_become_opaque_storage_unavailable(
+async def test_transient_failures_become_storage_unavailable(
     error: BaseException, caplog: pytest.LogCaptureFixture
 ) -> None:
     repo = PgPaymentRepository(_Failing(error))  # type: ignore[arg-type]
@@ -87,14 +120,46 @@ async def test_errors_become_opaque_storage_unavailable(
     with pytest.raises(StorageUnavailable) as exc:
         await repo.find_by_key("key-1")
 
-    assert str(exc.value) == ""
-    assert exc.value.__cause__ is None
-    assert exc.value.__suppress_context__ is True
+    _opaque(exc)
     [record] = [r for r in caplog.records if r.getMessage() == "db.unavailable"]
     fields: dict[str, Any] = record.fields  # type: ignore[attr-defined]
-    assert fields == {"component": "find_by_key", "error_code": classify(error)}
-    expected = logging.ERROR if fields["error_code"] == "integrity_violation" else logging.WARNING
-    assert record.levelno == expected
+    assert fields == {"component": "find_by_key", "error_code": classify(error)[1]}
+    assert record.levelno == logging.WARNING
+    assert "10.0.0.1" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _dbapi(sa_exc.IntegrityError, "23514"),
+        _dbapi(sa_exc.ProgrammingError, "42501"),
+        sa_exc.NoResultFound(),
+        asyncpg.exceptions.InternalClientError("x"),
+    ],
+)
+async def test_other_failures_become_opaque_storage_errors(
+    error: BaseException, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo = PgPaymentRepository(_Failing(error))  # type: ignore[arg-type]
+
+    with pytest.raises(StorageError) as exc:
+        await repo.get(uuid7())
+
+    _opaque(exc)
+    [record] = [r for r in caplog.records if r.getMessage() == "db.failed"]
+    fields: dict[str, Any] = record.fields  # type: ignore[attr-defined]
+    assert fields == {"component": "get", "error_code": classify(error)[1]}
+    assert record.levelno == logging.ERROR
+    # What reaches stdout: the error class and frames, never the driver message or SQL.
+    line = JsonFormatter("api").format(record)
+    assert "client-data" not in line
+    assert "INSERT" not in line
+    assert '"error_type":' in line
+
+
+async def test_ready_reports_a_permanent_failure_as_not_ready() -> None:
+    repo = PgPaymentRepository(_Failing(_dbapi(sa_exc.ProgrammingError, "42P01")))  # type: ignore[arg-type]
+    assert await repo.ready() is False
 
 
 @pytest.mark.parametrize("error", [ValueError("bug"), KeyError("bug")])

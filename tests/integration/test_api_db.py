@@ -46,11 +46,8 @@ async def _total(admin: Any) -> int:
     return count
 
 
-def _assert_unavailable(response: httpx.Response, server: pg.PgServer) -> None:
-    assert response.status_code == 503
-    assert response.headers["Retry-After"] == "2"
+def _assert_no_details(response: httpx.Response, server: pg.PgServer) -> None:
     assert response.headers["Content-Type"].startswith("application/problem+json")
-    assert response.json()["code"] == "service_unavailable"
     text = response.text + json.dumps(dict(response.headers))
     for leak in (
         "SELECT",
@@ -64,6 +61,21 @@ def _assert_unavailable(response: httpx.Response, server: pg.PgServer) -> None:
         server.passwords[pg.API_ROLE],
     ):
         assert leak not in text
+
+
+def _assert_unavailable(response: httpx.Response, server: pg.PgServer) -> None:
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "2"
+    assert response.json()["code"] == "service_unavailable"
+    _assert_no_details(response, server)
+
+
+def _assert_internal_error(response: httpx.Response, server: pg.PgServer) -> None:
+    # Not retryable: no Retry-After, no hint of what the database said (spec §3.5).
+    assert response.status_code == 500
+    assert "Retry-After" not in response.headers
+    assert response.json()["code"] == "internal_error"
+    _assert_no_details(response, server)
 
 
 @pytest.mark.case("API-01", "API-13", "IDE-01")
@@ -315,7 +327,7 @@ class _Tampering:
 @pytest.mark.parametrize(
     "changes", [{"currency": "GBP"}, {"request_hash": b"short"}], ids=["currency", "hash"]
 )
-async def test_check_violation_is_503_without_details(
+async def test_check_violation_is_500_without_details(
     repo: PgPaymentRepository, admin: Any, pg_server: pg.PgServer, changes: dict[str, Any]
 ) -> None:
     tampering = _Tampering(repo, **changes)
@@ -330,6 +342,23 @@ async def test_check_violation_is_503_without_details(
     ) as c:
         response = await post(c, key=key)
 
-    _assert_unavailable(response, pg_server)
+    _assert_internal_error(response, pg_server)
     assert "GBP" not in response.text
     assert await count_by_key(admin, key) == 0
+
+
+async def test_missing_privilege_is_500_not_a_retry_loop(
+    client: httpx.AsyncClient, admin: Any, pg_server: pg.PgServer
+) -> None:
+    key = new_key()
+    await admin.execute(f"REVOKE INSERT ON outbox FROM {pg.API_ROLE}")
+    try:
+        response = await post(client, key=key)
+    finally:
+        await admin.execute(f"GRANT INSERT ON outbox TO {pg.API_ROLE}")
+
+    _assert_internal_error(response, pg_server)
+    assert await count_by_key(admin, key) == 0
+    retry = await post(client, key=key)
+    assert retry.status_code == 202
+    assert retry.headers["Idempotency-Replayed"] == "false"

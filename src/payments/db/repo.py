@@ -10,9 +10,12 @@ waiting INSERT goes through and that transaction becomes the owner of the key.
 ``NOTIFY outbox_ready`` is sent after COMMIT (§5.3). A failed NOTIFY does not undo a durable
 payment: the Publisher's poll picks the row up anyway.
 
-Every database failure (no connection, pool exhausted, lock or statement timeout, a
-constraint violation) becomes :class:`StorageUnavailable`, i.e. a 503 with ``Retry-After``.
-The exception carries no text: SQL, parameters and the DSN never leave this module, and the
+Database failures are split in two (spec §3.5). A transient one (no connection, pool
+exhausted, lock or statement timeout, server shutting down, deadlock) becomes
+:class:`StorageUnavailable`: a 503 with ``Retry-After``, the client repeats with the same key.
+Anything a retry cannot fix (a constraint violation after validation, a missing privilege, a
+schema that does not match the code) becomes :class:`StorageError`: a 500, logged at ERROR.
+Neither exception carries text: SQL, parameters and the DSN never leave this module, and the
 log gets only a safe error code.
 """
 
@@ -30,7 +33,13 @@ from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from payments.application.ports import KeyMatch, NewPayment, PaymentRecord, StorageUnavailable
+from payments.application.ports import (
+    KeyMatch,
+    NewPayment,
+    PaymentRecord,
+    StorageError,
+    StorageUnavailable,
+)
 from payments.db.models import SCHEMA_REVISION, alembic_version, outbox, payments
 from payments.domain.constants import FailureCode, PaymentStatus, TaskKind, WebhookStatus
 from payments.observability import get_logger
@@ -41,9 +50,20 @@ OUTBOX_CHANNEL: Final = "outbox_ready"
 READY_TIMEOUT_SECONDS: Final = 1.0
 FIRST_ATTEMPT: Final = 1
 
-# SQLSTATE codes (PostgreSQL appendix A).
-LOCK_NOT_AVAILABLE: Final = "55P03"
-QUERY_CANCELED: Final = "57014"
+# Transient SQLSTATE codes and classes (PostgreSQL appendix A): waiting and retrying helps.
+_TRANSIENT_CODES: Final = {
+    "55P03": "lock_timeout",
+    "57014": "statement_timeout",
+    "40001": "serialization_failure",
+    "40P01": "deadlock",
+    "3D000": "database_missing",  # a deployment outage, also seen by /health/ready
+}
+_TRANSIENT_PREFIXES: Final = (
+    ("08", "connection_failed"),
+    ("53", "insufficient_resources"),
+    ("57P0", "server_shutdown"),
+    ("28", "auth_failed"),  # a deployment outage, also seen by /health/ready
+)
 
 _DB_ERRORS: Final = (
     sa_exc.SQLAlchemyError,
@@ -91,29 +111,37 @@ def _sqlstate(error: BaseException) -> str | None:
     return None
 
 
-def classify(error: BaseException) -> str:
-    """Safe, enumerable code of a database failure for the log (spec §7.3)."""
+def _transient(error: BaseException) -> str | None:
     if isinstance(error, sa_exc.TimeoutError):
         return "pool_timeout"
     if isinstance(error, TimeoutError):
         return "client_timeout"
     code = _sqlstate(error)
-    if code == LOCK_NOT_AVAILABLE:
-        return "lock_timeout"
-    if code == QUERY_CANCELED:
-        return "statement_timeout"
-    if isinstance(error, sa_exc.IntegrityError) or (code or "").startswith("23"):
-        return "integrity_violation"
-    if (
-        (code or "").startswith("08")
-        or isinstance(
-            error,
-            sa_exc.OperationalError | sa_exc.InterfaceError | asyncpg.InterfaceError | OSError,
-        )
-        or getattr(error, "connection_invalidated", False)
+    if code is not None:
+        if code in _TRANSIENT_CODES:
+            return _TRANSIENT_CODES[code]
+        for prefix, name in _TRANSIENT_PREFIXES:
+            if code.startswith(prefix):
+                return name
+    if isinstance(error, OSError | asyncpg.InterfaceError) or getattr(
+        error, "connection_invalidated", False
     ):
         return "connection_failed"
-    return "db_error"
+    return None
+
+
+def classify(error: BaseException) -> tuple[bool, str]:
+    """``(transient, code)`` of a database failure; the code is safe for the log (§7.3).
+
+    A non-transient code is the exception class and, if any, its SQLSTATE, for example
+    ``IntegrityError:23514`` or ``ProgrammingError:42501``.
+    """
+    transient = _transient(error)
+    if transient is not None:
+        return True, transient
+    name = type(error).__name__
+    code = _sqlstate(error)
+    return False, name if code is None else f"{name}:{code}"
 
 
 def _key_match(row: sa.Row[Any]) -> KeyMatch:
@@ -161,12 +189,14 @@ class PgPaymentRepository:
         try:
             yield
         except _DB_ERRORS as error:
-            code = classify(error)
-            # A constraint violation after validation is a bug, not an outage: log it loudly.
-            report = log.error if code == "integrity_violation" else log.warning
-            report("db.unavailable", component=operation, error_code=code)
+            transient, code = classify(error)
             # No chained text: the driver message may quote SQL or a key value.
-            raise StorageUnavailable from None
+            if transient:
+                log.warning("db.unavailable", component=operation, error_code=code)
+                raise StorageUnavailable from None
+            # Type and frames only (never the message): enough to find the bug.
+            log.error("db.failed", exc=True, component=operation, error_code=code)  # noqa: TRY400
+            raise StorageError from None
 
     async def find_by_key(self, idempotency_key: str) -> KeyMatch | None:
         async with self._guard("find_by_key"), self._engine.connect() as conn:
@@ -189,14 +219,18 @@ class PgPaymentRepository:
 
     async def ready(self) -> bool:
         """Database answers within the bound and ``alembic_version`` holds our revision."""
-        async with (
-            self._guard("ready"),
-            asyncio.timeout(self._ready_timeout),
-            self._engine.connect() as conn,
-        ):
-            revisions = list(
-                (await conn.execute(sa.select(alembic_version.c.version_num))).scalars()
-            )
+        try:
+            async with (
+                self._guard("ready"),
+                asyncio.timeout(self._ready_timeout),
+                self._engine.connect() as conn,
+            ):
+                revisions = list(
+                    (await conn.execute(sa.select(alembic_version.c.version_num))).scalars()
+                )
+        except StorageError:
+            # No readable alembic_version: the migration state does not fit (→ 503, §3.5).
+            return False
         if revisions == [SCHEMA_REVISION]:
             return True
         fields: dict[str, Any] = {"count": len(revisions)}
@@ -237,7 +271,7 @@ class PgPaymentRepository:
         if row is None:
             # The key was committed by a concurrent T1 after our lookup. Under READ COMMITTED
             # this new statement gets a new snapshot and sees it; rows are never deleted, so
-            # ``one()`` holds (and would surface as a 503 if it ever did not).
+            # ``one()`` holds (NoResultFound would be a 500: a bug, not an outage).
             winner = (await conn.execute(self._by_key(payment.idempotency_key))).one()
             return False, _key_match(winner)
         await conn.execute(
@@ -263,4 +297,4 @@ class PgPaymentRepository:
             async with conn.begin():
                 await conn.execute(_NOTIFY)
         except _DB_ERRORS as error:
-            log.warning("outbox.notify_failed", error_code=classify(error))
+            log.warning("outbox.notify_failed", error_code=classify(error)[1])

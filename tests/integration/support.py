@@ -190,11 +190,10 @@ async def wait_for_lock_waiters(conn: Any, count: int, deadline_seconds: float =
         await asyncio.sleep(0.02)
 
 
-def db_events(records: list[Any]) -> list[dict[str, Any]]:
-    """Structured fields of ``db.unavailable`` log records captured by ``caplog``."""
+def db_events(records: list[Any], action: str = "db.unavailable") -> list[dict[str, Any]]:
+    """Structured fields of ``action`` log records captured by ``caplog``."""
     return [
         dict(record.fields)
         for record in records
-        if record.getMessage() == "db.unavailable"
-        and isinstance(getattr(record, "fields", None), dict)
+        if record.getMessage() == action and isinstance(getattr(record, "fields", None), dict)
     ]
