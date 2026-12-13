@@ -1,0 +1,506 @@
+"""README.md for the reviewer (spec §10; implementation plan 7.1, 7.5).
+
+``tools/clean_clone_check.sh`` runs the blocks marked ``<!-- clean-clone -->`` literally on a
+fresh clone. These tests keep that contract honest without Docker: the marked blocks are found
+the same way by Python and by the script, every ``docker compose`` call names compose files,
+profiles, services, ``qa`` commands and Python modules that exist, every repository path
+exists, and a marked block uses only variables and functions defined before it. The Python
+signature check shown in the README is executed against Appendix B.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from payments.tools import cases_report
+from payments.tools.qa import COMMANDS as QA_COMMANDS
+from tests.vectors import APPENDIX_B
+
+pytestmark = pytest.mark.unit
+
+ROOT = Path(__file__).resolve().parents[2]
+README = ROOT / "README.md"
+SCRIPT = ROOT / "tools" / "clean_clone_check.sh"
+MATRIX = ROOT / "tests" / "matrix.json"
+MARKERS = {"<!-- clean-clone -->": "strict", "<!-- clean-clone: keep-going -->": "keep-going"}
+# Variables the script (or the shell) provides to the blocks.
+PROVIDED = frozenset({"HOME", "PATH", "PWD", "RANDOM", "COMPOSE_PROJECT_NAME", "IMAGE_TAG"})
+# docker compose options that take a value, global and per command.
+VALUE_OPTIONS = frozenset(
+    {"-f", "--file", "-p", "--project-name", "--profile", "--entrypoint", "--tail", "--since"}
+    | {"--format", "-e", "--env", "-u", "--user", "-w", "--workdir", "--timeout", "-t"}
+)
+REPO_PATH = re.compile(
+    r"(?<![\w/.~-])((?:tools|src|contracts|docs|mock|migrations)/[\w./-]*[\w/]"
+    r"|compose(?:\.[\w-]+)?\.yaml)(?![\w/.-])"
+)
+
+
+@dataclass(frozen=True)
+class Block:
+    mode: str  # strict, keep-going or "" for an unmarked block
+    line: int  # 1-based line of the opening fence
+    lines: tuple[str, ...]
+
+
+def bash_blocks(text: str) -> list[Block]:
+    """Every ```bash block, with the clean-clone marker of the line right before it."""
+    blocks: list[Block] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        if lines[index].strip() == "```bash":
+            indent = lines[index][: len(lines[index]) - len(lines[index].lstrip())]
+            previous = lines[index - 1] if index else ""
+            body: list[str] = []
+            end = index + 1
+            while lines[end].strip() != "```":
+                body.append(lines[end].removeprefix(indent))
+                end += 1
+            blocks.append(Block(MARKERS.get(previous, ""), index + 1, tuple(body)))
+            index = end
+        index += 1
+    return blocks
+
+
+def marked() -> list[Block]:
+    return [block for block in bash_blocks(README.read_text(encoding="utf-8")) if block.mode]
+
+
+def logical_lines(block: Block) -> Iterator[str]:
+    """Lines with continuations joined; heredoc bodies (Python fed to a container) skipped."""
+    pending = ""
+    heredoc: str | None = None
+    for raw in block.lines:
+        if heredoc is not None:
+            if raw.strip() == heredoc:
+                heredoc = None
+            continue
+        line = pending + raw
+        if line.endswith("\\"):
+            pending = line[:-1]
+            continue
+        if not _balanced(re.sub(r"<<'\w+'", "", line)):  # a quoted string goes on
+            pending = line + "\n"
+            continue
+        pending = ""
+        found = re.search(r"<<'(\w+)'", line)
+        if found:
+            heredoc = found.group(1)
+        yield line
+    if pending:
+        yield pending
+
+
+def _balanced(text: str) -> bool:
+    """Whether every quote and ``$(`` of a bash line is closed (enough of bash for README)."""
+    stack: list[str] = []  # "'", '"' or "(" for a command substitution
+    index = 0
+    while index < len(text):
+        char = text[index]
+        top = stack[-1] if stack else ""
+        if top == "'":
+            if char == "'":
+                stack.pop()
+        elif char == "\\":
+            index += 1
+        elif top == '"' and char == '"':
+            stack.pop()
+        elif char == "$" and text[index + 1 : index + 2] == "(":
+            stack.append("(")
+            index += 1
+        elif top == "(" and char == ")":
+            stack.pop()
+        elif top != '"' and char in "'\"":
+            stack.append(char)
+        index += 1
+    return not stack
+
+
+def _command_end(text: str) -> int:
+    """Index where the simple command at the start of ``text`` ends: an unquoted ``|``, ``;``,
+    ``&`` or a ``)`` closing the enclosing substitution, or a comment."""
+    quote = ""
+    depth = 0
+    for index, char in enumerate(text):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return index
+            depth -= 1
+        elif char in "|;&" or (char == "#" and (index == 0 or text[index - 1].isspace())):
+            return index
+    return len(text)
+
+
+def compose_calls(line: str) -> Iterator[list[str]]:
+    """Each ``docker compose ...`` in a line, also inside ``$(...)``, as shell words."""
+    for match in re.finditer(r"docker compose\b", line):
+        rest = line[match.end() :]
+        yield shlex.split(rest[: _command_end(rest)])
+
+
+def _load_compose(files: list[str]) -> dict[str, Any]:
+    services: dict[str, Any] = {}
+    for name in files:
+        data = yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
+        for service, spec in (data.get("services") or {}).items():
+            services.setdefault(service, {}).update(spec or {})
+    return services
+
+
+def check_compose_call(words: list[str]) -> list[str]:
+    """Problems of one ``docker compose`` call; an empty list when it is sound."""
+    problems: list[str] = []
+    files: list[str] = []
+    profiles: list[str] = []
+    index = 0
+    while index < len(words) and words[index].startswith("-"):
+        option = words[index]
+        if option in VALUE_OPTIONS:
+            index += 1
+            if option in {"-f", "--file"}:
+                files.append(words[index])
+            if option == "--profile":
+                profiles.append(words[index])
+        index += 1
+    if index == len(words):
+        return [f"no command in docker compose {' '.join(words)}"]
+    problems += [f"missing compose file {name}" for name in files if not (ROOT / name).is_file()]
+    if problems:
+        return problems
+    services = _load_compose(files or ["compose.yaml"])
+    known_profiles = {p for spec in services.values() for p in spec.get("profiles", [])}
+    problems += [f"unknown profile {p}" for p in profiles if p not in known_profiles]
+    command, args = words[index], words[index + 1 :]
+    positional: list[str] = []
+    entrypoint = None
+    skip = False
+    for position, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg.startswith("-"):
+            if arg in VALUE_OPTIONS:
+                skip = True
+                if arg == "--entrypoint":
+                    entrypoint = args[position + 1]
+            continue
+        positional = args[position:]
+        break
+    if command in {"run", "exec"}:
+        if not positional or positional[0] not in services:
+            problems.append(f"{command}: unknown service {positional[:1]}")
+            return problems
+        service, rest = positional[0], positional[1:]
+        if service == "qa" and entrypoint is None and (not rest or rest[0] not in QA_COMMANDS):
+            problems.append(f"qa: unknown command {rest[:1]}")
+        if len(rest) >= 3 and rest[0] == "python" and rest[1] == "-m":
+            module = rest[2].replace(".", "/")
+            if not any(
+                (ROOT / base / f"{module}{suffix}").exists()
+                for base in ("src", "mock")
+                for suffix in (".py", "/__main__.py")
+            ):
+                problems.append(f"no module {rest[2]}")
+    elif command in {"up", "logs", "build", "stop", "start", "restart"}:
+        problems += [f"{command}: unknown service {s}" for s in positional if s not in services]
+    elif command not in {"down", "ps", "config"}:
+        problems.append(f"unexpected docker compose command {command}")
+    return problems
+
+
+def repo_paths(line: str) -> Iterator[str]:
+    """Repository paths a command names (``tools/...``, ``compose.test.yaml``, ...)."""
+    code = line.split(" # ", 1)[0]
+    yield from REPO_PATH.findall(code)
+
+
+# --- the marked blocks ---------------------------------------------------------------------
+
+
+def test_readme_marks_the_reviewer_path_for_the_clean_clone_check() -> None:
+    blocks = marked()
+    assert blocks, "no clean-clone block"
+    text = "\n".join(line for block in blocks for line in block.lines)
+    # Bootstrap and start, the API key, a payment with its ID, and the QA run with reports.
+    for needle in (
+        "compose.bootstrap.yaml run --build --rm bootstrap",
+        "--profile demo up --build -d --wait",
+        "run --rm --no-deps smoke",
+        "/run/secrets/api_key",
+        "PAYMENT_ID=",
+        "qa check",
+        "qa coverage-gate",
+        "down -v --remove-orphans",
+    ):
+        assert needle in text, needle
+    assert blocks[-1].mode == "keep-going", "the QA run comes last and does not stop on a failure"
+    assert all(block.mode == "strict" for block in blocks[:-1])
+
+
+def test_script_extracts_the_same_blocks() -> None:
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--print-blocks", str(README)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    expected: list[str] = []
+    for number, block in enumerate(marked(), start=1):
+        expected.append(f"cc_block {number} {block.mode} {block.line}")
+        expected.extend(block.lines)
+        expected.append("cc_block_end")
+    assert result.stdout.splitlines() == expected
+
+
+@pytest.mark.parametrize("block", marked(), ids=lambda block: f"line{block.line}")
+def test_marked_block_references_only_what_exists(block: Block) -> None:
+    problems: list[str] = []
+    for line in logical_lines(block):
+        for call in compose_calls(line):
+            problems += check_compose_call(call)
+        problems += [f"missing path {p}" for p in repo_paths(line) if not (ROOT / p).exists()]
+    assert problems == []
+
+
+def test_marked_blocks_use_only_what_is_defined_before() -> None:
+    """The script runs them in one bash with ``set -u``: an unset name is a failure."""
+    defined = set(PROVIDED)
+    functions: set[str] = set()
+    problems: list[str] = []
+    for block in marked():
+        for line in logical_lines(block):
+            code = re.sub(r"'[^']*'", "''", line.split(" # ", 1)[0])
+            for match in re.finditer(r"\$\{?([A-Za-z_]\w*)(:-)?", code):
+                name, default = match.group(1), match.group(2)
+                if name not in defined and not default:
+                    problems.append(f"README.md block at {block.line}: ${name} is not set")
+            first = code.split()[0] if code.split() else ""
+            problems += [
+                f"README.md block at {block.line}: {name} is not defined"
+                for name in re.findall(r"(?:^|\$\(|\|\s*)(api)\b(?!\(\))", code)
+                if name not in functions
+            ]
+            for match in re.finditer(r"(?:^|export )([A-Za-z_]\w*)=", code):
+                defined.add(match.group(1))
+            for match in re.finditer(r"^for ([A-Za-z_]\w*) in", code):
+                defined.add(match.group(1))
+            if re.match(r"^\w+\(\) \{", code):
+                functions.add(first.removesuffix("()"))
+    assert problems == []
+
+
+def test_every_bash_block_names_existing_files_and_services() -> None:
+    problems: list[str] = []
+    for block in bash_blocks(README.read_text(encoding="utf-8")):
+        for line in logical_lines(block):
+            for call in compose_calls(line):
+                problems += [f"line {block.line}: {p}" for p in check_compose_call(call)]
+            problems += [
+                f"line {block.line}: missing {p}"
+                for p in repo_paths(line)
+                if not (ROOT / p).exists()
+            ]
+    assert problems == []
+
+
+def test_tier_line_is_marked_for_the_final_update() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert re.search(r"<!-- tier: .+ -->\n\*\*Достигнутый тир: ", text)
+
+
+# --- the parsers themselves ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("words", "problem"),
+    [
+        (["-f", "compose.nope.yaml", "up"], "missing compose file"),
+        (["--profile", "nope", "up"], "unknown profile"),
+        (["exec", "-T", "nope", "cat"], "unknown service"),
+        (["-f", "compose.test.yaml", "run", "--rm", "qa", "lint"], "qa: unknown command"),
+        (["exec", "consumer", "python", "-m", "payments.tools.nope"], "no module"),
+        (["up", "-d", "nope"], "unknown service"),
+        (["frobnicate"], "unexpected docker compose command"),
+        (["--profile", "demo"], "no command"),
+    ],
+)
+def test_compose_check_finds_problems(words: list[str], problem: str) -> None:
+    assert any(problem in found for found in check_compose_call(words))
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["--profile", "demo", "up", "--build", "-d", "--wait"],
+        ["-f", "compose.test.yaml", "run", "--rm", "--no-deps", "qa", "coverage-gate"],
+        ["-p", "x", "-f", "compose.test.yaml", "up", "-d", "--wait", "api", "consumer"],
+        ["exec", "consumer", "python", "-m", "payments.tools.diag", "--payment", "x"],
+        ["exec", "webhook-mock", "python", "-m", "webhook_mock.cli", "stats"],
+        ["-f", "compose.test.yaml", "run", "--rm", "--entrypoint", "find", "qa", "/app"],
+        ["logs", "--tail", "100", "consumer"],
+        ["ps", "-a", "--format", "table {{.Service}}"],
+    ],
+)
+def test_compose_check_accepts_sound_calls(words: list[str]) -> None:
+    assert check_compose_call(words) == []
+
+
+def test_compose_calls_inside_command_substitution() -> None:
+    line = 'KEY="$(docker compose exec -T api cat /run/secrets/api_key)"; docker compose ps'
+    assert list(compose_calls(line)) == [
+        ["exec", "-T", "api", "cat", "/run/secrets/api_key"],
+        ["ps"],
+    ]
+
+
+def test_logical_lines_join_continuations_and_skip_heredocs() -> None:
+    block = Block("strict", 1, ("a \\", "  b", "x <<'PY'", "import os", "PY", "c"))
+    assert list(logical_lines(block)) == ["a   b", "x <<'PY'", "c"]
+
+
+def test_indented_blocks_and_markers_are_found() -> None:
+    text = (
+        "<!-- clean-clone -->\n```bash\necho 1\n```\n\n1. step\n\n   ```bash\n   echo 2\n   ```\n"
+    )
+    assert bash_blocks(text) == [Block("strict", 2, ("echo 1",)), Block("", 8, ("echo 2",))]
+
+
+# --- the script refuses a broken README ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("<!-- clean-clone -->\n```sh\nls\n```\n", "must be followed by a ```bash fence"),
+        ("<!-- clean-clone -->\n\n```bash\nls\n```\n", "must be followed by a ```bash fence"),
+        ("<!-- clean-clone -->\n```bash\nls\n", "unterminated"),
+        ("<!-- clean-clone: later -->\n```bash\nls\n```\n", "unknown clean-clone marker"),
+        ("```bash\nls\n```\n", "no clean-clone block"),
+        ("text\n<!-- clean-clone -->\n", "marker at the end"),
+    ],
+)
+def test_print_blocks_refuses_a_broken_readme(tmp_path: Path, text: str, message: str) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text(text, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--print-blocks", str(readme)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 2
+    assert message in result.stderr
+
+
+# --- the signature snippet -----------------------------------------------------------------
+
+
+def _python_snippet() -> str:
+    text = README.read_text(encoding="utf-8")
+    snippets = re.findall(r"^( *)```python\n(.*?)^\1```", text, flags=re.MULTILINE | re.DOTALL)
+    verifiers = [
+        "\n".join(line.removeprefix(indent) for line in body.splitlines())
+        for indent, body in snippets
+        if "def verify(" in body
+    ]
+    assert len(verifiers) == 1
+    return verifiers[0]
+
+
+def test_readme_signature_snippet_accepts_appendix_b(monkeypatch: pytest.MonkeyPatch) -> None:
+    b2 = APPENDIX_B["b2"]
+    namespace: dict[str, Any] = {}
+    exec(compile(_python_snippet(), "README.md", "exec"), namespace)  # noqa: S102 - our own README
+    verify = namespace["verify"]
+    monkeypatch.setattr(namespace["time"], "time", lambda: float(b2["timestamp"]))
+    body = b2["body"].encode()
+    event_id = b2["event"]["event_id"]
+    args = (b2["secret"], body, str(b2["timestamp"]), b2["signature"], event_id)
+    assert verify(*args) is True
+    assert verify(b2["secret"], body + b"\n", *args[2:]) is False
+    assert verify(b2["secret"], body, str(b2["timestamp"] + 1), *args[3:]) is False
+    assert verify(b2["secret"], body, str(b2["timestamp"]), b2["signature"], "other") is False
+    monkeypatch.setattr(namespace["time"], "time", lambda: float(b2["timestamp"] + 301))
+    assert verify(*args) is False
+
+
+# --- QA-06 in the case report --------------------------------------------------------------
+
+
+def _record(directory: Path, outcome: str, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT), "--record-result", str(directory), outcome],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env={"PATH": os.environ["PATH"], **env},
+    )
+
+
+@pytest.mark.parametrize(("outcome", "status"), [("passed", "pass"), ("failed", "fail")])
+def test_verdict_becomes_a_qa06_result_of_the_run(
+    tmp_path: Path, outcome: str, status: str
+) -> None:
+    run = {"run_id": "20261213T150000Z-1a2b", "commit": None}
+    (tmp_path / "qa-run.json").write_text(json.dumps(run, indent=2), encoding="utf-8")
+    result = _record(tmp_path, outcome)
+    assert result.returncode == 0, result.stderr
+    run_id, results = cases_report.load_results(tmp_path / "cases", "20261213T150000Z-1a2b")
+    assert run_id == "20261213T150000Z-1a2b"
+    matrix = cases_report.parse_matrix(json.loads(MATRIX.read_text(encoding="utf-8")))
+    report = cases_report.build_report(matrix, results)
+    row = next(row for row in report["cases"] if row["id"] == "QA-06")
+    assert row["status"] == status
+    assert row["tests"] == [
+        {"nodeid": "tools/clean_clone_check.sh::readme_on_a_clean_clone", "outcome": outcome}
+    ]
+
+
+def test_qa_run_id_from_the_environment_wins(tmp_path: Path) -> None:
+    (tmp_path / "qa-run.json").write_text('{"run_id": "other"}', encoding="utf-8")
+    assert _record(tmp_path, "passed", QA_RUN_ID="ci-42").returncode == 0
+    run_id, _ = cases_report.load_results(tmp_path / "cases", "ci-42")
+    assert run_id == "ci-42"
+
+
+def test_without_a_run_the_result_is_local(tmp_path: Path) -> None:
+    assert _record(tmp_path, "passed").returncode == 0
+    run_id, results = cases_report.load_results(tmp_path / "cases")
+    assert run_id == cases_report.DEFAULT_RUN_ID
+    assert [result.cases for result in results.values()] == [frozenset({"QA-06"})]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "env"),
+    [("skipped", {}), ("passed", {"QA_RUN_ID": "bad id/../x"})],
+)
+def test_record_refuses_bad_input(tmp_path: Path, outcome: str, env: dict[str, str]) -> None:
+    assert _record(tmp_path, outcome, **env).returncode == 2
+    assert not (tmp_path / "cases").exists()
+
+
+def test_record_refuses_a_missing_directory(tmp_path: Path) -> None:
+    assert _record(tmp_path / "nope", "passed").returncode == 2
