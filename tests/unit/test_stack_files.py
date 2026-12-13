@@ -1,0 +1,527 @@
+"""Static checks of the infrastructure files: Dockerfile, PostgreSQL and RabbitMQ init.
+
+They pin the security properties that the live check (tools/stack_check.sh) proves against
+real containers, so that a careless edit fails in seconds without Docker.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+pytestmark = pytest.mark.unit
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOLS = ROOT / "tools"
+SECRET = "0123456789abcdef" * 4
+OTHER = "fedcba9876543210" * 4
+
+
+def _text(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def _sql_statements(text: str) -> list[str]:
+    """SQL statements of a psql script: comments and meta-commands removed, whitespace folded.
+
+    A meta-command after SQL on the same line (``... \\gset``) ends that statement, as in psql.
+    """
+    lines = [
+        re.sub(r"\\[a-z]+\b.*$", ";", line.split("--", 1)[0])
+        for line in text.splitlines()
+        if not line.lstrip().startswith(("--", "\\"))
+    ]
+    return [" ".join(part.split()) for part in " ".join(lines).split(";") if part.strip()]
+
+
+def _init_sh_sql() -> str:
+    """The SQL heredoc of tools/init-db.sh."""
+    match = re.search(r"<<'SQL'\n(.*?)\nSQL\n", _text("tools/init-db.sh"), re.DOTALL)
+    assert match is not None
+    return match.group(1)
+
+
+# --- PostgreSQL --------------------------------------------------------------------------
+
+
+@pytest.mark.case("DB-07")
+def test_default_privileges_follow_the_spec() -> None:
+    grants: dict[str, set[str]] = {}
+    for statement in _sql_statements(_text("tools/init-db.sql")):
+        match = re.fullmatch(
+            r"ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app "
+            r"GRANT (.+) ON TABLES TO (\w+)",
+            statement,
+        )
+        if match:
+            grants.setdefault(match.group(2), set()).update(
+                p.strip() for p in match.group(1).split(",")
+            )
+    assert grants == {
+        "payments_worker": {"SELECT", "INSERT", "UPDATE"},
+        "payments_api": {"SELECT", "INSERT"},
+        "payments_diag": {"SELECT"},
+    }
+
+
+@pytest.mark.case("DB-07")
+def test_nobody_is_granted_delete_truncate_or_ddl() -> None:
+    statements = _sql_statements(_text("tools/init-db.sql")) + _sql_statements(_init_sh_sql())
+    grants = [s for s in statements if re.search(r"(^|\s)GRANT\s", s)]
+    assert len(grants) >= 6
+    for statement in grants:
+        granted = re.split(r"\s(?:ON|TO)\s", statement.split("GRANT", 1)[1], maxsplit=1)[0]
+        words = set(re.findall(r"\w+", granted.upper()))
+        assert not words & {"DELETE", "TRUNCATE", "ALL", "CREATE", "TRIGGER", "REFERENCES"}, (
+            statement
+        )
+
+
+@pytest.mark.case("DB-07")
+def test_alembic_version_is_read_only_for_runtime_roles() -> None:
+    statements = _sql_statements(_text("tools/init-db.sql"))
+    create = next(i for i, s in enumerate(statements) if s.startswith("CREATE TABLE app.alembic"))
+    first_default = next(
+        i for i, s in enumerate(statements) if s.startswith("ALTER DEFAULT PRIVILEGES")
+    )
+    assert create < first_default, "defaults would give runtime roles write access"
+    assert "SET ROLE migrator" in statements[:create]
+    assert (
+        "GRANT SELECT ON TABLE app.alembic_version TO payments_api, payments_worker" in statements
+    )
+    assert "version_num varchar(32) NOT NULL" in statements[create]
+    assert "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num)" in statements[create]
+
+
+@pytest.mark.case("DB-07")
+def test_schema_and_public_privileges() -> None:
+    statements = _sql_statements(_text("tools/init-db.sql"))
+    for expected in (
+        'REVOKE ALL ON DATABASE :"dbname" FROM PUBLIC',
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC",
+        "CREATE SCHEMA app AUTHORIZATION migrator",
+        "REVOKE ALL ON SCHEMA app FROM PUBLIC",
+        "GRANT USAGE ON SCHEMA app TO payments_api, payments_worker",
+    ):
+        assert expected in statements
+
+
+@pytest.mark.case("DB-07")
+def test_roles_have_no_elevated_attributes() -> None:
+    roles = [s for s in _sql_statements(_init_sh_sql()) if s.startswith("CREATE ROLE")]
+    assert [r.split()[2] for r in roles] == [
+        "migrator",
+        "payments_api",
+        "payments_worker",
+        "payments_diag",
+        "payments_test",
+    ]
+    for role in roles:
+        for attribute in ("NOSUPERUSER", "NOCREATEROLE", "NOREPLICATION", "NOBYPASSRLS"):
+            assert attribute in role.split(), role
+        assert ("CREATEDB" in role.split()) == role.startswith("CREATE ROLE payments_test")
+        assert re.search(r"PASSWORD :'pw_\w+'$", role), "password must be a psql variable"
+
+
+def test_role_session_settings_follow_spec_2_3() -> None:
+    settings: dict[str, dict[str, str]] = {}
+    for statement in _sql_statements(_init_sh_sql()):
+        match = re.fullmatch(r"ALTER ROLE (\w+) SET (\w+) = '?([^']+)'?", statement)
+        if match:
+            settings.setdefault(match.group(1), {})[match.group(2)] = match.group(3)
+    assert settings["payments_api"] == {
+        "search_path": "app",
+        "timezone": "UTC",
+        "lock_timeout": "3s",
+        "statement_timeout": "5s",
+        "idle_in_transaction_session_timeout": "15s",
+    }
+    assert settings["payments_worker"] == {
+        "search_path": "app",
+        "timezone": "UTC",
+        "lock_timeout": "5s",
+        "statement_timeout": "10s",
+        "idle_in_transaction_session_timeout": "15s",
+    }
+    assert settings["migrator"] == {"search_path": "app", "timezone": "UTC"}
+    # Diagnostics never write: read-only by default, and nothing to write with anyway.
+    assert settings["payments_diag"] == {
+        "search_path": "app",
+        "timezone": "UTC",
+        "default_transaction_read_only": "on",
+        "lock_timeout": "5s",
+        "statement_timeout": "5s",
+        "idle_in_transaction_session_timeout": "30s",
+    }
+
+
+def test_init_script_passes_passwords_through_the_environment() -> None:
+    script = _text("tools/init-db.sh")
+    assert re.search(r"[0-9a-fA-F]{64}", script) is None
+    for variable in ("PW_MIGRATOR", "PW_API", "PW_WORKER", "PW_TEST", "PW_DIAG"):
+        assert f"\\getenv pw_{variable[3:].lower()} {variable}" in script
+    assert "--set=pw" not in script and "-v pw" not in script
+    assert "SET log_min_error_statement = 'panic';" in script
+
+
+def test_init_script_runs_each_step_in_one_transaction() -> None:
+    calls = [
+        line.strip()
+        for line in _text("tools/init-db.sh").splitlines()
+        if line.strip().startswith("psql_admin --")
+    ]
+    assert len(calls) == 2
+    assert all("--single-transaction" in call for call in calls)
+    assert '--file="$SQL_FILE"' in calls[1]
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
+def test_postgres_is_healthy_only_after_the_last_init_step(name: str) -> None:
+    # The default privileges are created last, in the transaction of init-db.sql.
+    test = yaml.safe_load(_text(name))["services"]["postgres"]["healthcheck"]["test"]
+    assert "pg_default_acl" in test[1]
+    assert "rolname = 'migrator'" in test[1]
+    statements = _sql_statements(_text("tools/init-db.sql"))
+    assert statements[-2].startswith("ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app")
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
+def test_rabbitmq_distribution_listens_on_loopback_only(name: str) -> None:
+    env = yaml.safe_load(_text(name))["services"]["rabbitmq"]["environment"]
+    assert env["ERL_EPMD_ADDRESS"] == "127.0.0.1"
+    assert "inet_dist_use_interface {127,0,0,1}" in env["RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS"]
+    assert env["RABBITMQ_NODENAME"] == "rabbit@localhost"
+
+
+def test_pg_hba_accepts_scram_only() -> None:
+    rules = [
+        line.split()
+        for line in _text("tools/pg_hba.conf").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert {rule[-1] for rule in rules} == {"scram-sha-256", "reject"}
+    assert rules[-2:] == [
+        ["local", "all", "all", "reject"],
+        ["host", "all", "all", "all", "reject"],
+    ]
+    admin = [rule for rule in rules if rule[2] == "payments_admin"]
+    assert {rule[3] if rule[0] == "host" else "socket" for rule in admin} == {
+        "socket",
+        "127.0.0.1/32",
+        "::1/128",
+    }
+    app = next(rule for rule in rules if "payments_api" in rule[2])
+    assert app[3] == "samenet"
+
+
+@pytest.mark.parametrize(
+    "script", ["init-db.sh", "rabbitmq-entrypoint.sh", "bootstrap-entrypoint.sh"]
+)
+def test_scripts_are_executable_and_strict(script: str) -> None:
+    path = TOOLS / script
+    assert path.stat().st_mode & stat.S_IXUSR
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "#!/bin/bash"
+    assert "set -euo pipefail" in lines
+
+
+# --- RabbitMQ ----------------------------------------------------------------------------
+
+
+def _definitions(name: str) -> dict[str, Any]:
+    data = json.loads(_text(f"tools/{name}"))
+    assert isinstance(data, dict)
+    return data
+
+
+@pytest.mark.case("OPS-03")
+@pytest.mark.parametrize("name", ["rabbitmq-definitions.json", "rabbitmq-definitions-test.json"])
+def test_definitions_have_no_guest_and_one_vhost(name: str) -> None:
+    data = _definitions(name)
+    users = {user["name"]: user for user in data["users"]}
+    assert "guest" not in users
+    assert data["vhosts"] == [{"name": "payments"}]
+    assert data["permissions"] == [
+        {
+            "user": "payments",
+            "vhost": "payments",
+            "configure": "^payments\\.",
+            "write": "^payments\\.",
+            "read": "^payments\\.",
+        }
+    ]
+    assert users["payments"]["tags"] == []
+    for user in users.values():
+        assert "password" not in user
+        assert re.fullmatch(r"@AMQP_\w*PASSWORD_HASH@", user["password_hash"])
+        assert user["hashing_algorithm"] == "rabbit_password_hashing_sha256"
+    # The application declares its own topology (spec §5.1).
+    assert data["queues"] == data["exchanges"] == data["bindings"] == data["policies"] == []
+
+
+def test_only_the_test_definitions_have_the_test_account() -> None:
+    local = {u["name"] for u in _definitions("rabbitmq-definitions.json")["users"]}
+    test = {u["name"]: u for u in _definitions("rabbitmq-definitions-test.json")["users"]}
+    assert local == {"payments"}
+    assert set(test) == {"payments", "payments_test"}
+    assert test["payments_test"]["tags"] == ["administrator"]
+
+
+def test_rabbitmq_conf_loads_the_rendered_definitions() -> None:
+    conf = {
+        key.strip(): value.strip()
+        for key, _, value in (
+            line.partition("=")
+            for line in _text("tools/rabbitmq.conf").splitlines()
+            if line.strip() and not line.startswith("#")
+        )
+    }
+    assert conf["load_definitions"] == "/run/rabbitmq-init/definitions.json"
+    assert conf["loopback_users.guest"] == "true"
+    assert 'OUTPUT_DIR="${AMQP_DEFINITIONS_DIR:-/run/rabbitmq-init}"' in _text(
+        "tools/rabbitmq-entrypoint.sh"
+    )
+
+
+def _verify_rabbit_hash(encoded: str, password: str) -> bool:
+    raw = base64.b64decode(encoded, validate=True)
+    salt, digest = raw[:4], raw[4:]
+    return len(raw) == 36 and hashlib.sha256(salt + password.encode()).digest() == digest
+
+
+def _render(
+    tmp_path: Path,
+    secrets: dict[str, bytes],
+    template: str = "rabbitmq-definitions.json",
+    **env: str,
+) -> subprocess.CompletedProcess[str]:
+    secrets_dir = tmp_path / "secrets"
+    out_dir = tmp_path / "out"
+    bin_dir = tmp_path / "bin"
+    for directory in (secrets_dir, out_dir, bin_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    for name, content in secrets.items():
+        (secrets_dir / name).write_bytes(content)
+    fake = bin_dir / "docker-entrypoint.sh"
+    fake.write_text('#!/bin/sh\necho "handed over: $*"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    return subprocess.run(
+        ["bash", str(TOOLS / "rabbitmq-entrypoint.sh"), "rabbitmq-server"],
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "SECRETS_DIR": str(secrets_dir),
+            "AMQP_DEFINITIONS_DIR": str(out_dir),
+            "AMQP_DEFINITIONS_TEMPLATE": str(TOOLS / template),
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+@pytest.mark.case("SEC-09")
+@pytest.mark.parametrize("content", [SECRET, SECRET + "\n", SECRET + "\r\n", SECRET + " \t\n"])
+def test_rabbitmq_entrypoint_renders_a_verifiable_hash(tmp_path: Path, content: str) -> None:
+    result = _render(tmp_path, {"amqp_password": content.encode()})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "handed over: rabbitmq-server"
+    rendered = tmp_path / "out" / "definitions.json"
+    assert stat.S_IMODE(rendered.stat().st_mode) == 0o600
+    assert not (tmp_path / "out" / "definitions.json.tmp").exists()
+    text = rendered.read_text(encoding="utf-8")
+    assert SECRET not in text
+    (user,) = json.loads(text)["users"]
+    assert _verify_rabbit_hash(user["password_hash"], SECRET)
+    assert not _verify_rabbit_hash(user["password_hash"], OTHER)
+
+
+def test_rabbitmq_entrypoint_salts_every_run(tmp_path: Path) -> None:
+    hashes = set()
+    for run in range(3):
+        result = _render(tmp_path / str(run), {"amqp_password": SECRET.encode()})
+        assert result.returncode == 0, result.stderr
+        rendered = json.loads((tmp_path / str(run) / "out" / "definitions.json").read_text())
+        hashes.add(rendered["users"][0]["password_hash"])
+    assert len(hashes) == 3
+
+
+def test_rabbitmq_entrypoint_renders_the_test_account(tmp_path: Path) -> None:
+    result = _render(
+        tmp_path,
+        {"amqp_password": SECRET.encode(), "amqp_test_password": OTHER.encode()},
+        template="rabbitmq-definitions-test.json",
+        AMQP_TEST_USER="true",
+    )
+    assert result.returncode == 0, result.stderr
+    users = {
+        u["name"]: u
+        for u in json.loads((tmp_path / "out" / "definitions.json").read_text())["users"]
+    }
+    assert _verify_rabbit_hash(users["payments"]["password_hash"], SECRET)
+    assert _verify_rabbit_hash(users["payments_test"]["password_hash"], OTHER)
+
+
+@pytest.mark.case("SEC-09")
+@pytest.mark.parametrize(
+    ("secrets", "env", "message"),
+    [
+        ({}, {}, "secret amqp_password is missing"),
+        ({"amqp_password": b"short"}, {}, "secret amqp_password is malformed"),
+        ({"amqp_password": b" " + SECRET.encode()}, {}, "malformed"),
+        ({"amqp_password": SECRET.encode() + b"x"}, {}, "malformed"),
+        ({"amqp_password": SECRET.encode()}, {"AMQP_TEST_USER": "yes"}, "must be true or false"),
+        ({"amqp_password": SECRET.encode()}, {"AMQP_TEST_USER": "true"}, "amqp_test_password"),
+    ],
+)
+def test_rabbitmq_entrypoint_refuses_bad_input(
+    tmp_path: Path, secrets: dict[str, bytes], env: dict[str, str], message: str
+) -> None:
+    result = _render(tmp_path, secrets, **env)
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert "handed over" not in result.stdout
+    assert SECRET not in result.stderr + result.stdout
+    assert not (tmp_path / "out" / "definitions.json").exists()
+
+
+def test_rabbitmq_entrypoint_refuses_a_leftover_placeholder(tmp_path: Path) -> None:
+    result = _render(
+        tmp_path, {"amqp_password": SECRET.encode()}, template="rabbitmq-definitions-test.json"
+    )
+    assert result.returncode == 1
+    assert "still has a placeholder" in result.stderr
+    assert not list((tmp_path / "out").iterdir())
+
+
+# --- Dockerfile --------------------------------------------------------------------------
+
+
+def test_dockerfile_targets_and_pins() -> None:
+    dockerfile = _text("Dockerfile")
+    stages = re.findall(r"^FROM \S+ AS (\w+)$", dockerfile, re.MULTILINE)
+    assert stages == ["base", "build", "runtime", "mock", "qa", "bootstrap"]
+    assert re.search(
+        r"^ARG PYTHON_IMAGE=python:3\.14\.\d+-slim-\w+@sha256:[0-9a-f]{64}$",
+        dockerfile,
+        re.MULTILINE,
+    )
+    assert "latest" not in dockerfile
+    assert "ADD " not in dockerfile
+    assert "--require-hashes" in dockerfile
+    assert dockerfile.count("uv sync --frozen") == 2
+
+
+def _stage(name: str) -> str:
+    dockerfile = _text("Dockerfile")
+    start = dockerfile.index(f" AS {name}\n")
+    end = dockerfile.find("\nFROM ", start)
+    return dockerfile[start : end if end != -1 else None]
+
+
+@pytest.mark.parametrize("name", ["runtime", "mock", "qa"])
+def test_shipped_stages_run_unprivileged(name: str) -> None:
+    users = re.findall(r"^USER (\S+)$", _stage(name), re.MULTILINE)
+    assert users[-1:] == ["app"]
+
+
+def test_runtime_has_no_dev_tools_or_uv() -> None:
+    runtime = _stage("runtime")
+    assert "--from=build /opt/venv" in runtime
+    assert "/opt/uv" not in runtime
+    assert "COPY . ." not in runtime
+    assert "uv sync --frozen --no-dev" in _stage("build")
+
+
+def _dockerignore_regex(pattern: str) -> str:
+    """A .dockerignore pattern as a regex: ``**`` any depth, ``*``/``?`` within one segment."""
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+            if pattern.startswith("/", i):
+                out += "/?"
+                i += 1
+            continue
+        char = pattern[i]
+        out += "[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+        i += 1
+    return out
+
+
+def _excluded(path: str) -> bool:
+    """Docker's rule: the last pattern matching the path or one of its parents wins."""
+    lines = [line.strip() for line in _text(".dockerignore").splitlines()]
+    excluded = False
+    parents = ["/".join(path.split("/")[:n]) for n in range(1, path.count("/") + 2)]
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        negate = line.startswith("!")
+        regex = _dockerignore_regex(line.removeprefix("!").strip("/"))
+        if any(re.fullmatch(regex, parent) for parent in parents):
+            excluded = not negate
+    return excluded
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/payments-test-plan-v1.2.md",
+        "src/payments/settings.py",
+        "tests/unit/test_stack_files.py",
+        "mock/webhook_mock/__init__.py",
+        "migrations/alembic.ini",
+        "tools/compose_policy.py",
+        "Dockerfile",
+        "pyproject.toml",
+        "uv.lock",
+        ".env.example",
+    ],
+)
+def test_qa_build_context_includes(path: str) -> None:
+    # tests/meta/test_matrix.py reads the test plan inside the qa image.
+    assert (ROOT / path).exists(), path
+    assert not _excluded(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".secrets/api_key",
+        ".secrets-test/db_test_password",
+        "mock/.secrets/api_key",
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".venv/bin/python",
+        "docs/payments-spec-v1.2.md",
+        "docs/payments-implementation-plan-v1.2.md",
+        "artifacts/coverage.json",
+        "src/payments/__pycache__/settings.cpython-314.pyc",
+        "server.key",
+    ],
+)
+def test_build_context_excludes(path: str) -> None:
+    assert _excluded(path)
+
+
+def test_secrets_never_enter_the_build_context() -> None:
+    ignored = set(_text(".dockerignore").split())
+    assert {".secrets", ".secrets-test", "**/.secrets", "**/.secrets-test", ".git"} <= ignored
+    assert {".env*", "!.env.example", ".claude"} <= ignored
+    gitignored = set(_text(".gitignore").split())
+    assert {".secrets/", ".secrets-test/", ".env"} <= gitignored

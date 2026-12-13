@@ -605,10 +605,16 @@ def test_payment_table_of_an_orphaned_payment() -> None:
 def test_payments_table_lists_every_match() -> None:
     reports = (make_report(), _chain())
     table = diag.payments_table(reports)
-    assert table.startswith("the ID matches 2 payments (at most 10 shown)\n\n")
+    assert table.startswith("the ID matches 2 payments\n\n")
     for report in reports:
         assert f"payment {report.payment.payment_id} at" in table
     assert diag.payments_table(reports[:1]) == diag.payment_table(reports[0])
+
+
+def test_payments_table_says_when_the_list_was_cut() -> None:
+    reports = (make_report(), _chain())
+    table = diag.payments_table(reports, truncated=True)
+    assert table.startswith("the ID matches more than 2 payments: only the first 2 shown\n\n")
 
 
 def test_payment_json() -> None:
@@ -649,7 +655,10 @@ def test_payments_json_of_several_matches() -> None:
     orphaned = _waiting("succeeded", "scheduled", 900)
     document = json.loads(diag.payments_json((make_report(), orphaned)))
     assert (document["exit_code"], document["matches"]) == (1, 2)
+    assert document["truncated"] is False
     assert [match["missing_tasks"] for match in document["payments"]] == [[], ["webhook.send"]]
+    cut = json.loads(diag.payments_json((make_report(),), truncated=True))
+    assert (cut["matches"], cut["truncated"]) == (1, True)
 
 
 # --- log records ---------------------------------------------------------------------------
@@ -708,7 +717,14 @@ def test_log_summary(records: io.StringIO) -> None:
     }
     orphaned = by_action["diag.payments.orphaned"][0]
     assert (orphaned["level"], orphaned["count"]) == ("WARNING", 3)
-    assert orphaned["by_status"] == {"payment.process": 1, "webhook.send": 2}
+    # keyed by the kind of the missing task, so named after it
+    assert orphaned["by_kind"] == {"payment.process": 1, "webhook.send": 2}
+    assert "by_status" not in orphaned
+    assert by_action["diag.outbox.kind"][0]["by_kind"]["payment.process"] >= 0
+    assert set(by_action["diag.outbox.retries"][0]["by_kind"]) == {
+        "payment.process",
+        "webhook.send",
+    }
     assert (
         by_action["diag.delivery"][0] | {"p50_ms": 2500.0, "p95_ms": 4750.0}
         == by_action["diag.delivery"][0]
@@ -1100,6 +1116,7 @@ async def test_probe_broker_failure_keeps_the_class_name_only(error: BaseExcepti
 class FakeDatabase:
     result: DbSummary = field(default_factory=make_summary)
     reports: tuple[PaymentReport, ...] = ()
+    truncated: bool = False
     error: BaseException | None = None
     delay: float = 0.0
     calls: list[tuple[str, Any]] = field(default_factory=list)
@@ -1109,10 +1126,10 @@ class FakeDatabase:
         await self._maybe_fail()
         return self.result
 
-    async def payments(self, ident: UUID) -> tuple[PaymentReport, ...]:
+    async def payments(self, ident: UUID) -> diag.Matches:
         self.calls.append(("payments", ident))
         await self._maybe_fail()
-        return self.reports
+        return diag.Matches(self.reports, self.truncated)
 
     async def _maybe_fail(self) -> None:
         if self.delay:
@@ -1257,6 +1274,36 @@ def test_cli_payment_matching_several_payments(
     code, out, _ = run("--json", "--payment", str(uuid4()), database=database)
     assert code == diag.EXIT_ATTENTION
     assert json.loads(out)["matches"] == 2
+    assert json.loads(out)["truncated"] is False
+
+
+@pytest.mark.parametrize("output", ["table", "json", "log"])
+def test_cli_payment_with_more_matches_than_shown(
+    capsys: pytest.CaptureFixture[str], restore_logging: None, output: str
+) -> None:
+    reports = tuple(make_report() for _ in range(diag.MAX_MATCHES))
+    database = FakeDatabase(reports=reports, truncated=True)
+    flags = {"table": [], "json": ["--json"], "log": ["--log"]}[output]
+    code, out, _ = run(*flags, "--payment", str(uuid4()), database=database)
+    assert code == diag.EXIT_OK
+    if output == "table":
+        assert out.startswith(
+            f"the ID matches more than {diag.MAX_MATCHES} payments: "
+            f"only the first {diag.MAX_MATCHES} shown"
+        )
+    elif output == "json":
+        assert (json.loads(out)["matches"], json.loads(out)["truncated"]) == (
+            diag.MAX_MATCHES,
+            True,
+        )
+    else:
+        logged = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        [cut] = [line for line in logged if line["action"] == "diag.payments.truncated"]
+        assert (cut["level"], cut["count"], cut["state"]) == (
+            "WARNING",
+            diag.MAX_MATCHES,
+            "truncated",
+        )
 
 
 @pytest.mark.parametrize(

@@ -88,7 +88,9 @@ def test_exceptions_log_type_and_frames_only(stream: io.StringIO) -> None:
         get_logger("t").error("boom", exc=True, error_code="x")
     [entry] = _lines(stream)
     assert entry["error_type"] == "ValueError"
-    assert any("fail" in frame for frame in entry["frames"])  # type: ignore[union-attr]
+    frames = entry["frames"]
+    assert isinstance(frames, list)
+    assert any("fail" in frame for frame in frames)
     assert "client-secret-key" not in stream.getvalue()
 
 
