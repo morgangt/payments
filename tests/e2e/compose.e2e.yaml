@@ -1,0 +1,21 @@
+# Overlay of the E2E suite on top of compose.test.yaml (test plan §9.2, plan task 7.2):
+#
+#   docker compose -p e2e-<random> -f compose.test.yaml -f tests/e2e/compose.e2e.yaml ...
+#
+# It only renames the images built for the run. compose.test.yaml tags them `:qa`, a name
+# shared by every checkout and every QA project on the machine: another build between this
+# run's `build` and `up` would silently replace the code under test. E2E_IMAGE_TAG is set by
+# tests/e2e/stack.py per run, and the tags are removed again when the project is torn down.
+# Networks, secrets, volumes and hardening stay exactly as in compose.test.yaml.
+
+services:
+  migrate:
+    image: payments-runtime:${E2E_IMAGE_TAG:?set by tests/e2e/stack.py}
+  api:
+    image: payments-runtime:${E2E_IMAGE_TAG:?set by tests/e2e/stack.py}
+  consumer:
+    image: payments-runtime:${E2E_IMAGE_TAG:?set by tests/e2e/stack.py}
+  webhook-mock:
+    image: payments-mock:${E2E_IMAGE_TAG:?set by tests/e2e/stack.py}
+  qa:
+    image: payments-qa:${E2E_IMAGE_TAG:?set by tests/e2e/stack.py}

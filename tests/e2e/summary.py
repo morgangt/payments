@@ -1,0 +1,76 @@
+"""The anonymised E2E summary in the run's artifacts (test plan §9.4, §9.7).
+
+``$ARTIFACTS_DIR/e2e-summary.json`` (``artifacts/`` by default, next to ``cases.json``) holds
+what the scenarios measured: counts, durations and the p50/p95 latency of the load sanity run.
+It never holds payment or event IDs, keys, URLs or response bodies.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final
+
+FILE_NAME: Final = "e2e-summary.json"
+
+
+def summary_path(env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    return Path(source.get("ARTIFACTS_DIR") or "artifacts") / FILE_NAME
+
+
+def percentile(values: Sequence[float], q: float) -> float:
+    """Nearest-rank percentile: the smallest value with at least ``q`` % of values at or below.
+
+    No interpolation, so the result is always one of the measured values.
+    """
+    if not values:
+        raise ValueError("no values")
+    if not 0 < q <= 100:
+        raise ValueError(f"q must be in (0, 100], got {q}")
+    ordered = sorted(values)
+    rank = math.ceil(q / 100 * len(ordered))
+    return ordered[rank - 1]
+
+
+def latency_stats(seconds: Sequence[float]) -> dict[str, float | int]:
+    """Count, p50, p95 and max, rounded to milliseconds."""
+    return {
+        "count": len(seconds),
+        "p50_seconds": round(percentile(seconds, 50), 3),
+        "p95_seconds": round(percentile(seconds, 95), 3),
+        "max_seconds": round(max(seconds), 3),
+    }
+
+
+class Summary:
+    """Sections recorded by the scenarios, written once at the end of the session."""
+
+    def __init__(self, path: Path, *, project: str) -> None:
+        self.path = path
+        self.data: dict[str, Any] = {
+            "project": project,
+            "started_at": _now(),
+            "host": {"cpus": os.cpu_count(), "machine": platform.machine()},
+            "scenarios": {},
+        }
+
+    def record(self, name: str, values: Mapping[str, Any]) -> None:
+        self.data["scenarios"][name] = dict(values)
+
+    def write(self) -> Path:
+        self.data["finished_at"] = _now()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.path.with_suffix(".json.partial")
+        partial.write_text(json.dumps(self.data, indent=1, sort_keys=True) + "\n", "utf-8")
+        partial.replace(self.path)
+        return self.path
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
