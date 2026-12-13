@@ -245,17 +245,33 @@ def work_queue() -> RabbitQueue:
 type WorkHandler = Callable[[RabbitMessage], Awaitable[None]]
 
 
+async def raw_body(message: RabbitMessage) -> bytes:
+    """FastStream decoder that never parses: the body stays the delivered bytes.
+
+    FastStream decodes every message before the handler runs, whatever the handler's
+    signature, and its default decoder parses ``application/json`` bodies. A malformed body
+    with that content type would raise there, outside the handler, and with manual ACK stay
+    unacknowledged forever instead of reaching the quarantine logic.
+    """
+    return bytes(message.body)
+
+
 def subscribe_work_queue(broker: RabbitBroker, handler: WorkHandler) -> RabbitSubscriber:
     """The one subscription of the worker: ``payments.new``, manual ACK, raw message.
 
     With ``AckPolicy.MANUAL`` FastStream neither acknowledges nor rejects: a handler that
     returns or raises without settling leaves the delivery unacknowledged until the handler
     settles it or the channel closes (then it is requeued with ``redelivered``). The raw
-    ``RabbitMessage`` parameter keeps the body undecoded, so a malformed body still reaches
-    the handler and its quarantine logic. ``no_reply`` disables FastStream RPC answers.
+    ``RabbitMessage`` parameter and the :func:`raw_body` decoder keep the body undecoded, so a
+    malformed body still reaches the handler and its quarantine logic. ``no_reply`` disables
+    FastStream RPC answers.
     """
     subscriber = broker.subscriber(
-        work_queue(), ack_policy=AckPolicy.MANUAL, channel=consumer_channel(), no_reply=True
+        work_queue(),
+        ack_policy=AckPolicy.MANUAL,
+        channel=consumer_channel(),
+        no_reply=True,
+        decoder=raw_body,
     )
 
     # FastStream builds its DI model from the decorated function's signature; a plain
