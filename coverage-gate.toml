@@ -15,6 +15,10 @@ critical = [
     "src/payments/domain/messages.py",     # message envelopes
     "src/payments/adapters/signing.py",    # webhook signature
     "src/payments/adapters/urlpolicy.py",  # URL policy, both modes
+    "src/payments/application/process_task.py",     # ACK conditions: envelope and properties
+    "src/payments/application/tasks.py",            # ACK conditions: task checks, outcomes
+    "src/payments/application/process_payment.py",  # T2: payment transitions applied
+    "src/payments/application/send_webhook.py",     # T3: delivery transitions applied
 ]
 
 # Critical modules named by the plan that are not implemented yet. While a file is absent it is
@@ -35,5 +39,7 @@ required_cases = [
     "WH-02", "WH-03", "WH-04",               # signature
     "SEC-01", "SEC-02", "SEC-03",            # URL policy
     "QA-02",                                 # message schemas
+    "MQ-03", "MQ-05", "MQ-08", "PAY-07",     # ACK conditions
+    "PAY-03", "PAY-06", "RET-04", "RET-08",  # stage decisions
     "QA-03", "QA-04",                        # this gate
 ]
