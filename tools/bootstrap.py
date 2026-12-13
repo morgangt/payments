@@ -248,14 +248,24 @@ def _remove_partials(directory: Path, names: Sequence[str]) -> None:
     """Remove the temporary files a killed run left behind, for the secrets of ``names`` only.
 
     Each holds a full or partial secret value (mode 0600) that nothing will ever read. The
-    entry is unlinked, never followed. A run started at the same moment in the same directory
-    may lose its temporary file this way; it then fails and can simply be run again.
+    entry is unlinked, never followed; anything but a file or a symlink under such a name (a
+    directory, say) was not made by this script and stays. A run started at the same moment in
+    the same directory may lose its temporary file this way; it then fails and can simply be
+    run again.
     """
     wanted = set(names)
     for entry in directory.iterdir():
         match = _PARTIAL_RE.fullmatch(entry.name)
-        if match is not None and match["name"] in wanted:
+        if match is not None and match["name"] in wanted and _file_or_link(entry):
             entry.unlink(missing_ok=True)
+
+
+def _file_or_link(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:  # gone meanwhile
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
 def _fsync_directory(directory: Path) -> None:

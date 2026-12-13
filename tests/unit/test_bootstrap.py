@@ -550,6 +550,12 @@ def test_partial_files_of_a_killed_run_are_removed(
     ]
     for name in kept:
         _put(secrets_dir / name, "x")
+    # Not files: not made by bootstrap, so left alone rather than failing the run.
+    directory = f".db_api_password.{secrets.token_hex(8)}.partial"
+    (secrets_dir / directory).mkdir()
+    fifo = f".db_worker_password.{secrets.token_hex(8)}.partial"
+    os.mkfifo(secrets_dir / fifo)
+    kept += [directory, fifo]
 
     code, output = _run(secrets_dir, capsys)
 
