@@ -277,6 +277,11 @@ class OutboxStore:
         self._jitter_ms = jitter_ms
         self._log = logger
 
+    @property
+    def lease_seconds(self) -> int:
+        """``OUTBOX_LEASE_SECONDS``: how long a claimed row stays ours."""
+        return self._lease_seconds
+
     async def _transaction[T](self, work: Callable[[AsyncConnection], Awaitable[T]]) -> T:
         try:
             async with self._engine.begin() as connection:

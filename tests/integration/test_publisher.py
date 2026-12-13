@@ -44,7 +44,7 @@ from tests.integration.rabbit_support import RabbitServer
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(180)]
 
 PUBLISH_TIMEOUT = 2.0
-LEASE_SECONDS = 12.0
+LEASE_SECONDS = 12
 FAST_POLL = 0.05
 NO_POLL = 3600.0
 LOGGER = "payments.worker.publisher"
@@ -113,7 +113,7 @@ async def make_publisher(
     async def make(
         *, poll: float = FAST_POLL, heal: bool = True, wakeup: Wakeup | None = None
     ) -> Publisher:
-        store = OutboxStore(engines(), lease_seconds=int(LEASE_SECONDS))
+        store = OutboxStore(engines(), lease_seconds=LEASE_SECONDS)
         channel = await rabbit.ConfirmedPublisher.open(topology, PUBLISH_TIMEOUT)
         channels.append(channel)
 
@@ -125,7 +125,6 @@ async def make_publisher(
             channel,
             wakeup or Wakeup(poll),
             publish_timeout=PUBLISH_TIMEOUT,
-            lease_seconds=LEASE_SECONDS,
             heal_topology=declare if heal else None,
         )
 
@@ -481,13 +480,12 @@ async def test_confirm_without_published_at_is_republished_with_the_same_id(
 ) -> None:
     task_id = await insert_task(admin)
     channel = await rabbit.ConfirmedPublisher.open(topology, PUBLISH_TIMEOUT)
-    store = LosesTheMarkOnce(engines(), lease_seconds=int(LEASE_SECONDS))
+    store = LosesTheMarkOnce(engines(), lease_seconds=LEASE_SECONDS)
     publisher = Publisher(
         store,
         channel,
         Wakeup(FAST_POLL),
         publish_timeout=PUBLISH_TIMEOUT,
-        lease_seconds=LEASE_SECONDS,
     )
     try:
         assert await publisher.step() is Outcome.STORAGE_DOWN
