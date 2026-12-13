@@ -105,6 +105,11 @@ def test_parser_joins_the_spec_rows_written_on_two_lines() -> None:
         ("ck_one CHECK ((x) OR (y)\n", "without"),
         ("ck_one CHECK (x)\n  ck_two CHECK (y)\n", "indented CHECK row: ck_two CHECK"),
         ("ck_one CHECK (x\n  ck_two CHECK (y))\n", "indented CHECK row"),
+        ("ck_one CHECK (x = E'\\'(')\n", "unsupported quoting at \"E'"),
+        ("ck_one CHECK (x = e'(')\n", "unsupported quoting"),
+        ("ck_one CHECK (x = $$)$$)\n", "unsupported quoting"),
+        ("ck_one CHECK (x = $q$($q$)\n", "unsupported quoting"),
+        ('ck_one CHECK ("a(b" > 0)\n', "unsupported quoting"),
     ],
     ids=[
         "duplicate",
@@ -114,6 +119,11 @@ def test_parser_joins_the_spec_rows_written_on_two_lines() -> None:
         "unbalanced",
         "indented-row",
         "indented-row-inside",
+        "escape-string",
+        "escape-string-lowercase",
+        "dollar-quoted",
+        "dollar-quoted-tag",
+        "quoted-identifier",
     ],
 )
 def test_parser_rejects_malformed_rows(rows: str, message: str) -> None:
@@ -121,9 +131,13 @@ def test_parser_rejects_malformed_rows(rows: str, message: str) -> None:
         parse(f"\n{APPENDIX_HEADING}\n**`a`**\n{rows}")
 
 
-def test_parser_skips_parentheses_in_string_literals() -> None:
-    text = f"\n{APPENDIX_HEADING}\n**`a`**\nck_one CHECK (x ~ '^[(]' AND y = ')')\n"
-    assert parse(text) == [Check("a", "ck_one", "x ~ '^[(]' AND y = ')'")]
+@pytest.mark.parametrize(
+    "expression",
+    ["x ~ '^[(]' AND y = ')'", "code IN ('fee','E') AND name ~ '^\\$\"'", "type = 'e'"],
+)
+def test_parser_skips_parentheses_and_quotes_in_string_literals(expression: str) -> None:
+    text = f"\n{APPENDIX_HEADING}\n**`a`**\nck_one CHECK ({expression})\n"
+    assert parse(text) == [Check("a", "ck_one", expression)]
 
 
 def test_parser_requires_the_appendix() -> None:

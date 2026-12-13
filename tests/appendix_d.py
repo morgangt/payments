@@ -39,17 +39,27 @@ def _logical_lines(section: str) -> list[str]:
     return lines
 
 
+def _escape_prefix(body: str, quote: int) -> bool:
+    """The ``'`` at ``quote`` opens an ``E'…'`` literal: an ``E`` that is a word of its own."""
+    before = body[max(quote - 2, 0) : quote]
+    return before[-1:] in {"e", "E"} and not (before[:-1].isalnum() or before[:-1] == "_")
+
+
 def _expression(name: str, body: str) -> str:
     """The inside of ``(…)`` when the parenthesis opening ``body`` closes at its very end.
 
     A depth scan, quotes skipped: ``(x) OR (y)`` starts and ends with a parenthesis, but the
-    first one closes after ``x``.
+    first one closes after ``x``. Only plain ``'…'`` literals are understood; the quoting
+    the scan cannot follow (``E'…'`` escapes, ``$$…$$``, ``"…"`` identifiers) is an error
+    rather than a miscount.
     """
     message = f"{name}: CHECK without (…) around all of it"
     assert body.startswith("("), message
     depth = 0
     quoted = False
     for i, char in enumerate(body):
+        if not quoted and (char in '"$' or (char == "'" and _escape_prefix(body, i))):
+            raise AssertionError(f"{name}: unsupported quoting at {body[max(i - 1, 0) :]!r}")
         if char == "'":
             quoted = not quoted
         elif not quoted and char in "()":
