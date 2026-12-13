@@ -1,0 +1,440 @@
+openapi: 3.1.0
+info:
+  title: Payments API
+  version: 1.0.0
+  summary: Асинхронный сервис обработки платежей
+  description: |
+    Приём платежей с идемпотентностью, асинхронная эмуляция шлюза и подписанный webhook
+    с тремя попытками доставки. Контракт заморожен на этапе 1 (спецификация §3);
+    расхождение со схемой приложения блокирует сборку.
+
+    Все ответы содержат `X-Request-ID` (новый UUIDv7) и `Cache-Control: no-store`.
+    Время — UTC, RFC 3339, ровно шесть знаков долей секунды и суффикс `Z`.
+servers:
+  - url: http://127.0.0.1:8000
+    description: Локальный стенд (вне локального стенда нужен TLS)
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /api/v1/payments:
+    post:
+      operationId: createPayment
+      summary: Создать платёж
+      description: |
+        Порядок проверок: Content-Type → размер тела → Idempotency-Key → синтаксис JSON →
+        поля → хеш → поиск по ключу (повтор) → политика URL → запись.
+        Повтор с тем же ключом и тем же нормализованным телом возвращает 202 с текущим
+        статусом и `Idempotency-Replayed: true`; другое тело — 409.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentCreate'
+            example:
+              amount: '1500.00'
+              currency: RUB
+              description: Заказ 1042
+              metadata: {order_id: '1042'}
+              webhook_url: http://webhook-mock:8080/hooks/payments
+      responses:
+        '202':
+          description: Платёж принят (или повтор с тем же ключом)
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            Location: {$ref: '#/components/headers/Location'}
+            Idempotency-Replayed: {$ref: '#/components/headers/IdempotencyReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaymentAccepted'}
+              example:
+                payment_id: 019b1a2c-3d4e-7f60-8a9b-0c1d2e3f4a5b
+                status: pending
+                created_at: '2026-12-11T12:00:00.000000Z'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableCreate'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      callbacks:
+        paymentEvent:
+          '{$request.body#/webhook_url}':
+            post:
+              operationId: paymentEvent
+              summary: Уведомление о конечном исходе платежа
+              description: |
+                Подпись: `v1=` + hex(HMAC-SHA256(secret, timestamp + "." + raw_body)), где
+                secret — 32 байта из 64 hex-символов. Получатель проверяет окно ±300 с,
+                подпись за постоянное время и совпадение `X-Webhook-Id` с `event_id`,
+                а дубли по `event_id` подтверждает 2xx без повторного эффекта.
+              security: []
+              parameters:
+                - $ref: '#/components/parameters/WebhookId'
+                - $ref: '#/components/parameters/WebhookTimestamp'
+                - $ref: '#/components/parameters/WebhookAttempt'
+                - $ref: '#/components/parameters/WebhookSignature'
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema: {$ref: '#/components/schemas/PaymentEvent'}
+              responses:
+                2XX:
+                  description: Событие принято (в том числе повторно)
+                default:
+                  description: Любой другой ответ — повтор по расписанию
+
+  /api/v1/payments/{payment_id}:
+    get:
+      operationId: getPayment
+      summary: Получить платёж
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+      responses:
+        '200':
+          description: Текущее состояние платежа
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Payment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404':
+          description: Платёж не найден
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: Синтаксически неверный UUID
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /health/live:
+    get:
+      operationId: healthLive
+      summary: Процесс API жив
+      responses:
+        '200': {$ref: '#/components/responses/HealthOk'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /health/ready:
+    get:
+      operationId: healthReady
+      summary: БД доступна, ревизия схемы ожидаемая
+      description: Проверка БД и `alembic_version` с тайм-аутом 1 с.
+      responses:
+        '200': {$ref: '#/components/responses/HealthOk'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Ровно один заголовок; сравнение за постоянное время
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Ровно один заголовок; регистр значим
+      schema: {type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+    PaymentId:
+      name: payment_id
+      in: path
+      required: true
+      description: UUID платежа
+      schema:
+        type: string
+        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    WebhookId:
+      name: X-Webhook-Id
+      in: header
+      required: true
+      description: Равен event_id в теле
+      schema: {type: string, format: uuid}
+    WebhookTimestamp:
+      name: X-Webhook-Timestamp
+      in: header
+      required: true
+      description: Секунды Unix момента отправки
+      schema: {type: string, pattern: '^[0-9]{1,12}$'}
+    WebhookAttempt:
+      name: X-Webhook-Attempt
+      in: header
+      required: true
+      description: Номер попытки 1…3 (диагностика)
+      schema: {type: string, enum: ['1', '2', '3']}
+    WebhookSignature:
+      name: X-Webhook-Signature
+      in: header
+      required: true
+      description: v1= + hex(HMAC_SHA256(secret, timestamp + "." + raw_body))
+      schema: {type: string, pattern: '^v1=[0-9a-f]{64}$'}
+
+  headers:
+    XRequestId:
+      description: Новый UUIDv7 на каждый ответ
+      required: true
+      schema: {type: string, format: uuid}
+    CacheControl:
+      description: Всегда no-store
+      required: true
+      schema: {type: string, const: no-store}
+    Location:
+      description: Путь к созданному платежу
+      required: true
+      schema: {type: string}
+    IdempotencyReplayed:
+      description: true для повтора с тем же ключом
+      required: true
+      schema: {type: string, enum: ['true', 'false']}
+    RetryAfter:
+      description: Секунды до повтора
+      required: true
+      schema: {type: string, const: '2'}
+    WwwAuthenticate:
+      description: Схема аутентификации
+      required: true
+      schema: {type: string, const: ApiKey}
+
+  responses:
+    BadRequest:
+      description: Некорректный JSON или Idempotency-Key
+      headers: &common
+        X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+      content: &problem
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    Unauthorized:
+      description: Нет единственного корректного X-API-Key
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        WWW-Authenticate: {$ref: '#/components/headers/WwwAuthenticate'}
+      content: *problem
+    Conflict:
+      description: Ключ использован для другого запроса
+      headers: *common
+      content: *problem
+    TooLarge:
+      description: Тело больше 16384 байт
+      headers: *common
+      content: *problem
+    UnsupportedMediaType:
+      description: Неподдерживаемый Content-Type или Content-Encoding
+      headers: *common
+      content: *problem
+    UnprocessableCreate:
+      description: Поля не прошли проверку или адрес webhook запрещён
+      headers: *common
+      content: *problem
+    InternalError:
+      description: Внутренняя ошибка
+      headers: *common
+      content: *problem
+    Unavailable:
+      description: БД недоступна или истёк тайм-аут
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/XRequestId'}
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content: *problem
+    HealthOk:
+      description: Готов
+      headers: *common
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Health'}
+
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+    Timestamp:
+      type: string
+      format: date-time
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'
+      examples: ['2026-12-11T12:00:00.000000Z']
+    Amount:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,11})\.[0-9]{2}$'
+      examples: ['1500.00']
+    PaymentStatus:
+      type: string
+      enum: [pending, succeeded, failed]
+
+    PaymentCreate:
+      type: object
+      additionalProperties: false
+      required: [amount, currency, webhook_url]
+      properties:
+        amount:
+          description: |
+            От 0.01 до 999999999999.99. Предпочтительна десятичная строка без знака,
+            пробелов и ведущих нулей с 0–2 знаками дроби. JSON-число допустимо, если точно
+            представимо в целых сотых. Округление запрещено.
+          anyOf:
+            - type: string
+              pattern: '^(0|[1-9][0-9]{0,11})(\.[0-9]{1,2})?$'
+            - type: number
+              minimum: 0.01
+              maximum: 999999999999.99
+        currency:
+          type: string
+          enum: [RUB, USD, EUR]
+        description:
+          type: string
+          maxLength: 500
+          default: ''
+          description: До 500 code points Unicode, пробелы сохраняются
+        metadata:
+          type: object
+          default: {}
+          description: |
+            До 4096 байт после канонизации RFC 8785 и не более 5 уровней контейнеров.
+            Хранится каноническая форма: `1.0` вернётся как `1`.
+        webhook_url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Абсолютный http(s) URL, проверяется политикой адресов (спецификация §7.2)
+
+    PaymentAccepted:
+      type: object
+      additionalProperties: false
+      required: [payment_id, status, created_at]
+      properties:
+        payment_id: {$ref: '#/components/schemas/Uuid'}
+        status: {$ref: '#/components/schemas/PaymentStatus'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+
+    WebhookState:
+      type: object
+      additionalProperties: false
+      required: [event_id, status, attempts, next_attempt_at, delivered_at]
+      properties:
+        event_id:
+          anyOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+        status:
+          type: string
+          enum: [not_ready, scheduled, retry, delivered, dead_letter]
+        attempts: {type: integer, minimum: 0, maximum: 3}
+        next_attempt_at:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        delivered_at:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+
+    Payment:
+      type: object
+      additionalProperties: false
+      required: [payment_id, amount, currency, description, metadata, webhook_url, status,
+                 failure_code, created_at, processed_at, webhook]
+      properties:
+        payment_id: {$ref: '#/components/schemas/Uuid'}
+        amount: {$ref: '#/components/schemas/Amount'}
+        currency: {type: string, enum: [RUB, USD, EUR]}
+        description: {type: string, maxLength: 500}
+        metadata: {type: object}
+        webhook_url: {type: string, maxLength: 2048}
+        status: {$ref: '#/components/schemas/PaymentStatus'}
+        failure_code:
+          anyOf:
+            - type: string
+              enum: [declined, processing_exhausted]
+            - type: 'null'
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        processed_at:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        webhook: {$ref: '#/components/schemas/WebhookState'}
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, const: ok}
+
+    ProblemFieldError:
+      type: object
+      additionalProperties: false
+      required: [field, reason]
+      properties:
+        field: {type: string}
+        reason: {type: string}
+
+    Problem:
+      type: object
+      additionalProperties: false
+      description: RFC 9457. Входные значения клиента в ответ не попадают.
+      required: [type, title, status, code, request_id]
+      properties:
+        type: {type: string, pattern: '^urn:payments:error:[a-z_]+$'}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        code: {type: string}
+        request_id: {$ref: '#/components/schemas/Uuid'}
+        errors:
+          anyOf:
+            - type: array
+              items: {$ref: '#/components/schemas/ProblemFieldError'}
+            - type: 'null'
+
+    PaymentEventData:
+      type: object
+      additionalProperties: false
+      required: [payment_id, amount, currency, status, failure_code, processed_at]
+      properties:
+        payment_id: {type: string}
+        amount: {type: string}
+        currency: {type: string, enum: [RUB, USD, EUR]}
+        status: {type: string, enum: [succeeded, failed]}
+        failure_code:
+          anyOf:
+            - type: string
+              enum: [declined, processing_exhausted]
+            - type: 'null'
+        processed_at: {type: string}
+
+    PaymentEvent:
+      type: object
+      additionalProperties: false
+      description: Каноническая сериализация RFC 8785, одинакова для всех повторов
+      required: [event_id, event_type, api_version, created_at, data]
+      properties:
+        event_id: {type: string}
+        event_type: {type: string, enum: [payment.succeeded, payment.failed]}
+        api_version: {type: string, const: v1}
+        created_at: {type: string}
+        data: {$ref: '#/components/schemas/PaymentEventData'}
