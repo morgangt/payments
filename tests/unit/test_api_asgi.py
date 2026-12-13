@@ -172,9 +172,17 @@ def test_invalid_settings_exit_before_uvicorn(monkeypatch: pytest.MonkeyPatch) -
 def test_process_start_failure_is_json_without_traceback(
     tmp_path: Path, env: dict[str, str], error_code: str
 ) -> None:
+    # Nothing of the developer's environment reaches the child except coverage's own
+    # variables: the entry point is measured in the child process (test plan §9.1).
+    measured = {name: value for name, value in os.environ.items() if name.startswith("COVERAGE_")}
     result = subprocess.run(
         [sys.executable, "-m", "payments.api"],
-        env={"PATH": os.environ.get("PATH", ""), "SECRETS_DIR": str(tmp_path), **env},
+        env={
+            **measured,
+            "PATH": os.environ.get("PATH", ""),
+            "SECRETS_DIR": str(tmp_path),
+            **env,
+        },
         capture_output=True,
         timeout=60,
         check=False,
