@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from payments.domain.constants import FailureCode, PaymentStatus, WebhookStatus
+from payments.domain.transitions import ProcessOutcome
 
 
 class StorageUnavailable(Exception):
@@ -74,4 +75,36 @@ class PaymentRepository(Protocol):
 
     async def ready(self) -> bool:
         """Database reachable and the schema revision is the expected one."""
+        ...
+
+
+# A technical failure is not a value: it can only be expressed by raising
+# GatewayUnavailableBeforeExecution, so the stage cannot mistake it for a business result.
+type GatewayOutcome = Literal[ProcessOutcome.SUCCEEDED, ProcessOutcome.DECLINED]
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayRequest:
+    """One ``payment.process`` attempt as seen by the gateway (spec §6.2).
+
+    ``simulate_decline`` is the draw stored in T1. Amount and currency are what a real
+    provider would need; the emulator must not derive the outcome from them. Description,
+    metadata and request headers are deliberately absent.
+    """
+
+    payment_id: UUID
+    attempt: int
+    amount: Decimal
+    currency: str
+    simulate_decline: bool
+
+
+class PaymentGateway(Protocol):
+    async def charge(self, request: GatewayRequest) -> GatewayOutcome:
+        """Run the operation outside any transaction.
+
+        Returns ``SUCCEEDED`` or ``DECLINED`` (a final business result). Raises
+        :class:`~payments.domain.errors.GatewayUnavailableBeforeExecution` when the gateway
+        is known not to have executed the operation, so the stage may be retried.
+        """
         ...
