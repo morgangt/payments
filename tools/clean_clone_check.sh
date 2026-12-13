@@ -5,7 +5,7 @@
 #   tools/clean_clone_check.sh [--results DIR] [SOURCE [REF]]   # default: this repo at HEAD
 #   tools/clean_clone_check.sh --print-blocks [README]
 #   tools/clean_clone_check.sh --record-result DIR passed|failed
-#   tools/clean_clone_check.sh --scan-secrets ROOT LOG
+#   tools/clean_clone_check.sh --scan-secrets [--container] ROOT LOG
 #
 # SOURCE is a path or URL that `git clone` accepts, REF a branch, tag or commit (a branch of a
 # local SOURCE is found as origin/REF). Only committed content is checked: the clone has no
@@ -37,10 +37,16 @@
 # rejected no call for a bad signature (it records only calls with a valid signature, §7.1);
 # the QA reports exist in artifacts/; no value of .secrets*/ appears in artifacts/ or in the
 # log (QA-06 "без секретов"; read by a uid 10001 container without network, from read-only
-# mounts, and only the file names of hits are reported). `--scan-secrets ROOT LOG` runs the
-# same scan on the host (exit 1 on a hit). The webhook mock and the database are read from inside
-# their containers (python -m payments.tools.diag, python -m webhook_mock.cli): no Python is
-# needed on the host. Secrets are never printed.
+# mounts, and only the file names of hits are reported). The scan passes only if both targets
+# (ROOT/artifacts/ and LOG) exist and were read completely, every entry under .secrets*/ was
+# read as a usable value (see SCAN_SECRETS) and there was at least one: a scan that read
+# nothing has checked nothing. `--scan-secrets --container ROOT LOG` runs the same container
+# scan on ROOT; `--scan-secrets ROOT LOG` runs it with the host user's permissions, which after
+# bootstrap (.secrets*/ are 0700 of uid 10001) read no secret and so fail. Both exit 1 on a
+# hit or on any of the problems above. The webhook mock and the database are read
+# from inside their containers (python -m payments.tools.diag, python -m webhook_mock.cli): no
+# Python is needed on the host. Secrets are never printed, nor passed in an argument or the
+# environment of a process (the host's /proc/*/cmdline shows those).
 #
 # Teardown always runs (also on failure or Ctrl-C), unless CLEAN_CLONE_KEEP=1: `down -v` of
 # every project, removal of the images built under IMAGE_TAG and of the projects' untagged
@@ -136,35 +142,136 @@ record_result() {
     printf 'clean-clone: %s %s recorded in %s (run %s)\n' "$CASE_ID" "$outcome" "$file" "$run_id" >&2
 }
 
-# SCAN_SECRETS (sh, args ROOT LOG): every value of ROOT/.secrets*/* searched as a fixed string
-# in ROOT/artifacts/ and LOG; prints the files that contain one, never the value, and
-# "unreadable: PATH" when a target could not be read completely (that is no pass either).
+# SCAN_SECRETS (sh, args ROOT LOG, absolute paths): the value of every file under
+# ROOT/.secrets*/ searched as a fixed string in ROOT/artifacts/ and LOG. Hidden and nested
+# files count too (a leftover .NAME.*.partial of bootstrap holds a secret as well). A value is
+# the whole file without trailing whitespace, as the readers take it (settings.read_secret,
+# §8.2); an empty file and one with more than one line left (no secret has one) are unusable,
+# and so is anything under .secrets*/ that is not a regular file (a symlink is not followed).
+# grep -r does not follow symlinks inside artifacts/ either: one could lead back to the secrets
+# or out of the tree. Prints the files that contain a value, never the value itself, and a
+# tagged line per finding: "read: FILE" for every value searched, "missing: TARGET",
+# "unreadable: PATH", "empty: FILE", "multi-line: FILE" and "not-a-file: PATH". The value
+# reaches grep through a pipe as the only line of its pattern file (an empty pattern would
+# match everything), never as an argument; the shell holds it in no variable either.
 readonly SCAN_SECRETS='
 root=$1 log=$2
-for secret in "$root"/.secrets/* "$root"/.secrets-test/*; do
-    [ -f "$secret" ] || continue
-    value=$(head -n 1 "$secret" | tr -d "\r") || continue
-    [ -n "$value" ] || continue
-    for target in "$root/artifacts" "$log"; do
-        [ -e "$target" ] || continue
-        grep -rlF -e "$value" -- "$target" 2>/dev/null
-        [ $? -le 1 ] || echo "unreadable: $target"
+value() {
+    awk "{ sub(/[[:space:]]+\$/, \"\"); line[NR] = \$0; if (\$0 != \"\") last = NR }
+        END { if (last == 1) print line[1]; else exit (last ? 4 : 3) }" "$1" 2>/dev/null
+}
+for target in "$root/artifacts" "$log"; do
+    [ -e "$target" ] || echo "missing: $target"
+done
+for dir in "$root/.secrets" "$root/.secrets-test"; do
+    [ -e "$dir" ] || continue
+    if [ ! -d "$dir" ] || [ ! -r "$dir" ] || [ ! -x "$dir" ] || ! find "$dir" >/dev/null 2>&1; then
+        echo "unreadable: $dir"
+        continue
+    fi
+    find "$dir" -mindepth 1 ! -type d | while IFS= read -r secret; do
+        if [ -L "$secret" ] || [ ! -f "$secret" ]; then
+            echo "not-a-file: $secret"
+            continue
+        fi
+        value "$secret" >/dev/null
+        case $? in
+            0) echo "read: $secret" ;;
+            3) echo "empty: $secret" && continue ;;
+            4) echo "multi-line: $secret" && continue ;;
+            *) echo "unreadable: $secret" && continue ;;
+        esac
+        for target in "$root/artifacts" "$log"; do
+            [ -e "$target" ] || continue
+            value "$secret" | grep -rlF -f - -- "$target" 2>/dev/null
+            [ $? -le 1 ] || echo "unreadable: $target"
+        done
     done
 done | sort -u
 '
 
-# scan_secrets_host ROOT LOG: the scan with the host's permissions (the unit tests use it).
-scan_secrets_host() {
-    local hits
-    hits="$(sh -c "$SCAN_SECRETS" sh "$1" "$2")"
-    [[ -z "$hits" ]] && return 0
-    while IFS= read -r hit; do
-        case "$hit" in
-            unreadable:*) printf 'secret scan could not read %s\n' "${hit#unreadable: }" >&2 ;;
-            *) printf 'secret value found in %s\n' "$hit" >&2 ;;
+# scan_findings ROOT LOG [SEEN_ROOT SEEN_LOG] < SCAN OUTPUT: what is wrong, one message per
+# line (nothing when the scan passed); status 1 on a hit, on any other finding but "read" and
+# when no secret value was read at all. SEEN_ROOT and SEEN_LOG are ROOT and LOG as the scan saw
+# them.
+scan_findings() {
+    local root="$1" log="$2" seen_root="${3:-$1}" seen_log="${4:-$2}" line tag path
+    local values=0 bad=0
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        case "$line" in
+            read:\ * | missing:\ * | unreadable:\ * | empty:\ * | multi-line:\ * | not-a-file:\ *)
+                tag="${line%%: *}"
+                path="${line#*: }"
+                ;;
+            *)
+                tag=hit
+                path="$line"
+                ;;
         esac
-    done <<<"$hits"
-    return 1
+        if [[ "$path" == "$seen_log" ]]; then
+            path="$log"
+        elif [[ "$path" == "$seen_root"/* ]]; then
+            path="$root${path#"$seen_root"}"
+        fi
+        case "$tag" in
+            read)
+                values=$((values + 1))
+                continue
+                ;;
+            missing) printf 'secret scan target is missing: %s\n' "$path" ;;
+            unreadable) printf 'secret scan could not read %s\n' "$path" ;;
+            empty) printf 'secret file is empty: %s\n' "$path" ;;
+            multi-line) printf 'unexpected multi-line secret: %s\n' "$path" ;;
+            not-a-file) printf 'not a regular secret file: %s\n' "$path" ;;
+            *) printf 'secret value found in %s\n' "$path" ;;
+        esac
+        bad=1
+    done
+    if [[ $values -eq 0 ]]; then
+        printf 'secret scan read no secret value in %s/.secrets*/: nothing was checked\n' "$root"
+        bad=1
+    fi
+    return "$bad"
+}
+
+# scan_secrets_host ROOT LOG: the scan with the host user's permissions (the unit tests use it).
+scan_secrets_host() {
+    local out
+    out="$(sh -c "$SCAN_SECRETS" sh "$1" "$2")"
+    scan_findings "$1" "$2" <<<"$out" >&2
+}
+
+# scan_secrets_container ROOT LOG DOCKERFILE: the scan as uid 10001, the owner of secrets and
+# reports after bootstrap, in a throw-away container of DOCKERFILE's base image without network
+# or capabilities, on a read-only mount of ROOT (an absolute path); LOG, a file of the host
+# user, comes in on stdin (a missing or unreadable LOG is reported, and the rest still
+# scanned). Messages as scan_findings; status 1 also when the scan did not run.
+scan_secrets_container() {
+    local root="$1" log="$2" input="$2" note="" base out
+    if [[ "$root" == *:* ]]; then
+        printf 'secret scan did not run: %s contains ":", which docker run -v cannot mount\n' "$root"
+        return 1
+    fi
+    base="$(sed -n 's/^ARG PYTHON_IMAGE=//p' "$3" 2>/dev/null | head -n 1)"
+    if [[ -z "$base" ]]; then
+        printf 'secret scan did not run: no ARG PYTHON_IMAGE in %s\n' "$3"
+        return 1
+    fi
+    if [[ ! -e "$log" ]]; then
+        note="missing: $log"
+        input=/dev/null
+    elif [[ ! -f "$log" || ! -r "$log" ]]; then
+        note="unreadable: $log"
+        input=/dev/null
+    fi
+    if ! out="$(docker run --rm --network none --user 10001:10001 --cap-drop ALL \
+        --security-opt no-new-privileges:true -i -v "$root:/clone:ro" --entrypoint sh "$base" \
+        -c 'cat >/tmp/cc-log || exit 1'"$SCAN_SECRETS" sh /clone /tmp/cc-log <"$input")"; then
+        printf 'secret scan did not run (docker run failed)\n'
+        return 1
+    fi
+    scan_findings "$root" "$log" /clone /tmp/cc-log <<<"$out"$'\n'"$note"
 }
 
 if [[ "${1:-}" == "--print-blocks" ]]; then
@@ -177,8 +284,22 @@ if [[ "${1:-}" == "--record-result" ]]; then
     exit $?
 fi
 if [[ "${1:-}" == "--scan-secrets" ]]; then
-    [[ $# -eq 3 && -d "$2" ]] || usage
-    scan_secrets_host "$2" "$3"
+    shift
+    container=0
+    if [[ "${1:-}" == "--container" ]]; then
+        container=1
+        shift
+    fi
+    [[ $# -eq 2 && -d "$1" ]] || usage
+    # Absolute paths in the findings, so none can pass for a tagged line of the scan.
+    root="$(cd "$1" && pwd)"
+    log="$2"
+    [[ "$log" == /* ]] || log="$PWD/$log"
+    if [[ $container -eq 1 ]]; then
+        scan_secrets_container "$root" "$log" "$SELF_DIR/../Dockerfile" >&2
+    else
+        scan_secrets_host "$root" "$log"
+    fi
     exit $?
 fi
 [[ "${1:-}" == -h || "${1:-}" == --help ]] && usage
@@ -417,28 +538,14 @@ if [[ -s "$CLONE/artifacts/qa-summary.json" ]]; then
     say "qa-summary.json: $(tr -d ' \n' <"$CLONE/artifacts/qa-summary.json" | grep -o '"status":"[a-z_]*"' | head -n 1)"
 fi
 
-# No secret value in the reports or the log (QA-06). Secrets and reports belong to uid 10001,
-# so the scan runs as that uid, without network, on a read-only mount of the clone; the log
-# (the host user's file) comes in on stdin.
-scan_base="$(sed -n 's/^ARG PYTHON_IMAGE=//p' "$CLONE/Dockerfile" 2>/dev/null | head -n 1)"
-if [[ -z "$scan_base" ]]; then
-    problem "secret scan did not run: no ARG PYTHON_IMAGE in Dockerfile"
-elif hits="$(docker run --rm --network none --user 10001:10001 --cap-drop ALL \
-    --security-opt no-new-privileges:true -i -v "$CLONE:/clone:ro" --entrypoint sh "$scan_base" \
-    -c 'cat >/tmp/cc-log || exit 1'"$SCAN_SECRETS" sh /clone /tmp/cc-log <"$LOG" 2>>"$LOG")"; then
-    if [[ -z "$hits" ]]; then
-        say "ok   no secret value in artifacts/ or the log"
-    else
-        while IFS= read -r hit; do
-            hit="${hit/\/tmp\/cc-log/$LOG}"
-            case "$hit" in
-                unreadable:*) problem "secret scan could not read ${hit#unreadable: /clone/}" ;;
-                *) problem "secret value found in ${hit#/clone/}" ;;
-            esac
-        done <<<"$hits"
-    fi
+# No secret value in the reports or the log (QA-06): secrets and reports belong to uid 10001,
+# so the scan runs as that uid in a container.
+if findings="$(scan_secrets_container "$CLONE" "$LOG" "$CLONE/Dockerfile" 2>>"$LOG")"; then
+    say "ok   no secret value of .secrets*/ in artifacts/ or the log"
 else
-    problem "secret scan did not run (see the log)"
+    while IFS= read -r finding; do
+        [[ -z "$finding" ]] || problem "$finding"
+    done <<<"$findings"
 fi
 
 # --- 4. verdict ----------------------------------------------------------------------------
