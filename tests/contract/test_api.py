@@ -182,14 +182,6 @@ async def test_unknown_and_malformed_uuid() -> None:
         assert body["errors"] == [{"field": "payment_id", "reason": "invalid_uuid"}]
 
 
-class _NoBody:
-    """ASGI receive that fails the test if the body is ever read."""
-
-    def __init__(self, inner: Any) -> None:
-        self.inner = inner
-        self.read = False
-
-
 @pytest.mark.case("API-06")
 @pytest.mark.parametrize(
     ("method", "path"),
@@ -345,6 +337,14 @@ async def test_unknown_path_and_wrong_method() -> None:
         wrong = await c.put(URL, headers=HEADERS, content=b"{}")
         wrong_get = await c.delete(f"{URL}/{uuid7()}", headers=HEADERS)
         list_get = await c.get(URL, headers=HEADERS)
+        slashed = [
+            await c.post(f"{URL}/", headers={**HEADERS, "Host": "evil.example"}, json=BODY),
+            await c.get(f"{URL}/{uuid7()}/", headers=HEADERS),
+            await c.get("/health/live/", headers=HEADERS),
+        ]
+    for response in slashed:
+        _problem(response, 404, "not_found")
+        assert "location" not in response.headers
     _problem(missing, 404, "not_found")
     _problem(wrong, 405, "method_not_allowed")
     assert wrong.headers["allow"] == "POST"
@@ -462,7 +462,8 @@ async def test_all_errors_are_reported_without_values() -> None:
         r = await post(c, bad)
     body = _problem(r, 422, "validation_error")
     assert {e["field"] for e in body["errors"]} == set(bad)
-    assert "XXX" not in r.text and "-5" not in r.text
+    text = r.text.replace(body["request_id"], "")  # a UUID may contain "-5"
+    assert "XXX" not in text and "-5" not in text
 
 
 @pytest.mark.case("VAL-08")
@@ -563,46 +564,115 @@ async def test_rejected_before_storage(raw: bytes, status: int) -> None:
     assert repo.inserted == []
 
 
+def _padded(size: int) -> bytes:
+    body = json.dumps(BODY).encode()
+    return body + b" " * (size - len(body))
+
+
 @pytest.mark.case("VAL-13")
 async def test_body_size_limit_with_content_length() -> None:
-    app, _ = build()
-    base = json.dumps({**BODY, "description": ""}).encode()
-    pad = 16384 - len(base) - len(',"metadata":{"p":""}')
-    exact = json.dumps(
-        {**BODY, "description": "", "metadata": {"p": "a" * pad}}, separators=(",", ":")
-    ).encode()
-    exact = exact.replace(b'","metadata', b'", "metadata', 0)
+    app, repo = build()
     async with client(app) as c:
-        padded = exact + b" " * (16384 - len(exact))
-        ok = await post(c, raw=padded, key="ok")
-        too_big = await post(c, raw=padded + b" ", key="big")
-    assert len(padded) == 16384
-    assert ok.status_code in {202, 422}  # within the limit: reaches validation
+        ok = await post(c, raw=_padded(16384), key="ok")
+        too_big = await post(c, raw=_padded(16385), key="big")
+    assert ok.status_code == 202
     _problem(too_big, 413, "body_too_large")
+    assert len(repo.inserted) == 1
 
 
 @pytest.mark.case("VAL-13")
-async def test_body_size_limit_chunked() -> None:
+@pytest.mark.parametrize(("size", "status"), [(16384, 202), (16385, 413)])
+async def test_body_size_limit_chunked(size: int, status: int) -> None:
     app, repo = build()
-    sent = 0
+    body = _padded(size)
 
-    async def chunks(total: int) -> Any:
-        nonlocal sent
-        for _ in range(total // 1024):
-            sent += 1024
-            yield b" " * 1024
-        yield json.dumps(BODY).encode()
+    async def chunks() -> Any:
+        for start in range(0, len(body), 1000):
+            yield body[start : start + 1000]
 
     async with client(app) as c:
-        r = await c.post(
-            URL, content=chunks(17 * 1024), headers={**HEADERS, "Idempotency-Key": "c"}
-        )
-        ok = await c.post(
-            URL, content=chunks(8 * 1024), headers={**HEADERS, "Idempotency-Key": "d"}
-        )
-    _problem(r, 413, "body_too_large")
-    assert ok.status_code == 202
-    assert len(repo.inserted) == 1
+        r = await c.post(URL, content=chunks(), headers={**HEADERS, "Idempotency-Key": "c"})
+    assert "content-length" not in r.request.headers
+    assert r.status_code == status
+    assert len(repo.inserted) == (1 if status == 202 else 0)
+
+
+@pytest.mark.case("VAL-13")
+@pytest.mark.parametrize("declared", ["0000000100", "00000000000000000016384"])
+async def test_content_length_with_leading_zeros(declared: str) -> None:
+    sent: list[dict[str, Any]] = []
+    body = json.dumps(BODY).encode()
+    app, _ = build()
+
+    async def receive() -> Any:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    await app(_scope([(b"content-length", declared.encode())]), receive, send)
+    assert sent[0]["status"] == 202
+
+
+def _scope(extra: list[tuple[bytes, bytes]]) -> dict[str, Any]:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": URL,
+        "raw_path": URL.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 1),
+        "headers": [
+            (b"host", b"testserver"),
+            (b"x-api-key", API_KEY.encode()),
+            (b"content-type", b"application/json"),
+            (b"idempotency-key", b"raw"),
+            *extra,
+        ],
+    }
+
+
+async def test_non_ascii_content_length_is_not_a_server_error() -> None:
+    sent: list[dict[str, Any]] = []
+    app, _ = build()
+
+    async def receive() -> Any:
+        return {"type": "http.request", "body": json.dumps(BODY).encode(), "more_body": False}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    await app(_scope([(b"content-length", "\u00b2".encode("latin-1"))]), receive, send)
+    assert sent[0]["status"] == 202
+
+
+async def test_client_disconnect_mid_upload_is_not_a_server_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sent: list[dict[str, Any]] = []
+    app, repo = build()
+    messages = iter(
+        [
+            {"type": "http.request", "body": b'{"amount"', "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive() -> Any:
+        return next(messages)
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    await app(_scope([]), receive, send)
+    assert sent[0]["status"] != 500
+    assert repo.inserted == []
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
 @pytest.mark.case("VAL-13")
@@ -639,6 +709,23 @@ class TestIdempotency:
             second = await post(c)
         assert second.json() == {**first, "status": "succeeded"}
         assert second.headers["idempotency-replayed"] == "true"
+
+    @pytest.mark.case("IDE-02")
+    async def test_replay_after_failure_keeps_failure(self) -> None:
+        app, repo = build()
+        async with client(app) as c:
+            first = (await post(c)).json()
+            repo.finish(
+                UUID(first["payment_id"]),
+                status=PaymentStatus.FAILED,
+                failure_code=FailureCode.DECLINED,
+            )
+            second = await post(c)
+            current = await c.get(f"{URL}/{first['payment_id']}", headers=HEADERS)
+        assert second.status_code == 202
+        assert second.json() == {**first, "status": "failed"}
+        assert current.json()["failure_code"] == "declined"
+        assert len(repo.inserted) == 1
 
     @pytest.mark.case("IDE-03")
     async def test_equivalent_bodies_replay(self) -> None:
@@ -684,7 +771,8 @@ class TestIdempotency:
             await post(c)
             r = await post(c, {**BODY, **change})
         body = _problem(r, 409, "idempotency_conflict")
-        assert "1042" not in r.text and "webhook" not in json.dumps(body)
+        text = r.text.replace(body["request_id"], "")  # a UUID may contain "1042"
+        assert "1042" not in text and "webhook" not in json.dumps(body)
         assert len(repo.inserted) == 1
         assert repo.inserted[0].currency == "RUB"
 

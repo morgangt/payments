@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 
 from payments.api.errors import ProblemError
 from payments.domain.constants import IDEMPOTENCY_KEY_PATTERN, MAX_BODY_BYTES
@@ -30,18 +30,27 @@ def check_content_type(request: Request) -> None:
         raise ProblemError(415, "unsupported_media_type")
 
 
+class ClientGone(Exception):
+    """The client went away mid-upload; nothing is answered or logged as an error."""
+
+
 async def read_limited_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes:
     """413 from Content-Length without reading; otherwise stream and stop at the limit."""
     declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and (len(declared) > 9 or int(declared) > limit):
-        raise ProblemError(413, "body_too_large")
+    if declared is not None and declared.isascii() and declared.isdigit():
+        significant = declared.lstrip("0")
+        if len(significant) > 9 or int(significant or "0") > limit:
+            raise ProblemError(413, "body_too_large")
     chunks: list[bytes] = []
     size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > limit:
-            raise ProblemError(413, "body_too_large")
-        chunks.append(chunk)
+    try:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise ProblemError(413, "body_too_large")
+            chunks.append(chunk)
+    except ClientDisconnect:
+        raise ClientGone from None
     return b"".join(chunks)
 
 
