@@ -15,6 +15,11 @@ init script runs, so the role gets whole tables. Instead of column grants, what 
 pinned here and in ``tools/stack_check.sh``: SELECT on ``payments`` and ``outbox`` and
 nothing else in schema ``app``, so a table added by a later migration fails this test until
 its exposure to diagnostics is decided.
+
+What keeps the role from writing are its privileges, large objects included. Read-only
+transactions and the timeouts are only defaults: a session may change them, and PostgreSQL lets
+a role ``ALTER ROLE ... SET`` its own. So the role settings are pinned from the administrator's
+side (as in ``tools/stack_check.sh``), and a role that changed its own shows up there.
 """
 
 from __future__ import annotations
@@ -63,6 +68,46 @@ SECRET_NAMES: Final = (
 READY_TIMEOUT_SECONDS: Final = 90.0
 CONNECTION_LIMIT: Final = 3
 PRIVILEGES: Final = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+# The settings tools/init-db.sh gives each role, for every database ("*"); nothing else.
+ROLE_SETTINGS: Final = {
+    ("migrator", "*"): ["TimeZone=UTC", "search_path=app"],
+    ("payments_api", "*"): [
+        "TimeZone=UTC",
+        "idle_in_transaction_session_timeout=15s",
+        "lock_timeout=3s",
+        "search_path=app",
+        "statement_timeout=5s",
+    ],
+    ("payments_worker", "*"): [
+        "TimeZone=UTC",
+        "idle_in_transaction_session_timeout=15s",
+        "lock_timeout=5s",
+        "search_path=app",
+        "statement_timeout=10s",
+    ],
+    (DIAG, "*"): [
+        "TimeZone=UTC",
+        "default_transaction_read_only=on",
+        "idle_in_transaction_session_timeout=30s",
+        "lock_timeout=5s",
+        "search_path=app",
+        "statement_timeout=5s",
+    ],
+}
+CONNECTION_LIMITS: Final = {"migrator": -1, "payments_api": -1, "payments_worker": -1, DIAG: 3}
+# Server-side large-object functions that create, open or change one.
+LO_WRITERS: Final = (
+    "lo_creat",
+    "lo_create",
+    "lo_from_bytea",
+    "lo_import",
+    "lo_open",
+    "lo_put",
+    "lowrite",
+    "lo_truncate",
+    "lo_truncate64",
+    "lo_unlink",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,8 +126,8 @@ class Cluster:
             database=database,
         )
 
-    async def admin(self) -> asyncpg.Connection:
-        return await self.connect(ADMIN, "db_admin_password")
+    async def admin(self, database: str = DATABASE) -> asyncpg.Connection:
+        return await self.connect(ADMIN, "db_admin_password", database)
 
     async def as_diag(self) -> asyncpg.Connection:
         return await self.connect(DIAG, "db_diag_password")
@@ -306,6 +351,72 @@ async def test_no_more_connections_than_the_limit(cluster: Cluster) -> None:
         assert await connection.fetchval("SELECT 1") == 1
 
 
+async def _role_settings(admin: asyncpg.Connection) -> dict[tuple[str, str], list[str]]:
+    """Every row of pg_db_role_setting: (role or "*", database or "*") -> sorted settings."""
+    rows = await admin.fetch(
+        """
+        SELECT coalesce(r.rolname, '*') AS role, coalesce(d.datname, '*') AS database, s.setconfig
+          FROM pg_db_role_setting s
+          LEFT JOIN pg_roles r ON r.oid = s.setrole
+          LEFT JOIN pg_database d ON d.oid = s.setdatabase
+        """
+    )
+    return {(row["role"], row["database"]): sorted(row["setconfig"]) for row in rows}
+
+
+async def test_role_settings_are_exactly_the_defaults_of_the_init_script(
+    cluster: Cluster,
+) -> None:
+    """No per-database override, no database-wide setting, nothing changed or added."""
+    admin = await cluster.admin()
+    try:
+        settings = await _role_settings(admin)
+        limits = await admin.fetch(
+            "SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname = ANY($1::text[])",
+            list(CONNECTION_LIMITS),
+        )
+    finally:
+        await admin.close()
+    assert settings == ROLE_SETTINGS
+    assert dict(tuple(row) for row in limits) == CONNECTION_LIMITS
+
+
+@pytest.mark.parametrize(
+    ("statement", "changed", "restore"),
+    [
+        (
+            "ALTER ROLE payments_diag SET statement_timeout = 0",
+            (DIAG, "*"),
+            "ALTER ROLE payments_diag SET statement_timeout = '5s'",
+        ),
+        (
+            "ALTER ROLE payments_diag IN DATABASE payments SET default_transaction_read_only = off",
+            (DIAG, DATABASE),
+            "ALTER ROLE payments_diag IN DATABASE payments RESET ALL",
+        ),
+    ],
+    ids=["own-default", "per-database-override"],
+)
+async def test_a_role_that_changes_its_own_defaults_is_caught(
+    cluster: Cluster, statement: str, changed: tuple[str, str], restore: str
+) -> None:
+    """PostgreSQL lets any role ALTER ROLE ... SET on itself; the pinned settings notice it."""
+    async with _as_diag(cluster) as connection:
+        await connection.execute("BEGIN READ WRITE")
+        await connection.execute(statement)
+        await connection.execute("COMMIT")
+    admin = await cluster.admin()
+    try:
+        tampered = await _role_settings(admin)
+    finally:
+        await admin.execute(restore)
+        restored = await _role_settings(admin)
+        await admin.close()
+    assert tampered != ROLE_SETTINGS
+    assert tampered[changed] != ROLE_SETTINGS.get(changed)
+    assert restored == ROLE_SETTINGS
+
+
 # --- privileges ---------------------------------------------------------------------------
 
 
@@ -401,6 +512,48 @@ async def test_no_create_or_temp_on_the_database_and_no_create_on_any_schema(
     }
 
 
+async def _large_object_writers(admin: asyncpg.Connection) -> list[tuple[str, str]]:
+    """(role, function) for every role but a superuser that may run a large-object writer."""
+    rows = await admin.fetch(
+        """
+        SELECT r.rolname, p.oid::regprocedure::text
+          FROM pg_roles r CROSS JOIN pg_proc p
+         WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname = ANY($1::text[])
+           AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
+         ORDER BY 1, 2
+        """,
+        list(LO_WRITERS),
+    )
+    return [tuple(row) for row in rows]
+
+
+@pytest.mark.case("DB-07")
+async def test_no_role_may_create_or_write_large_objects_in_any_database(
+    cluster: Cluster,
+) -> None:
+    """Also in template1 and so in a database created later (the integration tests' ones)."""
+    admin = await cluster.admin()
+    try:
+        assert (
+            await admin.fetchval(
+                "SELECT count(*) FROM pg_proc WHERE proname = ANY($1::text[])", list(LO_WRITERS)
+            )
+            == len(LO_WRITERS) + 1
+        )  # lo_import has two signatures
+        await admin.execute("CREATE DATABASE lo_check")
+        found: dict[str, list[tuple[str, str]]] = {}
+        for database in (DATABASE, "postgres", "template1", "lo_check"):
+            connection = await cluster.admin(database)
+            try:
+                found[database] = await _large_object_writers(connection)
+            finally:
+                await connection.close()
+    finally:
+        await admin.execute("DROP DATABASE IF EXISTS lo_check")
+        await admin.close()
+    assert found == {database: [] for database in found}
+
+
 @pytest.mark.case("DB-07")
 async def test_it_reads_the_tables_and_nothing_else(cluster: Cluster) -> None:
     async with _as_diag(cluster) as connection:
@@ -423,14 +576,23 @@ async def test_it_reads_the_tables_and_nothing_else(cluster: Cluster) -> None:
         "CREATE TABLE public.diag_scratch (i int)",
         "CREATE SCHEMA diag_scratch",
         "ALTER TABLE payments ADD COLUMN diag_scratch int",
+        "SELECT lo_create(0)",
+        "SELECT lo_creat(-1)",
+        "SELECT lo_from_bytea(0, 'diag')",
     ],
 )
 async def test_it_cannot_write_even_in_a_read_write_transaction(
     cluster: Cluster, statement: str
 ) -> None:
+    # EXECUTE is checked before a function runs; any other statement meets the session default.
+    first: type[asyncpg.PostgresError] = (
+        asyncpg.InsufficientPrivilegeError
+        if statement.startswith("SELECT lo_")
+        else asyncpg.ReadOnlySQLTransactionError
+    )
     async with _as_diag(cluster) as connection:
-        with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
-            await connection.execute(statement)  # the session default refuses first
+        with pytest.raises(first):
+            await connection.execute(statement)
         await connection.execute("BEGIN READ WRITE")
         try:
             with pytest.raises(asyncpg.InsufficientPrivilegeError):

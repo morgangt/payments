@@ -11,6 +11,10 @@
 --                    of init-db.sh; the test stack and isolated test databases go without)
 --   nobody           DELETE, TRUNCATE, REFERENCES, TRIGGER, DDL (runtime roles)
 --
+-- Large objects are not for any of them; tools/init-db.sh revokes their functions from PUBLIC
+-- in template1 and the main database (they belong to the administrator, not to whoever runs
+-- this file), and databases created later inherit that from template1.
+--
 -- Tables are created by migrator later, so their grants come from ALTER DEFAULT PRIVILEGES.
 -- `alembic_version` is created here, before those defaults: runtime roles may only read it
 -- (/health/ready), never write it.

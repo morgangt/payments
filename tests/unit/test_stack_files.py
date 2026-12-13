@@ -217,9 +217,30 @@ def test_init_script_runs_each_step_in_one_transaction() -> None:
         for line in _text("tools/init-db.sh").splitlines()
         if line.strip().startswith("psql_admin --")
     ]
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all("--single-transaction" in call for call in calls)
-    assert '--file="$SQL_FILE"' in calls[1]
+    assert '--file="$SQL_FILE"' in calls[-1]  # last: the healthcheck waits for its effects
+
+
+def test_large_object_writers_are_revoked_in_template1_and_the_main_database() -> None:
+    text = _text("tools/init-db.sh")
+    assert 'for database in postgres template1 "$POSTGRES_DB"; do' in text
+    assert "REVOKE EXECUTE ON FUNCTION $LO_WRITERS FROM PUBLIC" in text
+    listed = re.search(r"readonly LO_WRITERS='([^']*)'", text)
+    assert listed is not None
+    names = {item.split("(")[0].strip() for item in re.split(r",\s*(?![^()]*\))", listed[1])}
+    assert names == {
+        "lo_creat",
+        "lo_create",
+        "lo_from_bytea",
+        "lo_import",
+        "lo_open",
+        "lo_put",
+        "lowrite",
+        "lo_truncate",
+        "lo_truncate64",
+        "lo_unlink",
+    }
 
 
 @pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])

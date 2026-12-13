@@ -113,6 +113,13 @@ migrator() { psql_as migrator db_migrator_password postgres payments "$1"; }
 tester() { psql_as payments_test db_test_password postgres "${2:-payments}" "$1"; }
 
 readonly DENIED='permission denied|must be owner'
+# Every row of pg_db_role_setting as role|database|settings ('*' for all). Role settings are
+# defaults a role may change on itself (ALTER ROLE ... SET); this pins them from outside.
+readonly ROLE_SETTINGS_SQL="SELECT coalesce(r.rolname, '*'), coalesce(d.datname, '*'), array_to_string(s.setconfig, ',') FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase ORDER BY 1, 2"
+# Roles other than a superuser that may run a server-side large-object writer, one per line.
+readonly LO_WRITERS_SQL="SELECT r.rolname || ' ' || p.oid::regprocedure FROM pg_roles r CROSS JOIN pg_proc p WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname IN ('lo_creat', 'lo_create', 'lo_from_bytea', 'lo_import', 'lo_open', 'lo_put', 'lowrite', 'lo_truncate', 'lo_truncate64', 'lo_unlink') AND has_function_privilege(r.oid, p.oid, 'EXECUTE') ORDER BY 1"
+readonly API_SETTINGS='search_path=app,TimeZone=UTC,lock_timeout=3s,statement_timeout=5s,idle_in_transaction_session_timeout=15s'
+readonly WORKER_SETTINGS='search_path=app,TimeZone=UTC,lock_timeout=5s,statement_timeout=10s,idle_in_transaction_session_timeout=15s'
 readonly PAYMENT_ID=0193b8a0-0000-7000-8000-00000000c001
 readonly MESSAGE_ID=0193b8a0-0000-7000-8000-00000000c002
 readonly REQUEST_ID=0193b8a0-0000-7000-8000-00000000c003
@@ -346,6 +353,14 @@ expect "only payments_admin is a superuser; app roles cannot create roles, repli
 expect "no postgres/guest-style default role" "0" admin "SELECT count(*) FROM pg_roles WHERE rolname IN ('postgres', 'guest', 'admin')"
 expect "passwords are stored as SCRAM-SHA-256" "t" \
     admin "SELECT bool_and(rolpassword LIKE 'SCRAM-SHA-256\$%') FROM pg_authid WHERE rolcanlogin"
+expect "role settings: exactly those of init-db.sh, none per database or for a whole database" \
+    "$(printf '%s\n' 'migrator|*|search_path=app,TimeZone=UTC' "payments_api|*|$API_SETTINGS" \
+        'payments_test|*|search_path=app,TimeZone=UTC' "payments_worker|*|$WORKER_SETTINGS")" \
+    admin "$ROLE_SETTINGS_SQL"
+expect "large objects: only the administrator may create or write them (payments)" "" \
+    admin "$LO_WRITERS_SQL"
+expect "large objects: the same in template1, so in every database created later" "" \
+    psql_as payments_admin db_admin_password 127.0.0.1 template1 "$LO_WRITERS_SQL"
 expect "api session settings: 5s statement, 3s lock, 15s idle-in-transaction, UTC, search_path app" \
     "5s|3s|15s|UTC|app" api "SELECT current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout'), current_setting('TimeZone'), current_setting('search_path')"
 expect "worker session settings: 10s statement, 5s lock, 15s idle-in-transaction, UTC, search_path app" \
@@ -509,6 +524,20 @@ refused "payments_diag: cannot write, not even in a read-write transaction" "$DE
     diag_sql "BEGIN READ WRITE; UPDATE payments SET updated_at = now(); COMMIT"
 refused "payments_diag: no temporary tables, not even in a read-write transaction" "$DENIED" \
     diag_sql "BEGIN READ WRITE; CREATE TEMP TABLE stack_check (i int); COMMIT"
+refused "payments_diag: no large objects, not even in a read-write transaction" "$DENIED" \
+    diag_sql "BEGIN READ WRITE; SELECT lo_create(0); COMMIT"
+expect "local large objects: only the administrator may create or write them" "" \
+    local_admin "$LO_WRITERS_SQL"
+# Read-only transactions and the timeouts above are defaults: PostgreSQL lets payments_diag
+# change its own (ALTER ROLE payments_diag [IN DATABASE ...] SET ...). Any such change fails here.
+expect "local role settings: exactly those of init-db.sh, none per database or for a whole database" \
+    "$(printf '%s\n' 'migrator|*|search_path=app,TimeZone=UTC' "payments_api|*|$API_SETTINGS" \
+        'payments_diag|*|search_path=app,TimeZone=UTC,default_transaction_read_only=on,lock_timeout=5s,statement_timeout=5s,idle_in_transaction_session_timeout=30s' \
+        "payments_worker|*|$WORKER_SETTINGS")" \
+    local_admin "$ROLE_SETTINGS_SQL"
+expect "local roles: a connection limit only for payments_diag (3)" \
+    "$(printf '%s\n' 'migrator|-1' 'payments_api|-1' 'payments_diag|3' 'payments_worker|-1')" \
+    local_admin "SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname IN ('migrator', 'payments_api', 'payments_diag', 'payments_worker') ORDER BY 1"
 check "local: up -d --wait consumer (rabbitmq healthy -> consumer healthy)" \
     "${LOCAL[@]}" up -d --wait --wait-timeout 180 consumer
 expect "consumer: diagnostics default to payments_diag, apart from the worker's DB_USER" \
