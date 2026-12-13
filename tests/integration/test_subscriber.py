@@ -69,12 +69,15 @@ class Rig:
         await self.send(rabbit.task_message(envelope, row.request_id))
 
     async def send(self, *messages: aio_pika.Message) -> None:
-        publisher = await rabbit.ConfirmedPublisher.open(self.connection, publish_timeout=5)
+        """Publish as any producer could: ConfirmedPublisher refuses forged or oversized
+        messages, which is exactly what the consumer must cope with here."""
+        channel = await self.connection.channel(publisher_confirms=True, on_return_raises=True)
         try:
+            exchange = await channel.get_exchange(rabbit.EXCHANGE_COMMANDS, ensure=False)
             for message in messages:
-                await publisher.publish(rabbit.WORK_ROUTE, message)
+                await exchange.publish(message, rabbit.ROUTING_KEY_WORK, mandatory=True)
         finally:
-            await publisher.close()
+            await channel.close()
 
     async def dead_letters(self) -> list[AbstractIncomingMessage]:
         channel = await self.connection.channel()
