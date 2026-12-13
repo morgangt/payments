@@ -462,7 +462,8 @@ async def test_all_errors_are_reported_without_values() -> None:
         r = await post(c, bad)
     body = _problem(r, 422, "validation_error")
     assert {e["field"] for e in body["errors"]} == set(bad)
-    assert "XXX" not in r.text and "-5" not in r.text
+    text = r.text.replace(body["request_id"], "")  # a UUID may contain "-5"
+    assert "XXX" not in text and "-5" not in text
 
 
 @pytest.mark.case("VAL-08")
@@ -770,7 +771,8 @@ class TestIdempotency:
             await post(c)
             r = await post(c, {**BODY, **change})
         body = _problem(r, 409, "idempotency_conflict")
-        assert "1042" not in r.text and "webhook" not in json.dumps(body)
+        text = r.text.replace(body["request_id"], "")  # a UUID may contain "1042"
+        assert "1042" not in text and "webhook" not in json.dumps(body)
         assert len(repo.inserted) == 1
         assert repo.inserted[0].currency == "RUB"
 
