@@ -12,8 +12,8 @@
 # Works in throw-away projects, never in `payments` or `payments-qa`:
 #   $STACK_CHECK_PROJECT (default payments-stackcheck)   compose.test.yaml: PostgreSQL,
 #       RabbitMQ, webhook-mock, migrations (upgrade -> downgrade -> upgrade)
-#   $STACK_CHECK_PROJECT-local                            compose.yaml: PostgreSQL, migrate,
-#       the API (python -m payments.api) behind api-proxy on 127.0.0.1:$STACK_CHECK_API_PORT
+#   $STACK_CHECK_PROJECT-local                            compose.yaml: `up --wait api-proxy`
+#       (PostgreSQL, migrate, the API, api-proxy on 127.0.0.1:$STACK_CHECK_API_PORT)
 #   $STACK_CHECK_PROJECT-egress                           compose.yaml, EGRESS_INTERNAL=false
 # Images are tagged $STACK_CHECK_IMAGE_TAG (default stackcheck-<pid>) and removed at the end,
 # so parallel runs and the stacks of the checkout never share a tag. The egress probe connects
@@ -439,17 +439,16 @@ expect "data and delivery networks are internal" "true true" \
 expect "test stack: no egress network" "" docker network ls -q --filter "name=^${PROJECT}_egress\$"
 
 section "Local stack: the API behind api-proxy, 127.0.0.1 only"
-note "payments.tools.health (PR for #46) and payments.worker.main are not on main yet, so the"
-note "api healthcheck cannot pass and the consumer cannot run: api and api-proxy are started"
-note "with --no-deps and checked through /health/*; the consumer is probed in one-off containers."
-check "local: up -d --wait postgres (init in one transaction, healthy after the last step)" \
-    "${LOCAL[@]}" up -d --wait --wait-timeout 120 postgres
-check "local: migrate" "${LOCAL[@]}" run --rm --no-deps migrate
-check "local: up -d --no-deps api (python -m payments.api)" "${LOCAL[@]}" up -d --no-deps api
-check "local: up -d --wait --no-deps api-proxy (healthy)" \
-    "${LOCAL[@]}" up -d --wait --wait-timeout 60 --no-deps api-proxy
+note "payments.worker.main is not on main yet: the consumer is not started, only probed in"
+note "one-off containers of its service (same image, user, networks and hardening)."
+check "local: up -d --wait api-proxy (postgres healthy -> migrate exit 0 -> api healthy -> proxy)" \
+    "${LOCAL[@]}" up -d --wait --wait-timeout 180 api-proxy
 api_cid="$("${LOCAL[@]}" ps -q api)"
 proxy_cid="$("${LOCAL[@]}" ps -q api-proxy)"
+expect "migrate: exited 0 before the API started" "exited 0" \
+    docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$("${LOCAL[@]}" ps -aq migrate)"
+expect "api: healthy (python -m payments.tools.health api)" "healthy" \
+    docker inspect -f '{{.State.Health.Status}}' "$api_cid"
 check "127.0.0.1:$API_PORT answers HTTP (api-proxy -> api)" wait_http "$API_PORT" /health/live
 expect "GET /health/live without X-API-Key: 401 (the key guards health too)" \
     "HTTP/1.1 401 Unauthorized" http_status_line "$API_PORT" /health/live
@@ -486,9 +485,9 @@ for service in migrate consumer smoke qa; do
     expect "$service (one-off, EGRESS_INTERNAL default): no route out, no external DNS" \
         "$NO_ROUTE" egress_run LOCAL "$service"
 done
+pid1_comm() { "${LOCAL[@]}" run --rm --no-deps -T --entrypoint cat "$1" /proc/1/comm 2>/dev/null; }
 for service in migrate consumer smoke qa; do
-    expect "$service (one-off): PID 1 is the init process, not Python" "docker-init" \
-        "${LOCAL[@]}" run --rm --no-deps -T --entrypoint cat "$service" /proc/1/comm
+    expect "$service (one-off): PID 1 is the init process, not Python" "docker-init" pid1_comm "$service"
 done
 expect "webhook-mock: PID 1 is the init process, not Python" "docker-init" \
     docker exec "$("${TEST[@]}" ps -q webhook-mock)" cat /proc/1/comm
@@ -514,18 +513,25 @@ expect "EGRESS_INTERNAL=false: only egress is not internal" "false true" \
     internal_flags "${PROJECT}-egress_egress" "${PROJECT}-egress_data"
 
 section "Stop: SIGTERM through the init process"
-# stop_status CID: docker stop with the compose grace period; exit code and whether it took
-# less than 10 s (a SIGKILL after the grace period would show as 137 and 30 s).
+# stop_status CID: docker stop with the compose grace period; the exit code, whether it took
+# less than 10 s (a SIGKILL after the grace period would be 137 after 30 s) and whether the
+# lifespan shutdown ran (api.stopped). Uvicorn re-raises SIGTERM after its graceful shutdown,
+# so a clean stop exits 143 through the init process.
 stop_status() {
-    local started elapsed code
+    local started elapsed code stopped=no
     started=$(date +%s)
     docker stop -t 30 "$1" >/dev/null
     elapsed=$(($(date +%s) - started))
     code="$(docker inspect -f '{{.State.ExitCode}}' "$1")"
-    if ((elapsed < 10)); then echo "exit $code, in time"; else echo "exit $code after ${elapsed}s"; fi
+    docker logs "$1" 2>&1 | grep -q '"action":"api.stopped"' && stopped=yes
+    if ((elapsed < 10)); then
+        echo "exit $code, in time, lifespan stopped: $stopped"
+    else
+        echo "exit $code after ${elapsed}s, lifespan stopped: $stopped"
+    fi
 }
-expect "api: docker stop -> SIGTERM reaches uvicorn via the init process, clean exit" \
-    "exit 0, in time" stop_status "$api_cid"
+expect "api: docker stop -> SIGTERM reaches uvicorn via the init process, graceful shutdown" \
+    "exit 143, in time, lifespan stopped: yes" stop_status "$api_cid"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [[ "$failed" == 0 ]]
