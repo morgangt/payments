@@ -90,16 +90,22 @@ only_mutate = [
     "src/payments/worker/quarantine.py",
     "src/payments/worker/publisher.py",
 ]
-# Three test modules are left out. Two tool modules cannot pass in mutmut's copy and test no
+# Five test modules are left out. Two tool modules cannot pass in mutmut's copy and test no
 # critical code: one checks that child processes import the package from the project's src/,
 # the other that the named mutants' snippets occur once in the sources, which mutmut
-# rewrites. The schemathesis fuzzing test is generated at run time and cannot be selected by
-# its node ID, which is how mutmut runs the tests of a mutant: every mutant it covers would
-# end up "suspicious". The API code it reaches is covered by the unit and contract tests.
+# rewrites. Two meta modules read the sources under src/ as text and syntax trees; in
+# mutmut's copy a critical module holds every mutant side by side, so they judge all mutants
+# at once whichever is active: they kill none and fail the clean run as soon as one mutant
+# breaks a rule they check (`log.info(None, ...)` for SEC-08). The schemathesis fuzzing test
+# is generated at run time and cannot be selected by its node ID, which is how mutmut runs
+# the tests of a mutant: every mutant it covers would end up "suspicious". The API code it
+# reaches is covered by the unit and contract tests.
 pytest_add_cli_args_test_selection = [
     "-m", "unit or property or contract", "tests",
     "--ignore=tests/unit/test_coverage_processes.py",
     "--ignore=tests/unit/test_mutation_gate.py",
+    "--ignore=tests/meta/test_hygiene.py",
+    "--ignore=tests/meta/test_log_fields.py",
     "--ignore=tests/contract/test_schemathesis.py",
 ]
 # Files the tests read relative to the project root (contracts, the mock, tools, the stack
