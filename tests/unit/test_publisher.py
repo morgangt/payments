@@ -24,6 +24,7 @@ from hypothesis import strategies as st
 from payments.adapters.rabbit import (
     DEAD_ROUTE,
     WORK_ROUTE,
+    InvalidMessage,
     PublishErrorCode,
     PublishFailed,
     Route,
@@ -322,6 +323,7 @@ def test_storage_backoff_is_positive_monotonic_and_bounded(failures: int) -> Non
         (PublishErrorCode.NACKED, PublishFailure.NACK),
         (PublishErrorCode.TIMEOUT, PublishFailure.TIMEOUT),
         (PublishErrorCode.NO_EXCHANGE, PublishFailure.NO_EXCHANGE),
+        (PublishErrorCode.ACCESS_REFUSED, PublishFailure.ACCESS_REFUSED),
         (PublishErrorCode.UNAVAILABLE, PublishFailure.BROKER_UNAVAILABLE),
     ],
 )
@@ -537,6 +539,30 @@ async def test_message_that_cannot_be_built_is_not_published(
     assert r.broker.sent == []
     assert r.store.failures == [(task.lease, PublishFailure.INVALID_TASK)]
     assert fields(caplog, "publisher.invalid_task")
+
+
+async def test_message_refused_by_the_channel_is_an_invalid_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # ConfirmedPublisher refuses an incomplete message before sending: no unknown outcome.
+    task = make_task()
+    r = rig(claims=[task], results=[InvalidMessage("type is required")])
+    assert await r.publisher.step() is Outcome.FAILED
+    assert r.store.failures == [(task.lease, PublishFailure.INVALID_TASK)]
+    assert fields(caplog, "publisher.invalid_task")
+    assert not fields(caplog, "publisher.publish_error")
+
+
+async def test_other_value_error_from_the_client_is_an_unknown_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Raised inside the client library, possibly after the frames went out.
+    task = make_task()
+    r = rig(claims=[task], results=[ValueError("bad frame")])
+    assert await r.publisher.step() is Outcome.BROKER_DOWN
+    assert r.store.failures == [(task.lease, PublishFailure.UNCONFIRMED)]
+    assert fields(caplog, "publisher.publish_error")
+    assert not fields(caplog, "publisher.invalid_task")
 
 
 async def test_corrupt_row_is_skipped(caplog: pytest.LogCaptureFixture) -> None:
@@ -861,6 +887,18 @@ async def test_broker_down_ends_the_drain_and_recovers_on_a_later_wakeup() -> No
     assert r.store.published == [second.lease, first_again.lease]
 
 
+async def test_refused_access_is_stored_as_such_and_ends_the_drain() -> None:
+    # A 403 used to be stored as broker_unavailable; it needs an operator, not a retry storm.
+    refused = PublishFailed(PublishErrorCode.ACCESS_REFUSED)
+    first = make_task()
+    r = rig(claims=[first, make_task()], results=[refused])
+    r.wakeup.on_wait = lambda _n: r.publisher.request_stop()
+    await r.publisher.run()
+    assert len(r.broker.sent) == 1
+    assert r.store.failures == [(first.lease, PublishFailure.ACCESS_REFUSED)]
+    assert r.healer.calls == 0
+
+
 async def test_route_failure_does_not_end_the_drain() -> None:
     returned = PublishFailed(PublishErrorCode.RETURNED)
     r = rig(claims=[make_task(TaskKind.PAYMENT_DEAD), make_task()], results=[returned])
@@ -885,6 +923,31 @@ async def test_notify_wakes_the_loop_without_waiting_for_the_poll() -> None:
     wakeup.notify()
     async with asyncio.timeout(1):
         await claimed.wait()
+    async with asyncio.timeout(1):
+        await publisher.stop(grace_seconds=1)
+    assert loop.done()
+    assert len(store.published) == 1
+
+
+@pytest.mark.case("OB-13")
+async def test_without_any_notify_the_poll_still_publishes() -> None:
+    # LISTEN lost: nobody calls notify(), the OUTBOX_POLL_MS timer alone wakes the loop.
+    wakeup = Wakeup(poll_seconds=0.02)
+    store = FakeStore()
+    claims = 0
+
+    def on_claim() -> None:
+        nonlocal claims
+        claims += 1
+        if claims == 2:  # a row committed after the first drain, its NOTIFY lost
+            store.claims.append(make_task())
+
+    store.on_claim = on_claim
+    publisher = Publisher(store, FakeBroker(), wakeup, publish_timeout=TIMEOUT)
+    loop = asyncio.create_task(publisher.run())
+    async with asyncio.timeout(2):
+        while not store.published:
+            await asyncio.sleep(0.01)
     async with asyncio.timeout(1):
         await publisher.stop(grace_seconds=1)
     assert loop.done()

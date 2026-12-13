@@ -46,7 +46,9 @@ class Disposition(StrEnum):
 
     RETRY = "retry"
     """The database is unavailable or the COMMIT is uncertain. Never ack and never quarantine:
-    pause consumption, release the message by closing the channel, resubscribe with backoff."""
+    pause consumption (``basic.cancel``), return the message with ``basic.reject(requeue)`` —
+    it comes back ``redelivered``, as after closing the channel (§6.1 step 6) — and resubscribe
+    with backoff once the database answers."""
 
     HANDLER_ERROR = "handler_error"
     """Unexpected failure before COMMIT. Do not ack; count consecutive failures per
@@ -69,7 +71,8 @@ class TaskOutcome:
         return cls(Disposition.ACK, reason, message_id)
 
     @classmethod
-    def retry(cls, message_id: UUID | None) -> TaskOutcome:
+    def retry(cls, message_id: UUID) -> TaskOutcome:
+        """Only a validated message reaches the database, so it always has its id."""
         return cls(Disposition.RETRY, "storage_unavailable", message_id)
 
     @classmethod

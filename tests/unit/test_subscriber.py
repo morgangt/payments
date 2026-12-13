@@ -524,6 +524,61 @@ async def test_streak_survives_a_storage_outage(rig: Rig) -> None:
     assert rig.probe.calls == 1
 
 
+async def test_storage_retries_of_one_message_signal_the_operator(
+    rig: Rig, stream: io.StringIO
+) -> None:
+    # The probe passes, the message keeps failing on storage: never quarantined (MQ-08),
+    # but no longer silent either.
+    message_id = uuid7()
+    rig.handler = scripted(TaskOutcome.retry(message_id))
+    rounds = QUARANTINE_THRESHOLD + 1
+    async with rig.supervised():
+        for _ in range(rounds):
+            await rig.deliver(raw(b"body"))
+            await rig.resumed()
+    stuck = [e for e in entries(stream) if e["action"] == "subscriber.retry_stuck"]
+    assert [e["count"] for e in stuck] == [QUARANTINE_THRESHOLD, QUARANTINE_THRESHOLD + 1]
+    assert {(e["level"], e["message_id"], e["reason"]) for e in stuck} == {
+        ("ERROR", str(message_id), "storage_unavailable")
+    }
+    assert rig.quarantine.attempts == 0
+    assert rig.events.count("release") == rounds
+
+
+async def test_retry_bookkeeping_failure_never_counts_toward_quarantine(
+    rig: Rig, stream: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A RETRY is never quarantined (MQ-08), not even when counting it breaks.
+    def broken_record(_key: str) -> int:
+        raise RuntimeError("counter bug")
+
+    monkeypatch.setattr(rig.subscriber._retries, "record", broken_record)
+    rig.handler = scripted(TaskOutcome.retry(uuid7()))
+    rounds = QUARANTINE_THRESHOLD + 1
+    async with rig.supervised():
+        for _ in range(rounds):
+            await rig.deliver(raw(b"body"))
+            await rig.resumed()
+    assert rig.quarantine.attempts == 0
+    assert len(rig.counter) == 0
+    assert rig.events.count("release") == rounds
+    assert actions(stream).count("subscriber.retry_uncounted") == rounds
+    assert "subscriber.dispatch_failed" not in actions(stream)
+
+
+async def test_ack_ends_a_retry_streak(rig: Rig, stream: io.StringIO) -> None:
+    message_id = uuid7()
+    retry = TaskOutcome.retry(message_id)
+    done = TaskOutcome.ack("processed", message_id)
+    outcomes = [retry] * (QUARANTINE_THRESHOLD - 1) + [done] + [retry] * 2
+    rig.handler = scripted(*outcomes, retry)
+    async with rig.supervised():
+        for _ in outcomes:
+            await rig.deliver(raw(b"body"))
+            await rig.resumed()
+    assert "subscriber.retry_stuck" not in actions(stream)
+
+
 async def test_counter_memory_is_bounded() -> None:
     rig = Rig(make_worker(), counter_size=3)
     async with rig.supervised():
@@ -565,18 +620,29 @@ async def test_ack_ends_the_streak_under_both_keys(rig: Rig) -> None:
 
 @dataclass
 class _BrokenDelivery:
-    """A delivery whose properties cannot even be read."""
+    """A delivery whose properties cannot be read; the body too unless ``body_ok``."""
 
     events: Events
+    body_ok: bool = False
+    acks: int = 0
+    releases: int = 0
 
     @property
     def message(self) -> IncomingMessage:
         raise RuntimeError("cannot read the delivery")
 
+    @property
+    def body(self) -> bytes:
+        if not self.body_ok:
+            raise RuntimeError("cannot read the body")
+        return b"unreadable properties"
+
     async def ack(self) -> None:
+        self.acks += 1
         self.events.append("ack")
 
     async def release(self) -> None:
+        self.releases += 1
         self.events.append("release")
 
 
@@ -590,8 +656,76 @@ async def test_bug_in_dispatch_pauses_and_requeues(rig: Rig, stream: io.StringIO
     assert rig.handled == []
     failed = next(e for e in entries(stream) if e["action"] == "subscriber.dispatch_failed")
     assert (failed["level"], failed["error_type"]) == ("ERROR", "RuntimeError")
+    uncounted = next(e for e in entries(stream) if e["action"] == "subscriber.dispatch_uncounted")
+    assert uncounted["error_code"] == "RuntimeError"
     paused = next(e for e in entries(stream) if e["action"] == "subscriber.paused")
     assert paused["reason"] == "handler_error"
+
+
+@pytest.mark.case("MQ-10", "FLT-10")
+async def test_dispatch_failure_with_a_readable_body_is_counted_and_quarantined(
+    rig: Rig, stream: io.StringIO
+) -> None:
+    # It used to pause and come back forever, blocking the head of the queue.
+    deliveries = [_BrokenDelivery(rig.events, body_ok=True) for _ in range(QUARANTINE_THRESHOLD)]
+    async with rig.supervised():
+        for delivery in deliveries:
+            await rig.subscriber.deliver(delivery)
+            await rig.resumed()
+    digest = sha(b"unreadable properties")
+    assert [d.releases for d in deliveries] == [1] * (QUARANTINE_THRESHOLD - 1) + [0]
+    assert deliveries[-1].acks == 1
+    [envelope] = rig.quarantine.published
+    assert (envelope.reason, envelope.body_sha256) == ("handler_error", digest)
+    assert envelope.source_message_id is None
+    assert rig.counter.count("sha256:" + digest) == 0
+    poison = next(e for e in entries(stream) if e["action"] == "subscriber.poison_message")
+    assert (poison["message_id"], poison["count"]) == ("sha256:" + digest, QUARANTINE_THRESHOLD)
+
+
+async def test_dispatch_failure_without_a_readable_body_is_never_quarantined(rig: Rig) -> None:
+    async with rig.supervised():
+        for _ in range(QUARANTINE_THRESHOLD + 1):
+            await rig.subscriber.deliver(_BrokenDelivery(rig.events))
+            await rig.resumed()
+    assert rig.quarantine.attempts == 0
+    assert rig.events.count("release") == QUARANTINE_THRESHOLD + 1
+
+
+async def test_failure_after_the_ack_pauses_nothing(
+    rig: Rig, stream: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_clear(_key: str) -> None:
+        raise RuntimeError("counter bug")
+
+    monkeypatch.setattr(rig.counter, "clear", broken_clear)
+    rig.handler = scripted(TaskOutcome.ack("processed", uuid7()))
+    delivery = await rig.deliver(raw(b"x"))
+    assert (delivery.acks, delivery.releases) == (1, 0)
+    assert not rig.subscriber.paused
+    assert actions(stream) == ["subscriber.dispatch_failed"]
+
+
+async def test_mapping_and_counting_both_failing_still_pause(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, stream: io.StringIO
+) -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("diagnostics bug")
+
+    monkeypatch.setattr(module, "_diagnostics", broken)
+    subscriber = Subscriber(
+        scripted(TaskOutcome(Disposition.QUARANTINE, "invalid_envelope")),
+        rig.quarantine,
+        rig.probe,
+        sleep=rig.sleep,
+        threshold=1,
+    )
+    delivery = FakeDelivery(raw(b"x"), rig.events)
+    await subscriber.deliver(delivery)
+    assert subscriber.paused
+    assert actions(stream).count("subscriber.dispatch_failed") == 2
+    assert (delivery.acks, delivery.releases) == (0, 0)  # held for the supervisor
+    assert rig.quarantine.attempts == 0
 
 
 async def test_bug_in_the_poison_counter_pauses_and_requeues(rig: Rig) -> None:
@@ -645,14 +779,55 @@ async def test_failed_release_is_logged_not_raised(stream: io.StringIO) -> None:
 # --- supervisor -------------------------------------------------------------------------
 
 
-async def test_failed_stop_still_releases_and_resumes(rig: Rig, stream: io.StringIO) -> None:
+async def test_failed_stop_ends_the_run_without_release(rig: Rig, stream: io.StringIO) -> None:
+    # The consumer may still be registered: a reject would hand the delivery straight back
+    # to it, a start would add a second consumer. The worker restarts instead.
     rig.consumption.stop_error = ConnectionError("channel gone")
     rig.handler = scripted(TaskOutcome.retry(uuid7()))
+    delivery = await rig.deliver(raw(b"x"))
+    with pytest.raises(module.SubscriptionStuck):
+        await rig.subscriber.run(rig.consumption)
+    assert rig.events == ["stop"]
+    assert (delivery.acks, delivery.releases) == (0, 0)
+    assert "subscriber.stop_failed" in actions(stream)
+
+
+async def test_stop_during_a_pause_never_resubscribes(rig: Rig, stream: io.StringIO) -> None:
+    rig.handler = scripted(TaskOutcome.handler_error(sha(b"x"), uuid7()))
+    rig.sleep.gate = asyncio.Event()
     async with rig.supervised():
         await rig.deliver(raw(b"x"))
-        await rig.resumed()
-    assert rig.events == ["stop", "release", "sleep 1", "probe", "start"]
-    assert "subscriber.stop_failed" in actions(stream)
+        await until(lambda: rig.sleep.delays == [1])
+        await rig.subscriber.stop(rig.consumption)  # the worker shuts down
+        rig.sleep.gate.set()  # the pause ends before run() is cancelled
+        await until(lambda: "subscriber.resume_skipped" in actions(stream))
+        assert not rig.consumption.running
+    assert rig.events == ["stop", "release", "sleep 1", "stop"]
+
+
+async def test_stop_while_the_consumer_registers_cancels_it_again(
+    rig: Rig, stream: io.StringIO
+) -> None:
+    registering = asyncio.Event()
+    registered = asyncio.Event()
+    start = rig.consumption.start
+
+    async def slow_start() -> None:
+        registering.set()
+        await registered.wait()
+        await start()
+
+    rig.consumption.start = slow_start  # type: ignore[method-assign]
+    rig.handler = scripted(TaskOutcome.handler_error(sha(b"x"), uuid7()))
+    async with rig.supervised():
+        await rig.deliver(raw(b"x"))
+        await registering.wait()
+        await rig.subscriber.stop(rig.consumption)
+        registered.set()
+        await until(lambda: "subscriber.resume_skipped" in actions(stream))
+        assert not rig.consumption.running
+    assert rig.events == ["stop", "release", "sleep 1", "stop", "start", "stop"]
+    assert "subscriber.resumed" not in actions(stream)
 
 
 async def test_failed_resubscribe_is_retried_with_backoff(rig: Rig, stream: io.StringIO) -> None:
@@ -825,6 +1000,7 @@ async def test_rabbit_delivery_reads_raw_properties_and_settles() -> None:
         type="payment.process",
         content_type="application/json",
     )
+    assert delivery.body == b"{}"
     await delivery.ack()
     assert channel.calls == [("ack", 7, False)]
     other = RabbitDelivery(_aio_message(channel, b"{}"))
@@ -1050,11 +1226,15 @@ async def test_handler_crash_is_logged_by_body_hash(rig: Rig, stream: io.StringI
 
 
 async def test_failed_stop_is_logged_exactly(rig: Rig, stream: io.StringIO) -> None:
+    # A failed basic.cancel ends the run (SubscriptionStuck): no pause, no resubscription.
     rig.consumption.stop_error = ConnectionError("channel gone")
     rig.handler = scripted(TaskOutcome.retry(uuid7()))
-    async with rig.supervised():
-        await rig.deliver(raw(b"x"))
-        await rig.resumed()
+    await rig.deliver(raw(b"x"))
+    with pytest.raises(module.SubscriptionStuck) as stuck:
+        await rig.subscriber.run(rig.consumption)
+    assert str(stuck.value) == "basic.cancel failed"
+    assert stuck.value.__cause__ is None
+    assert stuck.value.__suppress_context__
     assert logged(stream) == [
         {
             "level": "ERROR",
@@ -1063,8 +1243,6 @@ async def test_failed_stop_is_logged_exactly(rig: Rig, stream: io.StringIO) -> N
             "error_type": "ConnectionError",
             "frames": True,
         },
-        paused("storage_unavailable"),
-        resumed(),
     ]
 
 

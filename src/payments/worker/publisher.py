@@ -25,12 +25,13 @@ changes nothing (0 rows, logged as ``lease_lost``): the row stays unpublished an
 again later with the same ``message_id``. The worst case is a duplicate in the queue, which
 the consumer drops by ``handled_at`` (§6.4, FLT-02).
 
-**Broker-level failures** (unavailable, timeout, unknown outcome) end the drain: the next row
-is tried at the next wake-up instead of hammering a broker that is down. Route-level failures
-(return, nack, missing exchange) do not, other rows may still be routable. After a return or
-a missing exchange the topology is declared again before the next claim, at most once per
-:data:`TOPOLOGY_HEAL_INTERVAL_SECONDS` and until it succeeds or a publish is acknowledged, so
-a lost binding or exchange heals by itself (§5.1). A failed declaration, whatever the error
+**Broker-level failures** (unavailable, timeout, unknown outcome, write access refused) end
+the drain: the next row is tried at the next wake-up instead of hammering a broker that is
+down. Route-level failures (return, nack, missing exchange) do not, other rows may still be
+routable. After a return or a missing exchange the topology is declared again before the next
+claim, at most once per :data:`TOPOLOGY_HEAL_INTERVAL_SECONDS` and until it succeeds or any
+publish (whatever its route) is acknowledged, so a lost binding or exchange heals by itself
+(§5.1). A failed declaration, whatever the error
 (a reconnecting connection raises plain ``RuntimeError``), is logged and never ends the loop.
 
 **Storage unavailable.** A database failure pauses the loop with a growing delay capped at
@@ -61,6 +62,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from payments.adapters.rabbit import (
+    InvalidMessage,
     PublishErrorCode,
     PublishFailed,
     TopologyError,
@@ -112,11 +114,18 @@ _FAILURES: Final[Mapping[PublishErrorCode, PublishFailure]] = MappingProxyType(
         PublishErrorCode.NACKED: PublishFailure.NACK,
         PublishErrorCode.TIMEOUT: PublishFailure.TIMEOUT,
         PublishErrorCode.NO_EXCHANGE: PublishFailure.NO_EXCHANGE,
+        PublishErrorCode.ACCESS_REFUSED: PublishFailure.ACCESS_REFUSED,
         PublishErrorCode.UNAVAILABLE: PublishFailure.BROKER_UNAVAILABLE,
     }
 )
+# A refused write permission holds for the account, not for one row: wait like for an outage.
 _BROKER_DOWN: Final = frozenset(
-    {PublishFailure.BROKER_UNAVAILABLE, PublishFailure.TIMEOUT, PublishFailure.UNCONFIRMED}
+    {
+        PublishFailure.BROKER_UNAVAILABLE,
+        PublishFailure.TIMEOUT,
+        PublishFailure.UNCONFIRMED,
+        PublishFailure.ACCESS_REFUSED,
+    }
 )
 _TOPOLOGY_SUSPECT: Final = frozenset({PublishFailure.RETURNED, PublishFailure.NO_EXCHANGE})
 
@@ -206,7 +215,13 @@ class Publisher:
     # --- lifecycle ------------------------------------------------------------------------
 
     async def run(self) -> None:
-        """Publish until :meth:`request_stop` or cancellation; unexpected errors propagate."""
+        """Publish until :meth:`request_stop` or cancellation; unexpected errors propagate.
+
+        Run it as a task of its own (the supervisor does): a ``CancelledError`` is told apart
+        from a transport failure by :func:`being_cancelled`, which looks at the current task,
+        so a caller that awaits ``run()`` inline and is cancelled for its own reasons would
+        stop the loop as well.
+        """
         if self._task is not None:
             raise RuntimeError("the publisher is already running")
         self._task = asyncio.current_task()
@@ -294,6 +309,12 @@ class Publisher:
             failure = failure_for(exc.code)
         except TimeoutError:
             failure = PublishFailure.TIMEOUT
+        except InvalidMessage:
+            # Refused before anything was sent (a message without its required properties
+            # or over the size limit): the stored task is at fault, not the broker. Any other
+            # ValueError comes from the client library and stays an unknown outcome below.
+            self._log.error("publisher.invalid_task", **_ids(task))
+            failure = PublishFailure.INVALID_TASK
         except asyncio.CancelledError:
             if being_cancelled():
                 await self._release(task.lease)
@@ -310,7 +331,8 @@ class Publisher:
         return await self._failed(task, failure)
 
     async def _published(self, task: ClaimedTask, started: float) -> Outcome:
-        # An acknowledged publish is the proof the topology works again.
+        # Any acknowledged publish, on any route, ends the suspicion: the connection and the
+        # exchanges answer. A lost binding of the other route shows up again on its next row.
         self._topology_suspect = False
         duration_ms = round((self._clock() - started) * 1000, 3)
         try:

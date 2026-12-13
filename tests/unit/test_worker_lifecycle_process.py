@@ -229,3 +229,42 @@ async def test_sigterm_with_a_component_ignoring_cancellation_exits_within_the_b
         elapsed = time.monotonic() - began
     assert (code, w.stderr) == (1, b"")  # something had to be abandoned
     assert elapsed < shutdown + AFTER_DRAIN + SLACK
+
+
+async def test_async_generator_ignoring_cancellation_does_not_hold_the_exit(
+    tmp_path: Path,
+) -> None:
+    # Its finally runs in the teardown; loop.shutdown_asyncgens under a timeout used to wait
+    # for it until Docker's SIGKILL.
+    heartbeat = tmp_path / "hb.json"
+    shutdown = 0.5
+    async with child(
+        heartbeat, "--work", "0", "--shutdown", str(shutdown), "--stubborn-generator"
+    ) as worker:
+        await worker.until("ack m1")
+        began = time.monotonic()
+        worker.process.send_signal(signal.SIGTERM)
+        code = await worker.finish(shutdown + AFTER_DRAIN + 5)
+        elapsed = time.monotonic() - began
+    assert (code, worker.stderr) == (1, b"")
+    assert elapsed < shutdown + AFTER_DRAIN + SLACK
+    assert "generator_closing" in worker.events
+    assert entry(worker.logs, "worker.teardown_abandoned")["count"] == 1
+
+
+async def test_system_exit_from_a_component_ends_the_process_at_once(tmp_path: Path) -> None:
+    # SystemExit used to bypass os._exit: the interpreter then joined the busy executor thread
+    # (a minute here) and exited with the code of the SystemExit.
+    heartbeat = tmp_path / "hb.json"
+    shutdown = 10.0
+    async with child(
+        heartbeat, "--work", "60", "--shutdown", str(shutdown), "--system-exit"
+    ) as worker:
+        await worker.until("executor_busy")
+        began = time.monotonic()
+        code = await worker.finish(AFTER_DRAIN + 5)
+        elapsed = time.monotonic() - began
+    assert (code, worker.stderr) == (1, b"")
+    assert elapsed < AFTER_DRAIN + SLACK
+    crashed = entry(worker.logs, "worker.crashed")
+    assert (crashed["error_code"], crashed["exit_code"]) == ("SystemExit", 1)
