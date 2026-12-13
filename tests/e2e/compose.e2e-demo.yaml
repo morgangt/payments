@@ -1,0 +1,19 @@
+# Overlay of OPS-10 on top of compose.yaml: the stand-in for the local demo reads throwaway
+# secrets from a temporary directory of the test ($E2E_SECRETS_DIR), never the developer's
+# .secrets/. Nothing else changes.
+
+secrets:
+  api_key:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/api_key
+  webhook_key:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/webhook_key
+  db_admin_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/db_admin_password
+  db_migrator_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/db_migrator_password
+  db_api_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/db_api_password
+  db_worker_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/db_worker_password
+  amqp_password:
+    file: ${E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}/amqp_password

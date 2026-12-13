@@ -16,7 +16,7 @@ from tests.e2e import stack as e2e
 
 pytestmark = pytest.mark.e2e
 
-QUEUED_PAYMENTS = 4
+QUEUED_PAYMENTS = 6  # about 20 s of work: the queue is non-empty long enough to see
 QUEUED_SECONDS = 60.0
 SETTLE_SECONDS = 240.0
 
@@ -61,13 +61,15 @@ def test_messages_queued_before_a_restart_are_processed_after_it(worker: e2e.Sta
             for n in range(QUEUED_PAYMENTS)
         ]
 
-    def queued() -> list[dict[str, Any]] | None:
+    def queued() -> int | None:
         rows = api.outbox_rows(worker, ids)
         waiting = [row for row in rows if row["published"] and not row["handled"]]
-        return waiting or None
+        depth = worker.queue_depths().get("payments.new", 0)
+        return depth if waiting and depth > 0 else None
 
-    # One consumer works sequentially (2-5 s per payment): the later messages wait in the queue.
-    e2e.wait_for(queued, timeout=QUEUED_SECONDS, what="published, unhandled message")
+    # One consumer works sequentially (2-5 s per payment): the later messages wait in the queue
+    # (the management statistics lag by up to 5 s, hence the generous deadline).
+    e2e.wait_for(queued, timeout=QUEUED_SECONDS, what="messages waiting in payments.new")
 
     services = worker.restart_all()
 

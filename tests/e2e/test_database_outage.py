@@ -2,14 +2,16 @@
 
 While the database is down the API stays live, readiness and writes answer 503 with
 ``Retry-After: 2`` within the request deadline, and nothing hangs. After the restart readiness
-returns without restarting the API, the worker reopens its ``LISTEN`` connection and payments
-are processed again.
+returns, the worker reopens its ``LISTEN`` connection and payments are processed again — all
+inside the same processes: ``restart: unless-stopped`` would hide a crash behind a container
+that is ``running`` again, so start time and restart count are compared before and after.
 """
 
 from __future__ import annotations
 
 import time
 import uuid
+from typing import Any
 
 import pytest
 
@@ -35,7 +37,7 @@ def test_api_answers_503_while_the_database_is_down_then_recovers(
     stack: e2e.Stack, summary: Summary
 ) -> None:
     key = api.new_key("db-down")
-    api_container = stack.compose.container("api")
+    api_process = stack.process("api")
     with stack.stopped("postgres"):
         with api.api_client(stack) as client:
             live = api.check_headers(client.get("/health/live"))
@@ -59,33 +61,45 @@ def test_api_answers_503_while_the_database_is_down_then_recovers(
             "ready_after_restart_seconds": round(time.monotonic() - recovery_started, 1),
         },
     )
-    assert stack.compose.container("api") == api_container  # recovered without a restart
+    assert stack.process("api") == api_process  # recovered in the same process
     with api.api_client(stack) as client:
         created = api.create(client, key)  # the 503 left nothing behind under this key
     assert created["status"] == "pending"
+
+
+def _listeners(stack: e2e.Stack) -> list[dict[str, Any]]:
+    """Backends of the worker's dedicated LISTEN connection (``payments.db.listen``)."""
+    return stack.sql(
+        "SELECT pid, extract(epoch FROM backend_start)::float8 AS started FROM pg_stat_activity"
+        " WHERE usename = 'payments_worker' AND application_name = 'payments-listen'"
+    )
 
 
 @pytest.mark.case("OPS-06")
 def test_worker_listens_again_and_processes_after_the_database_returns(
     worker: e2e.Stack,
 ) -> None:
+    processes = {service: worker.process(service) for service in ("api", e2e.WORKER)}
+    before = e2e.wait_for(
+        lambda: _listeners(worker) or None, timeout=RELISTEN_SECONDS, what="LISTEN connection"
+    )
     with worker.stopped("postgres"):
         assert worker.state(e2e.WORKER).state == "running"
 
-    def listening() -> bool | None:
-        count = worker.scalar(
-            "SELECT count(*) FROM pg_stat_activity"
-            " WHERE usename = 'payments_worker' AND application_name = 'payments-listen'"
-        )
-        return True if count == 1 else None
+    def relistening() -> list[dict[str, Any]] | None:
+        rows = _listeners(worker)
+        return rows if len(rows) == 1 and rows != before else None
 
-    # Every backend is new after the restart: a listener session means LISTEN was reopened.
-    e2e.wait_for(listening, timeout=RELISTEN_SECONDS, what="LISTEN connection of the worker")
+    # A new backend for LISTEN...
+    after = e2e.wait_for(relistening, timeout=RELISTEN_SECONDS, what="new LISTEN connection")
+    assert after[0]["started"] > before[0]["started"]
     e2e.wait_for(
         lambda: True if worker.state(e2e.WORKER).health == "healthy" else None,
         timeout=RELISTEN_SECONDS,
         what="healthy consumer",
     )
+    # ...opened by the same worker process: reconnected, not restarted.
+    assert {service: worker.process(service) for service in processes} == processes
     with api.api_client(worker) as client:
         created = api.create(client, api.new_key("db-back"))
     rows = api.wait_settled(worker, [created["payment_id"]], timeout=SETTLE_SECONDS)

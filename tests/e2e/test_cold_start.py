@@ -54,6 +54,8 @@ def test_cold_start_migrates_an_empty_database_and_serves_the_api(session: Sessi
     for service in e2e.API_SERVICES:
         state = stack.state(service)
         assert (service, state.state, state.health) == (service, "running", "healthy")
+    # The management API answers the test account: the load sanity reads the DLQ through it.
+    assert isinstance(stack.queue_depths(), dict)
 
     key = api.new_key("cold-start")
     with api.api_client(stack) as client:
