@@ -110,6 +110,31 @@ async def test_malformed_body_reaches_raw_handler_and_stays_unacked(
     assert recorder.deliveries == [(b"{not json", True)]
 
 
+async def test_malformed_json_body_is_not_decoded_before_the_handler(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """With ``content_type=application/json`` FastStream's default decoder would parse the
+    body and fail before the handler runs; the delivery would then never be settled."""
+
+    async def ack(message: RabbitMessage) -> None:
+        await message.ack()
+
+    recorder = Recorder(action=ack)
+    publisher = await rabbit.ConfirmedPublisher.open(topology, publish_timeout=5)
+    await publisher.publish(
+        rabbit.WORK_ROUTE,
+        aio_pika.Message(b"{not json", message_id=str(uuid4()), content_type="application/json"),
+    )
+    await publisher.close()
+    async with _running(worker_settings, rabbit_server, recorder):
+        await recorder.wait(1)
+        await _eventually(lambda: _counts(rabbit_server, vhost) == (0, 0))
+    assert recorder.deliveries == [(b"{not json", False)]
+
+
 async def test_handler_exception_neither_acks_nor_requeues(
     rabbit_server: RabbitServer,
     vhost: str,

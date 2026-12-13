@@ -23,7 +23,7 @@ from aiormq.exceptions import (
     PublishError,
 )
 from faststream import AckPolicy
-from faststream.rabbit import RabbitBroker
+from faststream.rabbit import RabbitBroker, RabbitMessage
 from hypothesis import given
 from hypothesis import strategies as st
 from pamqp.commands import Basic, Queue
@@ -300,6 +300,19 @@ def test_work_queue_subscription() -> None:
     assert subscriber.queue.declare is False
     assert subscriber.channel is not None
     assert subscriber.channel.prefetch_count == PREFETCH == 1
+
+
+@pytest.mark.parametrize("body", [b"{not json", b'{"a": 1}', b"", "тело".encode()])
+async def test_raw_body_decoder_never_parses(body: bytes) -> None:
+    delivered = DeliveredMessage(
+        delivery=Basic.Deliver(delivery_tag=1),
+        header=ContentHeader(properties=Basic.Properties(content_type="application/json")),
+        body=body,
+        channel=None,  # type: ignore[arg-type]
+    )
+    raw = aio_pika.IncomingMessage(delivered)
+    message = RabbitMessage(raw_message=raw, body=body, content_type="application/json")
+    assert await rabbit.raw_body(message) == body
 
 
 # --- declaration with a fake channel ------------------------------------------------------
