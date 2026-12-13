@@ -59,7 +59,7 @@ _TOKEN_FIELDS: Final = frozenset(
         "revision",
     }
 )
-_MAP_FIELDS: Final = frozenset({"by_status"})
+_MAP_FIELDS: Final = frozenset({"by_status", "by_kind"})
 ALLOWED_FIELDS: Final = (
     _ID_FIELDS | _INT_FIELDS | _NUMBER_FIELDS | _TOKEN_FIELDS | _MAP_FIELDS | {"route"}
 )
