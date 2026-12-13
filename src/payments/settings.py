@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import astuple, dataclass
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Final, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -231,3 +231,49 @@ class MigratorSettings(_Base):
 
     def load_db_password(self) -> SecretStr:
         return read_secret(self.secrets_dir, "db_migrator_password")
+
+
+# Secrets the diagnostics CLI may connect with: the role of the container it runs in or a
+# dedicated read-only role. Never the schema owner or the superuser.
+DIAG_DB_PASSWORD_SECRETS: Final = frozenset(
+    {"db_worker_password", "db_api_password", "db_diag_password"}
+)
+
+
+class DiagSettings(_Base):
+    """Connection settings of the diagnostics CLI ``payments.tools.diag`` (spec §6.4, §7.3).
+
+    The CLI runs inside the consumer container, so by default it uses the worker role and the
+    secrets mounted there; a dedicated read-only role is chosen with ``DB_USER`` and
+    ``DB_PASSWORD_SECRET=db_diag_password`` (§8.2). Whatever the role, every query runs in a
+    read-only transaction. The broker part is needed only for queue depths.
+    """
+
+    db_user: str = "payments_worker"
+    db_password_secret: str = "db_worker_password"  # noqa: S105 - a file name, not a value
+
+    amqp_host: str = "rabbitmq"
+    amqp_port: int = Field(default=5672, ge=1, le=65535)
+    amqp_vhost: str = "payments"
+    amqp_user: str = "payments"
+
+    @field_validator("db_password_secret")
+    @classmethod
+    def _known_secret(cls, value: str) -> str:
+        if value not in DIAG_DB_PASSWORD_SECRETS:
+            allowed = ", ".join(sorted(DIAG_DB_PASSWORD_SECRETS))
+            raise ConfigError(f"DB_PASSWORD_SECRET must be one of {allowed}")
+        return value
+
+    @field_validator("amqp_user")
+    @classmethod
+    def _no_guest(cls, value: str) -> str:
+        if value == "guest":
+            raise ConfigError("AMQP_USER must not be guest")
+        return value
+
+    def load_db_password(self) -> SecretStr:
+        return read_secret(self.secrets_dir, self.db_password_secret)
+
+    def load_amqp_password(self) -> SecretStr:
+        return read_secret(self.secrets_dir, "amqp_password")
