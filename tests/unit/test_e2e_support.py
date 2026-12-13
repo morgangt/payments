@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import socket
 import subprocess
 import uuid
@@ -22,6 +21,8 @@ import yaml
 from hypothesis import given
 from hypothesis import strategies as st
 
+from payments.domain.constants import PaymentStatus, WebhookStatus
+from payments.tools.run_report import check_e2e_summary, safe_name
 from tests.e2e import client as api
 from tests.e2e import stack as e2e
 from tests.e2e.summary import (
@@ -696,72 +697,9 @@ def test_summary_writes_the_recorded_sections(tmp_path: Path) -> None:
     assert [p.name for p in path.parent.iterdir()] == [FILE_NAME]  # no partial file left
 
 
-# What qa accepts in the E2E summary before publishing it: the rules of
-# payments.tools.run_report.check_e2e_summary, restated so the summary's shape is pinned here.
-_FIELD = re.compile(r"[a-z][a-z0-9_/]{0,63}")
-_CASE = re.compile(r"[A-Z]{2,4}-\d{2}")
-_WORD = re.compile(r"[a-z][a-z0-9_]{0,31}(?:/[a-z][a-z0-9_]{0,31})?")
-_MACHINE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,15}")
-_TIME = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})"
-_TOP = {
-    "project": re.compile(r"(?:e2e-[0-9a-f]{8}(?:-[a-z]{1,16})?)?"),
-    "mode": re.compile(r"qa|host"),
-    "started_at": re.compile(_TIME),
-    "finished_at": re.compile(_TIME),
-}
-
-
-def _scalar_ok(value: Any) -> bool:
-    if value is None or isinstance(value, bool):
-        return True
-    if isinstance(value, int | float):
-        return math.isfinite(value) and abs(value) < 10**12
-    if isinstance(value, str):
-        return bool(_CASE.fullmatch(value) or _WORD.fullmatch(value))
-    return False
-
-
-def _field_problems(data: dict[Any, Any], path: str, depth: int) -> list[str]:
-    problems: list[str] = []
-    for key, value in data.items():
-        here = f"{path}.{key}"
-        if not (isinstance(key, str) and _FIELD.fullmatch(key)):
-            problems.append(here)
-        elif isinstance(value, dict):
-            problems += [here] if depth >= 3 else _field_problems(value, here, depth + 1)
-        elif isinstance(value, list):
-            problems += [here] if len(value) > 100 else []
-            problems += [f"{here}[{i}]" for i, item in enumerate(value) if not _scalar_ok(item)]
-        elif not _scalar_ok(value):
-            problems.append(here)
-    return problems
-
-
 def _summary_problems(data: Any) -> list[str]:
-    if not isinstance(data, dict):
-        return ["$"]
-    problems = [f"$.{key}" for key in data if key not in {*_TOP, "host", "scenarios"}]
-    for key, pattern in _TOP.items():
-        if key in data and not (isinstance(data[key], str) and pattern.fullmatch(data[key])):
-            problems.append(f"$.{key}")
-    host = data.get("host", {})
-    if not isinstance(host, dict) or not set(host) <= {"cpus", "machine"}:
-        problems.append("$.host")
-    else:
-        cpus, machine = host.get("cpus"), host.get("machine", "x")
-        if not (cpus is None or (type(cpus) is int and 0 < cpus <= 4096)):
-            problems.append("$.host.cpus")
-        if not (isinstance(machine, str) and _MACHINE.fullmatch(machine)):
-            problems.append("$.host.machine")
-    scenarios = data.get("scenarios", {})
-    if not isinstance(scenarios, dict):
-        return [*problems, "$.scenarios"]
-    for name, section in scenarios.items():
-        if isinstance(name, str) and _FIELD.fullmatch(name) and isinstance(section, dict):
-            problems += _field_problems(section, f"$.scenarios.{name}", 1)
-        else:
-            problems.append(f"$.scenarios.{name}")
-    return problems
+    """What qa's own check (payments.tools.run_report) finds wrong in an E2E summary."""
+    return check_e2e_summary(data)[1]
 
 
 def _burst_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -802,7 +740,7 @@ def test_a_passing_run_writes_a_summary_qa_accepts(tmp_path: Path) -> None:
     load = data["scenarios"]["load_sanity"]
     assert load["outcomes"] == {"failed": 5, "succeeded": 45}
     assert (load["delivered"], load["dead_letter_rows"], load["unhandled_work_rows"]) == (50, 0, 0)
-    assert (load["burst_seconds"], load["created_to_last_delivery_seconds"]) == (0.81, 37.5)
+    assert (load["burst_seconds"], load["settle_span_seconds"]) == (0.81, 37.5)
     assert load["created_to_delivered"]["p95_seconds"] == 5.7
 
 
@@ -839,43 +777,14 @@ def test_a_burst_without_deliveries_has_no_latency_section() -> None:
     assert _summary_problems({"scenarios": {"load_sanity": section}}) == []
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        {"states": "succeeded/delivered: 3, pending/not_ready: 1"},  # free text
-        {"error": "https://api:8000/payments"},
-        {"payment_id": str(uuid.UUID(int=1))},
-        {"card": 4111111111111111},
-        {"seconds": math.inf},
-        {"Seconds": 1},
-        {"a": {"b": {"c": {"d": 1}}}},
-        {"ids": list(range(101))},
-        {"ids": ["Bad Word"]},
-        {"blob": b"x"},
-    ],
-)
-def test_the_rules_qa_applies_reject_anything_else(scenario: dict[str, Any]) -> None:
-    assert _summary_problems({"scenarios": {"load_sanity": scenario}}) != []
+def test_the_old_free_text_states_would_be_rejected() -> None:
+    old = {"settled": False, "states": "pending/not_ready: 1, succeeded/delivered: 3"}
+    assert _summary_problems({"scenarios": {"load_sanity": old}}) != []
 
 
-@pytest.mark.parametrize(
-    "summary",
-    [
-        {"extra": 1},
-        {"project": "payments"},
-        {"mode": "ci"},
-        {"started_at": "today"},
-        {"host": {"cpus": 0}},
-        {"host": {"machine": "x86 64"}},
-        {"host": {"user": "me"}},
-        {"scenarios": {"Load": {}}},
-        {"scenarios": {"load": []}},
-        {"scenarios": []},
-        [],
-    ],
-)
-def test_the_rules_qa_applies_reject_bad_top_level_fields(summary: Any) -> None:
-    assert _summary_problems(summary) != []
+def test_every_state_key_is_a_name_qa_accepts() -> None:
+    rows = [_row(status, webhook) for status in PaymentStatus for webhook in WebhookStatus]
+    assert all(safe_name(name) for name in api.state_counts(rows))
 
 
 # --- payment views --------------------------------------------------------------------------------

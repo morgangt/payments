@@ -4,11 +4,14 @@
 what the scenarios measured: counts, durations and the p50/p95 latency of the load sanity run.
 It never holds payment or event IDs, keys, URLs or response bodies.
 
-qa checks the file before publishing it (``payments.tools.run_report``): inside a scenario only
-lowercase field names (``[a-z][a-z0-9_/]*``) and values that are ``null``, booleans, finite
-numbers below 10^12, case IDs (``OPS-12``), lowercase words (``succeeded/delivered``), short lists
-of those or objects of the same kind, three levels at most. Free text fails the run, so counts
-go in as objects, never as a sentence.
+qa checks the file before publishing it (``payments.tools.run_report.check_e2e_summary``) and
+fails the command on any problem. Scenario and field names are one or two ``/``-joined parts
+``[a-z][a-z0-9_]*`` of at most 32 characters, without a run of 4 digits or 8 hex characters.
+Values are ``null``, booleans, integers below 10^9, finite floats below 10^6 with at most three
+decimals, case IDs (``OPS-12``) or known status words (``succeeded``, ``succeeded/delivered``),
+lists of up to 100 of those, or objects of the same kind, three levels at most. Free text fails
+the run, so counts go in as objects keyed by status, never as a sentence, and durations are
+rounded.
 """
 
 from __future__ import annotations
@@ -72,7 +75,7 @@ def burst_section(
     return {
         "settled": True,
         "burst_seconds": round(burst_seconds, 2),
-        "created_to_last_delivery_seconds": round(span_seconds, 1),
+        "settle_span_seconds": round(span_seconds, 1),
         "deadline_seconds": deadline_seconds,
         "outcomes": dict(sorted(outcomes.items())),
         "delivered": len(delivered),
