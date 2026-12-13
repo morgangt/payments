@@ -29,7 +29,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Final
 from uuid import UUID
 
 from aio_pika.abc import AbstractIncomingMessage
@@ -44,6 +44,7 @@ from payments.domain.constants import ENVELOPE_VERSION, QUARANTINE_THRESHOLD, Qu
 from payments.domain.messages import InvalidMessageEnvelope, body_sha256
 from payments.observability import get_logger
 from payments.worker.quarantine import FailureCounter
+from payments.worker.subscriber_ports import Consumption, Delivery, QuarantinePublisher
 
 log = get_logger("payments.worker.subscriber")
 
@@ -53,35 +54,6 @@ RESUBSCRIBE_MAX_SECONDS: Final = 30.0
 type TaskHandler = Callable[[IncomingMessage], Awaitable[TaskOutcome]]
 type DatabaseProbe = Callable[[], Awaitable[bool]]
 type Sleep = Callable[[float], Awaitable[None]]
-
-
-class Delivery(Protocol):
-    """One unacknowledged delivery of ``payments.new``."""
-
-    @property
-    def message(self) -> IncomingMessage: ...
-
-    async def ack(self) -> None: ...
-
-    async def release(self) -> None:
-        """Return the delivery to the queue (``basic.reject`` with ``requeue``)."""
-        ...
-
-
-class Consumption(Protocol):
-    """The subscription itself; satisfied by FastStream's ``RabbitSubscriber``."""
-
-    async def start(self) -> None: ...
-
-    async def stop(self) -> None: ...
-
-
-class QuarantinePublisher(Protocol):
-    """Satisfied by :class:`~payments.worker.quarantine.Quarantine`."""
-
-    async def publish(self, envelope: InvalidMessageEnvelope) -> None:
-        """Return only after a confirm without ``basic.return``; raise otherwise."""
-        ...
 
 
 class RabbitDelivery:
