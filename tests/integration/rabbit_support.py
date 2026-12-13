@@ -170,6 +170,16 @@ class RabbitServer:
             for row in self._get("consumers", vhost)
         ]
 
+    def connection_names(self, vhost: str) -> list[str]:
+        """``connection_name`` of each client connection in ``vhost``, sorted (unnamed ones
+        left out). The broker lists a connection shortly after it opened: poll it."""
+        rows = self._get("vhosts", vhost, "connections")
+        return sorted(
+            name
+            for row in rows
+            if isinstance(name := (row.get("client_properties") or {}).get("connection_name"), str)
+        )
+
     def close_connections(self, vhost: str) -> None:
         """Close every client connection in ``vhost`` from the broker side, at once.
 

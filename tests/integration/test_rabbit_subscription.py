@@ -268,17 +268,10 @@ async def test_both_worker_connections_carry_their_names(
     rabbit.subscribe_work_queue(broker, Recorder())
     await broker.start()
     try:
-        rows = await asyncio.to_thread(
-            rabbit_server.ctl_json, "list_connections", "-p", vhost, "client_properties"
-        )
+        await _eventually(lambda: len(rabbit_server.connection_names(vhost)) >= 2)
+        names = rabbit_server.connection_names(vhost)
     finally:
         await broker.stop()
-    names = sorted(
-        value
-        for row in rows
-        for key, _type, value in row["client_properties"]
-        if key == "connection_name"
-    )
     # The publishing one is the fixture's connection, opened by rabbit.connect.
     assert names == ["it-publisher", rabbit.SUBSCRIBER_CONNECTION_NAME]
 
@@ -303,7 +296,8 @@ async def test_subscription_ready_follows_the_consumer_and_its_channel(
         assert rabbit.subscription_ready(subscription)
 
         # aio-pika reconnects within about 100 ms, far below the polling step of _eventually,
-        # and rabbitmqctl takes seconds: sample the probe continuously while the command runs
+        # and closing them through the management API may take a while: sample the probe
+        # continuously while the call runs
         # in a thread, so the event loop (and the reconnect) is never blocked by it.
         seen = await _sampled_during(
             subscription, asyncio.to_thread(rabbit_server.close_connections, vhost)

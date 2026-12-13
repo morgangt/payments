@@ -2,7 +2,8 @@
 
 The handler runs over in-memory storage; the broker side is real: FastStream subscription with
 manual ACK, the quarantine on its own confirmed channel, ``basic.cancel`` and requeue during a
-pause. Queue depths and consumers are read with ``rabbitmqctl``, as an operator would.
+pause. Queue depths and consumers are read through the management API and a passive
+``queue.declare``, as an operator would (:mod:`tests.integration.rabbit_support`).
 """
 
 from __future__ import annotations
@@ -94,7 +95,8 @@ class Rig:
 async def eventually(check: Callable[[], bool], seconds: float = 20) -> None:
     """Wait for ``check``; it runs in a thread, off the event loop.
 
-    Most checks call ``rabbitmqctl``, which takes seconds on a loaded host. Run on the loop,
+    Most checks read the broker's counters, which takes a while (a settle period and a
+    passive declare per queue, longer on a loaded host). Run on the loop,
     they would freeze the very subscriber they wait for: it only got the short sleeps between
     two checks, and a few redeliveries could outlast the deadline.
     """
@@ -113,7 +115,7 @@ class PauseGate:
     """The subscriber's sleep: every pause waits until the test opens the gate.
 
     With real delays a fast test depends on timing: a few pauses of 0.05…0.4 s can all pass
-    while one ``rabbitmqctl`` call is still running on a loaded host.
+    while one check of the broker's counters is still running on a loaded host.
     """
 
     def __init__(self) -> None:
