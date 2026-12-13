@@ -51,6 +51,20 @@ packages = ["src/payments"]
 [tool.uv]
 default-groups = []
 
+[tool.coverage.run]
+# Test plan §9.1: branches, the whole package (unimported modules included), child
+# processes and parallel data files that are combined before `coverage json`.
+source = ["src/payments"]
+branch = true
+parallel = true
+relative_files = true
+patch = ["subprocess"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+skip_empty = false
+
 [tool.pytest.ini_options]
 minversion = "9.0"
 testpaths = ["tests"]
