@@ -22,15 +22,16 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
 
 Arguments after ``unit``, ``test`` and ``e2e`` go to pytest (``qa test -k IDE``); options that
 would change what the suite runs or records (``-m``, ``-p``, ``-c``, ``-o``, ``--junitxml``,
-``--noconftest``, ``--rootdir``, ``--collect-only``, ``@argsfile``, ...) are refused, the
-suite's own options come last, and ``PYTEST_ADDOPTS``/``PYTEST_PLUGINS`` are not passed on.
+``--noconftest``, ``--rootdir``, ``--collect-only``, ``--lf``, ``--deselect``, ``--pdb``,
+``@argsfile``, ... with all their aliases) are refused, the suite's own options come last,
+and ``PYTEST_ADDOPTS``/``PYTEST_PLUGINS`` are not passed on.
 
 **Run directory.** Reports and coverage data go to ``--artifacts`` (``$ARTIFACTS_DIR``,
 ``artifacts`` by default), which CI mounts and empties before ``qa check``. ``check`` and
 ``all`` start a run and refuse a directory that is not empty (§9.4). They write
 ``qa-run.json`` with a fresh run ID (``$QA_RUN_ID`` when CI sets one, otherwise UTC time plus
 random hex), the commit SHA when known (informational) and a content hash of the run's inputs
-(``inputs_hash``: code, tests, configuration, lock file). The hash needs no git, so it also
+(``inputs_hash``: code, tests, docs, configuration, lock file). The hash needs no git, so it also
 works in the qa image, which is built without ``.git``. The other commands continue that run,
 or start one in an empty directory; they refuse to continue when the inputs differ (a rebuilt
 image with changed code) or cannot be hashed, so results of code that no longer exists are
@@ -128,8 +129,11 @@ _FORBIDDEN_LONG: Final = frozenset(
         # Options that run no tests at all but would still exit 0 or 5.
         "--co",
         "--collect-only",
+        "--collectonly",
         "--setup-plan",
+        "--setupplan",
         "--setup-only",
+        "--setuponly",
         "--fixtures",
         "--funcargs",
         "--fixtures-per-test",
@@ -137,13 +141,34 @@ _FORBIDDEN_LONG: Final = frozenset(
         "--markers",
         "--version",
         "--help",
+        # Options that run only some of the selected tests, or wait for a debugger.
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--lfnf",
+        "--last-failed-no-failures",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+        "--sw-reset",
+        "--stepwise-reset",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "--pdb",
+        "--trace",
+        # Changes the test names that the JUnit XML and the case report rely on.
+        "--junitprefix",
+        "--junit-prefix",
     }
 )
 _FORBIDDEN_SHORT: Final = frozenset("mpcohV")
 _VALUE_SHORT: Final = frozenset("kmpcorW")  # the rest of the cluster is the option's value
 # Inputs of a run (``inputs_hash``): what the suites import, collect or are configured by.
-INPUT_DIRS: Final = ("src", "tests", "mock", "tools", "migrations", "contracts")
-INPUT_GLOBS: Final = ("*.toml", "*.ini", "*.cfg", "*.lock", "conftest.py", ".python-version")
+INPUT_DIRS: Final = ("src", "tests", "mock", "tools", "migrations", "contracts", "docs")
+INPUT_GLOBS: Final = ("*.toml", "*.ini", "*.cfg", "*.lock", "*.py", ".python-version")
 _SKIP_DIRS: Final = frozenset(
     {"__pycache__", ".venv", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".hypothesis"}
 )
@@ -519,7 +544,7 @@ def _input_files(root: Path, artifacts: Path) -> list[Path]:
 
 
 def inputs_hash(root: Path, artifacts: Path) -> str | None:
-    """SHA-256 over everything the suites read: code, tests, configuration and the lock file.
+    """SHA-256 over everything the suites read: code, tests, docs, configuration, lock file.
 
     Covers ``INPUT_DIRS`` and the top-level ``INPUT_GLOBS`` files: for each file in sorted
     order its relative path, whether it is executable (or a symlink, then its target) and the

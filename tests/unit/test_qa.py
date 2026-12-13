@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _pytest.config import get_config
 
 from payments.tools import qa
 from payments.tools.qa import (
@@ -1071,7 +1072,16 @@ def test_inputs_hash_follows_code_tests_and_configuration(tmp_path: Path) -> Non
         assert _hash(root) != clean, name
         path.write_bytes(before)
         assert _hash(root) == clean, name
-    for name in ("src/pkg/new.py", "mock/app.py", "migrations/0001.sql", "ruff.toml", "a.ini"):
+    for name in (
+        "src/pkg/new.py",
+        "mock/app.py",
+        "migrations/0001.sql",
+        "docs/payments-test-plan-v1.2.md",
+        "ruff.toml",
+        "a.ini",
+        "conftest.py",
+        "noxfile.py",
+    ):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("x\n", encoding="utf-8")
         assert _hash(root) != clean, name
@@ -1126,7 +1136,8 @@ def test_inputs_hash_ignores_caches_outputs_and_other_files(tmp_path: Path) -> N
         "artifacts/qa-run.json",
         "artifacts/coverage/.coverage.unit.h.pid1.X1",
         "README.md",
-        "docs/plan.md",
+        "notes/plan.md",
+        "scripts/x.py",
     ):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("x\n", encoding="utf-8")
@@ -1270,6 +1281,21 @@ def test_gate_verdict_ignores_malformed_invocations() -> None:
         ["--version"],
         ["-V"],
         ["-xh"],
+        ["--collectonly"],
+        ["--setuponly"],
+        ["--setupplan"],
+        ["--pdb"],
+        ["--trace"],
+        ["--lf"],
+        ["--last-failed"],
+        ["--ff"],
+        ["--lfnf=all"],
+        ["--sw"],
+        ["--stepwise-skip"],
+        ["--ignore=tests/integration"],
+        ["--ignore-glob", "*_e2e.py"],
+        ["--deselect", "tests/unit/test_money.py::test_x"],
+        ["--junit-prefix=x"],
         ["@args.txt"],
         ["-k", "@args.txt"],
         ["--", "@args.txt"],
@@ -1293,7 +1319,7 @@ def test_suite_option_overrides_are_refused(
         ["-kmp"],  # the value of -k
         ["-x", "-vv", "-q"],
         ["-rA", "-Wmp"],
-        ["--maxfail=1", "--lf"],
+        ["--maxfail=1", "--exitfirst", "--setup-show"],
         ["--", "-m"],
         ["tests/unit/test_money.py::test_x"],
         ["-"],
@@ -1303,6 +1329,39 @@ def test_suite_option_overrides_are_refused(
 )
 def test_ordinary_pytest_arguments_are_fine(args: list[str]) -> None:
     assert qa.forbidden_pytest_arg(args) is None
+
+
+def _pytest_options() -> list[tuple[tuple[str, ...], bool]]:
+    """Each option of the installed pytest and its plugins: strings, whether it takes a value."""
+    config = get_config([])
+    config.pluginmanager.load_setuptools_entrypoints("pytest11")
+    actions = config._parser.optparser._actions
+    return [(tuple(a.option_strings), a.nargs != 0) for a in actions if a.option_strings]
+
+
+def test_every_alias_of_a_refused_option_is_refused() -> None:
+    """Checked against pytest's own parser, so a new alias in a pytest release cannot slip by."""
+    options = [names for names, _ in _pytest_options()]
+    known = {name for names in options for name in names}
+    assert "--timeout" in known  # plugin options are there too
+    assert known >= qa._FORBIDDEN_LONG
+    assert {f"-{char}" for char in qa._FORBIDDEN_SHORT} <= known
+    refused = [names for names in options if any(qa.forbidden_pytest_arg([n]) for n in names)]
+    assert len(refused) > 20
+    for names in refused:
+        assert [qa.forbidden_pytest_arg([name]) for name in names] == list(names)
+
+
+def test_short_options_with_a_value_match_pytest() -> None:
+    """Such an option ends a cluster: ``-kmp`` selects tests by ``mp``, it sets no ``-m``."""
+    with_value = {
+        name[1]
+        for names, takes_value in _pytest_options()
+        if takes_value
+        for name in names
+        if len(name) == 2
+    }
+    assert with_value == set(qa._VALUE_SHORT)
 
 
 def test_pytest_help_is_refused_too() -> None:
