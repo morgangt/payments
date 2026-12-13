@@ -10,17 +10,33 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, cast
+from uuid import uuid7
 
 import pytest
+from aio_pika.abc import AbstractIncomingMessage
+from sqlalchemy.ext.asyncio import AsyncEngine
 
+from payments.application.ports import GatewayRequest
+from payments.domain.constants import GATEWAY_FAILURE_MODE, GatewayFailureMode
+from payments.domain.transitions import ProcessOutcome
+from payments.worker import main as worker_main
+from payments.worker import subscriber as subscriber_module
 from tests.barriers import (
     ADDRESS_ENV,
     ARMED_ENV,
+    GATEWAY_MODE_ENV,
     BarrierBroken,
     BarrierClient,
+    BarrierDelivery,
+    BarrierGateway,
+    BarrierOutboxStore,
     Barriers,
+    BarrierStorage,
     Point,
     barrier_server,
+    install,
 )
 
 pytestmark = pytest.mark.unit
@@ -132,3 +148,68 @@ async def test_hits_of_a_killed_process_are_dropped(server: Barriers) -> None:
         await server.hit(Point.ACK, ThisProcess(pid=os.getpid() + 1), seconds=0.2)
     with pytest.raises(BarrierBroken):
         await asyncio.wait_for(reached, 1)
+
+
+@pytest.mark.parametrize(
+    ("env", "mode"),
+    [
+        ({}, GATEWAY_FAILURE_MODE),
+        ({GATEWAY_MODE_ENV: "declined"}, GatewayFailureMode.DECLINED),
+        ({GATEWAY_MODE_ENV: "transient"}, GatewayFailureMode.TRANSIENT),
+    ],
+    ids=["default", "declined", "transient"],
+)
+async def test_install_returns_the_emulator_factory_in_the_mode_of_the_environment(
+    server: Barriers,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    mode: GatewayFailureMode,
+) -> None:
+    barriers = client(server, Point.GATEWAY)
+
+    gateway = install(barriers, monkeypatch, env)()
+
+    assert isinstance(gateway, BarrierGateway)
+    assert gateway.mode is mode
+    # The emulator's wait is the gateway barrier of the client given to install().
+    request = GatewayRequest(uuid7(), 1, Decimal("10.00"), "RUB", simulate_decline=False)
+    charged = asyncio.create_task(gateway.charge(request))
+    hit = await server.hit(
+        Point.GATEWAY, ThisProcess(), payment_id=str(request.payment_id), attempt=1
+    )
+    assert not charged.done()
+    await hit.release()
+    assert await asyncio.wait_for(charged, 1) is ProcessOutcome.SUCCEEDED
+
+
+def test_install_rejects_an_unknown_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="sometimes"):
+        install(BarrierClient.from_env({}), monkeypatch, {GATEWAY_MODE_ENV: "sometimes"})
+
+
+# What install() replaces, read by name: the worker's composition root imports them without
+# re-exporting them.
+_REPLACED = (
+    (worker_main, "PgWorkerStorage"),
+    (worker_main, "OutboxStore"),
+    (subscriber_module, "RabbitDelivery"),
+)
+
+
+def _replaced() -> list[Any]:
+    return [getattr(module, name) for module, name in _REPLACED]
+
+
+def test_install_wraps_the_worker_components_until_the_patch_is_undone() -> None:
+    originals = _replaced()
+    engine = cast(AsyncEngine, object())  # stored, never connected
+    raw = cast(AbstractIncomingMessage, object())
+    with pytest.MonkeyPatch.context() as patch:
+        install(BarrierClient.from_env({}), patch, {})
+
+        storage, outbox_store, delivery = _replaced()
+        assert isinstance(storage(engine), BarrierStorage)
+        assert isinstance(outbox_store(engine, lease_seconds=15), BarrierOutboxStore)
+        assert isinstance(delivery(raw), BarrierDelivery)
+
+    assert _replaced() == originals
