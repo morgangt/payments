@@ -939,16 +939,45 @@ def test_a_valid_e2e_summary_adds_no_step(root: Path, env: dict[str, str]) -> No
     assert _report(root)["e2e"]["status"] == "valid"
 
 
-def test_an_interrupted_command_skips_the_e2e_check(root: Path, env: dict[str, str]) -> None:
+def test_an_interrupted_command_still_reports_a_rejected_e2e_summary(
+    root: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
     assert _qa(root, env, FakeExecute(), "unit") == 0
     (root / "artifacts" / "e2e-summary.json").write_text("{", encoding="utf-8")
+    capsys.readouterr()
 
     def interrupt(argv: tuple[str, ...]) -> int:
         raise KeyboardInterrupt
 
     assert _qa(root, env, FakeExecute(code=interrupt), "e2e") == 130
     steps = _summary(root)["invocations"][-1]["steps"]
-    assert [(s["command"], s["status"]) for s in steps] == [("e2e", INTERRUPTED)]
+    assert [(s["command"], s["status"]) for s in steps] == [
+        ("e2e", INTERRUPTED),
+        ("report", FAILED),
+    ]
+    err = capsys.readouterr().err
+    assert "qa: report/e2e-summary: e2e-summary.json is not anonymised:" in err
+    assert "qa:   $: not JSON" in err
+    assert "qa: interrupted" in err
+
+
+def test_the_e2e_summary_is_read_once_and_reported_as_checked(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    (root / "artifacts" / "e2e-summary.json").write_text("{}", encoding="utf-8")
+    # What the file holds at each read: rejected for the check, harmless a moment later.
+    contents: list[object] = [{"scenarios": {"s": {"target": "http://x"}}}, {}]
+    monkeypatch.setattr(run_report, "_load", lambda path: contents.pop(0))
+    assert _qa(root, env, FakeExecute(), "e2e") == 1
+    assert contents == [{}]  # the second read never happened
+    report = _report(root)
+    assert report["e2e"]["status"] == "rejected"
+    assert (report["result"], report["passed"]) == ("failed", False)
+
+
+def _signal_handlers() -> list[object]:
+    return [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)]
 
 
 def test_signals_are_held_while_the_records_are_written(
@@ -958,14 +987,70 @@ def test_signals_are_held_while_the_records_are_written(
     write = run_report.write
 
     def watching(**kwargs: Any) -> dict[str, Any]:
-        seen.extend(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM))
+        seen.extend(_signal_handlers())
         return write(**kwargs)
 
-    before = [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)]
+    before = _signal_handlers()
     monkeypatch.setattr(run_report, "write", watching)
     assert _qa(root, env, FakeExecute(), "unit") == 0
-    assert seen == [signal.SIG_IGN, signal.SIG_IGN]
-    assert [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)] == before
+    assert len(seen) == 2
+    assert not {*seen} & {*before, signal.SIG_IGN, signal.SIG_DFL}
+    assert _signal_handlers() == before
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_while_the_records_are_written_stops_the_command_after_them(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sig: signal.Signals,
+) -> None:
+    write = run_report.write
+
+    def interrupted(**kwargs: Any) -> dict[str, Any]:
+        signal.raise_signal(sig)  # Ctrl-C or ``docker stop`` in the middle of writing
+        return write(**kwargs)
+
+    monkeypatch.setattr(run_report, "write", interrupted)
+    assert _qa(root, env, FakeExecute(), "unit") == 130
+    assert _report(root)["steps"][-1]["step"] == "pytest"  # the records were completed
+    assert "qa: interrupted after the run's records were written" in capsys.readouterr().err
+
+
+def test_a_signal_while_the_e2e_summary_is_checked_waits_for_the_records(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Stray(Exception):
+        """Raised by a handler that is only in place outside the hold."""
+
+    def stray(signum: int, frame: object) -> None:
+        raise Stray
+
+    section = run_report.e2e_section
+
+    def interrupted(artifacts: Path) -> dict[str, Any]:
+        signal.raise_signal(signal.SIGINT)
+        return section(artifacts)
+
+    monkeypatch.setattr(run_report, "e2e_section", interrupted)
+    previous = signal.signal(signal.SIGINT, stray)
+    try:
+        assert _qa(root, env, FakeExecute(), "unit") == 130
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert len(_summary(root)["invocations"]) == 1
+
+
+def test_a_signal_while_the_records_fail_to_be_written(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(**kwargs: Any) -> dict[str, Any]:
+        signal.raise_signal(signal.SIGTERM)
+        raise OSError
+
+    monkeypatch.setattr(run_report, "write", broken)
+    assert _qa(root, env, FakeExecute(), "unit") == 130
 
 
 def test_signals_held_restores_a_handler_installed_outside_python(
