@@ -673,3 +673,27 @@ def test_request_body_targets_the_mock() -> None:
     assert (data["amount"], data["currency"]) == ("12.50", "RUB")
     assert api.new_key("x").startswith("e2e-x-")
     assert api.new_key("x") != api.new_key("x")
+
+
+def test_host_target_names_a_stopped_service_by_an_unresolvable_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    addresses = {"api": "10.0.1.2", "webhook-mock": "10.0.2.2", "postgres": "10.0.3.2"}
+
+    def address(self: e2e.Stack, service: str, network: str) -> str:
+        if service not in addresses:
+            raise e2e.StackError(f"{service} has no running container")
+        return addresses[service]
+
+    monkeypatch.setattr(e2e.Stack, "address", address)
+    monkeypatch.setattr(e2e.Stack, "secret", lambda self, service, name: Secret(KEY))
+
+    target = e2e.Stack(e2e.Compose("e2e-0123abcd")).target()
+
+    assert (target.api, target.mock, target.db_host, target.db_port, target.amqp_api) == (
+        "http://10.0.1.2:8000",
+        "http://10.0.2.2:8080",
+        "10.0.3.2",
+        5432,
+        "http://unavailable.invalid:15672",
+    )

@@ -61,6 +61,7 @@ API_PORT: Final = 8000
 MOCK_PORT: Final = 8080
 DB_PORT: Final = 5432
 AMQP_API_PORT: Final = 15672
+UNAVAILABLE_HOST: Final = "unavailable.invalid"  # RFC 6761: never resolves
 WAIT_TIMEOUT_SECONDS: Final = 180
 COMMAND_TIMEOUT_SECONDS: Final = 300.0
 BUILD_TIMEOUT_SECONDS: Final = 1200.0
@@ -394,15 +395,24 @@ class Stack:
                 raise StackError(f"the {name} secret is not 64 hex characters") from None
         return self._secrets[name]
 
+    def _host(self, service: str, network: str) -> str:
+        """The address, or a name that never resolves while the service is stopped: a scenario
+        may read the database during a broker outage, and the other way round."""
+        try:
+            return self.address(service, network)
+        except StackError:
+            return UNAVAILABLE_HOST
+
     def target(self) -> Target:
         """The stack seen over the network, as from the ``qa`` container; addresses are looked
-        up again after containers were recreated."""
+        up again after containers were recreated. The secrets must have been read once while
+        their services ran (the session does that right after the start)."""
         return Target(
-            api=self.api_url(),
-            mock=self.mock_url(),
-            db_host=self.address("postgres", "data"),
+            api=f"http://{self._host('api', 'ingress')}:{API_PORT}",
+            mock=f"http://{self._host('webhook-mock', 'delivery')}:{MOCK_PORT}",
+            db_host=self._host("postgres", "data"),
             db_port=DB_PORT,
-            amqp_api=f"http://{self.address('rabbitmq', 'data')}:{AMQP_API_PORT}",
+            amqp_api=f"http://{self._host('rabbitmq', 'data')}:{AMQP_API_PORT}",
             key=self.api_key(),
             db_password=self.secret("postgres", "db_test_password"),
             amqp_password=self.secret("rabbitmq", "amqp_test_password"),

@@ -122,6 +122,7 @@ def session(project: str, summary: Summary) -> Iterator[Session]:
         fingerprints = e2e.secret_fingerprints(e2e.runtime_image(project))
         stack = e2e.Stack(compose)
         stack.up(*e2e.API_SERVICES)
+        stack.target()  # reads the secrets while every service that holds one is running
         cold_start = ColdStart(
             bootstrap=bootstrap,
             fingerprints=fingerprints,
