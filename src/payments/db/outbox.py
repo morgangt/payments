@@ -306,8 +306,9 @@ class OutboxStore:
     async def claim_next(self) -> ClaimedTask | None:
         """Lease the next due row, or ``None`` when there is nothing to publish now.
 
-        Raises :class:`CorruptTask` (after releasing the row with a backoff) if the stored
-        payload does not match its row; the caller logs it and moves on.
+        Raises :class:`CorruptTask` (after releasing the row with a backoff and storing
+        ``invalid_task``) if the stored payload does not match its row; the caller logs it and
+        moves on.
         """
         token = uuid.uuid7()
         due = (
@@ -340,6 +341,7 @@ class OutboxStore:
                 _C.payload,
                 _C.request_id,
                 _C.publish_attempts,
+                _C.last_publish_error,  # the claim leaves it as it was: the previous failure
                 _seconds(_C.available_at).label("overdue_seconds"),
             )
         )
@@ -360,7 +362,11 @@ class OutboxStore:
                 payload=row["payload"],
             )
         except InvalidTask:
-            self._log.error(
+            # The row comes round again after each backoff, about once a minute (§5.3 steps
+            # 5, 6) until an operator repairs it; diag lists it as unpublishable. ERROR when it
+            # is found, WARNING on every later claim, so the alarm is not repeated forever.
+            found_before = row["last_publish_error"] == PublishFailure.INVALID_TASK.value
+            (self._log.warning if found_before else self._log.error)(
                 "outbox.invalid_task",
                 outbox_id=lease.outbox_id,
                 payment_id=row["payment_id"],

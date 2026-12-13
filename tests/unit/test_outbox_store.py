@@ -5,7 +5,10 @@ The SQL itself runs against PostgreSQL in ``tests/integration/test_outbox_lease.
 
 from __future__ import annotations
 
+import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -19,6 +22,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from payments.application.ports import StorageUnavailable
 from payments.db.outbox import (
     ClaimedTask,
+    CorruptTask,
     InvalidTask,
     Lease,
     OutboxStorageError,
@@ -354,3 +358,69 @@ def test_publish_failure_codes_fit_the_column_and_the_log() -> None:
         assert len(failure.value) <= 64
         assert failure.value.replace("_", "").isalpha()
         assert failure.value.islower()
+
+
+class _Result:
+    def __init__(self, row: dict[str, Any] | None) -> None:
+        self._row = row
+        self.rowcount = 1
+
+    def mappings(self) -> _Result:
+        return self
+
+    def first(self) -> dict[str, Any] | None:
+        return self._row
+
+
+class _ScriptedEngine:
+    """Engine stand-in: each statement gets the next scripted row (the claim, then the UPDATE)."""
+
+    def __init__(self, *rows: dict[str, Any] | None) -> None:
+        self.rows = list(rows)
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[_ScriptedEngine]:
+        yield self
+
+    async def execute(self, _statement: object) -> _Result:
+        return _Result(self.rows.pop(0))
+
+
+def _claimed_corrupt_row(previous_error: str | None) -> dict[str, Any]:
+    payload = _envelope(TaskKind.PAYMENT_PROCESS).model_dump(mode="json")
+    return {
+        "id": OUTBOX_ID,
+        "payment_id": PAYMENT_ID,
+        "kind": TaskKind.PAYMENT_PROCESS.value,
+        "attempt": 1,
+        "payload": payload | {"webhook_url": "https://attacker.example/"},
+        "request_id": uuid.uuid7(),
+        "publish_attempts": 8,
+        "last_publish_error": previous_error,
+        "overdue_seconds": 300.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("previous_error", "level"),
+    [
+        (None, logging.ERROR),
+        (PublishFailure.BROKER_UNAVAILABLE.value, logging.ERROR),
+        (PublishFailure.INVALID_TASK.value, logging.WARNING),
+    ],
+)
+async def test_corrupt_row_is_an_error_when_found_then_a_warning(
+    previous_error: str | None, level: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A corrupt row is claimed again after every backoff, about once a minute: the alarm is
+    # raised once, the following claims only warn (diag keeps listing the row).
+    engine = _ScriptedEngine(_claimed_corrupt_row(previous_error), None)
+    store = OutboxStore(engine, lease_seconds=30, jitter_ms=lambda: 0)  # type: ignore[arg-type]
+    with pytest.raises(CorruptTask):
+        await store.claim_next()
+    [record] = [r for r in caplog.records if r.getMessage() == "outbox.invalid_task"]
+    assert record.levelno == level
+    fields: dict[str, Any] = record.fields  # type: ignore[attr-defined]
+    assert fields == {"outbox_id": OUTBOX_ID, "payment_id": PAYMENT_ID, "publish_attempts": 8}
+    assert "attacker" not in caplog.text
+    assert engine.rows == []  # invalid_task recorded with the backoff
