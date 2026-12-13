@@ -43,6 +43,8 @@ def test_every_sqlstate_maps_by_code_or_class(state: str, kind: type[sa_exc.DBAP
     }
     if retry:
         assert isinstance(error, StorageUnavailable)
+        # A rollback and an unknown outcome are told apart in the log.
+        assert (str(error) == "completion_unknown") is (state == "40003")
     elif state[:2] in {"22", "23"}:
         assert isinstance(error, StorageConflict)
     else:

@@ -1352,6 +1352,7 @@ async def test_storage_lost_while_marking_is_logged_exactly(
     [
         (StorageErrorCode.SERVER_FAULT, "ERROR"),  # 58000, 58030
         (StorageErrorCode.TRANSIENT, "WARNING"),
+        (StorageErrorCode.COMPLETION_UNKNOWN, "WARNING"),  # 40003
         (StorageErrorCode.CONNECTION, "WARNING"),
         (StorageErrorCode.ERROR, "WARNING"),
     ],

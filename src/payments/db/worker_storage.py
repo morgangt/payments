@@ -131,12 +131,12 @@ _PAYMENT_COLUMNS: Final = (
 #
 # With a SQLSTATE, the transient set is the one of :func:`payments.db.repo.classify` (one list
 # with the API, where it means 503): connection, pool, lock, statement, idle and transaction
-# timeouts, a transaction rolled back for contention or with an unknown outcome (40000, 40001,
-# 40003, 40P01), operator intervention and shutdown (57), resources, authentication, an object
-# in use, a read-only transaction after failover, a system or I/O error (logged at ERROR, see
-# :data:`payments.db.repo.SERVER_FAULTS`), a prepared statement made stale by DDL. Internal
-# errors (XX), missing files (58P01, 58P02) and 40002 (an integrity violation) are not there:
-# they repeat.
+# timeouts, a transaction rolled back for contention (40000, 40001, 40P01) or with an unknown
+# outcome (40003, completion_unknown), operator intervention and shutdown (57), resources,
+# authentication, an object in use, a read-only transaction after failover, a system or I/O
+# error (logged at ERROR, see :data:`payments.db.repo.SERVER_FAULTS`), a prepared statement
+# made stale by DDL. Internal errors (XX), missing files (58P01, 58P02) and 40002 (an integrity
+# violation) are not there: they repeat.
 #
 # One internal error is known to pass: after a migration changed a type, a pooled connection
 # may fail once with XX000 "cache lookup failed for type" (SQLAlchemy then clears its caches,

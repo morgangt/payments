@@ -28,9 +28,9 @@ but while the fault lasts an operator has to see it, so it is an ERROR.
 
 Some of them leave the outcome of T1 unknown: a connection lost during COMMIT (08), a server
 shut down or a backend terminated while committing (57), ``statement_completion_unknown``
-(40003). The payment may be durable then. The 503 is still right: the client repeats the
-request with the same ``Idempotency-Key`` (§3.3 items 6 and 7) and gets the stored payment
-back as a replay, or creates it if it never was committed (§6.4).
+(40003, logged as ``completion_unknown``). The payment may be durable then. The 503 is still
+right: the client repeats the request with the same ``Idempotency-Key`` (§3.3 items 6 and 7)
+and gets the stored payment back as a replay, or creates it if it never was committed (§6.4).
 
 A missing table or column (42P01, 42703) on a request path is such a 500, not the 503 that
 §3.5 gives to "migration state does not fit": it means the code runs against a schema it was
@@ -79,7 +79,9 @@ _TRANSIENT_CODES: Final = {
     "57014": "statement_timeout",
     "40000": "transaction_rollback",
     "40001": "serialization_failure",
-    "40003": "transaction_rollback",  # statement_completion_unknown: the outcome is unknown
+    # statement_completion_unknown: unlike a rollback, the outcome is unknown (COMMIT may
+    # have taken effect), so an operator can tell the two apart in the log.
+    "40003": "completion_unknown",
     "40P01": "deadlock",
     "3D000": "database_missing",  # a deployment outage, also seen by /health/ready
     "55006": "object_in_use",

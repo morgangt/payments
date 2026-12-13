@@ -91,6 +91,8 @@ class StorageErrorCode(StrEnum):
     AUTH = "db_auth"
     # 58000, 58030: a fault of the server itself (payments.db.repo.SERVER_FAULTS).
     SERVER_FAULT = "db_server_fault"
+    # 40003: the server cannot tell whether the statement (a COMMIT) took effect.
+    COMPLETION_UNKNOWN = "db_completion_unknown"
     TRANSIENT = "db_transient"  # any other transient SQLSTATE: rollback, deadlock, failover...
     INTEGRITY = "db_integrity"
     ERROR = "db_error"
@@ -224,7 +226,8 @@ _INTEGRITY_CLASS: Final = "23"
 # Names of the shared transient list (payments.db.repo.transient_state) that have a category
 # of their own: an operator looks at different things for each. Any other transient name is
 # TRANSIENT. 57P0x shutdown and 25P03 idle timeout end the session like a lost link; the
-# server faults an operator must see while they last (ERROR, as in the API) have their own.
+# server faults an operator must see while they last (ERROR, as in the API) have their own, and
+# so does an unknown outcome (40003): a mark that may have taken effect, unlike a rollback.
 _CATEGORIES: Final[Mapping[str, StorageErrorCode]] = MappingProxyType(
     {
         **dict.fromkeys(SERVER_FAULTS, StorageErrorCode.SERVER_FAULT),
@@ -235,6 +238,7 @@ _CATEGORIES: Final[Mapping[str, StorageErrorCode]] = MappingProxyType(
         "idle_in_transaction_timeout": StorageErrorCode.CONNECTION,
         "insufficient_resources": StorageErrorCode.RESOURCES,
         "auth_failed": StorageErrorCode.AUTH,
+        "completion_unknown": StorageErrorCode.COMPLETION_UNKNOWN,
     }
 )
 
