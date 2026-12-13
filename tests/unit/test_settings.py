@@ -60,15 +60,18 @@ def test_malformed_secret_blocks_start(tmp_path: Path, content: str) -> None:
     with pytest.raises(ConfigError, match="malformed") as exc:
         read_secret(tmp_path, "api_key")
     assert content[:8] not in str(exc.value) or not content
+    assert exc.value.secret == "api_key"
 
 
 @pytest.mark.case("SEC-09")
 def test_missing_and_unreadable_secret(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="missing"):
+    with pytest.raises(ConfigError, match="missing") as missing:
         read_secret(tmp_path, "api_key")
     (tmp_path / "api_key").write_bytes(b"\xff\xfe" * 40)
-    with pytest.raises(ConfigError, match="unreadable"):
+    with pytest.raises(ConfigError, match="unreadable") as unreadable:
         read_secret(tmp_path, "api_key")
+    assert missing.value.secret == unreadable.value.secret == "api_key"  # the name, for the log
+    assert ConfigError("AMQP_USER must not be guest").secret is None
 
 
 def test_defaults_match_spec(secrets_dir: Path) -> None:

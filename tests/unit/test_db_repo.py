@@ -70,11 +70,12 @@ def test_transient_failures(error: BaseException, code: str) -> None:
 @pytest.mark.parametrize(
     ("error", "code"),
     [
-        # 40: the server rolled the transaction back; 40003 leaves its outcome unknown.
+        # 40: the server rolled the transaction back; 40003 leaves its outcome unknown, a name
+        # of its own in the log.
         (_dbapi(sa_exc.OperationalError, "40000"), "transaction_rollback"),
         (asyncpg.exceptions.TransactionRollbackError("x"), "transaction_rollback"),
-        (_dbapi(sa_exc.OperationalError, "40003"), "transaction_rollback"),
-        (asyncpg.exceptions.StatementCompletionUnknownError("x"), "transaction_rollback"),
+        (_dbapi(sa_exc.OperationalError, "40003"), "completion_unknown"),
+        (asyncpg.exceptions.StatementCompletionUnknownError("x"), "completion_unknown"),
         # 57: operator intervention; 57P0x keeps its own name.
         (_dbapi(sa_exc.OperationalError, "57000"), "operator_intervention"),
         (asyncpg.exceptions.OperatorInterventionError("x"), "operator_intervention"),

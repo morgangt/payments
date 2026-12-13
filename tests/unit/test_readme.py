@@ -730,7 +730,7 @@ def test_scan_without_secrets_checks_nothing_and_fails(tmp_path: Path) -> None:
 
 
 def test_scan_of_secrets_the_user_cannot_read_fails(tmp_path: Path) -> None:
-    """After bootstrap .secrets*/ are 0700 of uid 10001: the host user reads no value."""
+    """A secrets directory the user cannot enter: no value read, the scan fails."""
     log = _plant(tmp_path)
     directories = [tmp_path / ".secrets", tmp_path / ".secrets-test"]
     for directory in directories:

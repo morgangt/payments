@@ -36,7 +36,14 @@ class ConfigError(RuntimeError):
     keeps the value out of ``str()`` only, ``errors()`` and ``json()`` still carry it under
     ``input``. Neither is ever logged as is; callers log the exception class or the field
     locations (``errors(include_input=False)``).
+
+    ``secret`` is the name of the secret file a failure is about (never its value), so the log
+    can say which one is missing, unreadable or malformed.
     """
+
+    def __init__(self, message: str, *, secret: str | None = None) -> None:
+        super().__init__(message)
+        self.secret = secret
 
 
 def read_secret(directory: Path, name: str) -> SecretStr:
@@ -45,11 +52,12 @@ def read_secret(directory: Path, name: str) -> SecretStr:
     try:
         value = path.read_text(encoding="utf-8").rstrip()
     except FileNotFoundError:
-        raise ConfigError(f"secret '{name}' is missing") from None
+        raise ConfigError(f"secret '{name}' is missing", secret=name) from None
     except OSError, UnicodeDecodeError:
-        raise ConfigError(f"secret '{name}' is unreadable") from None
+        raise ConfigError(f"secret '{name}' is unreadable", secret=name) from None
     if not _SECRET_FORMAT.fullmatch(value):
-        raise ConfigError(f"secret '{name}' is malformed: expected 64 hex characters")
+        message = f"secret '{name}' is malformed: expected 64 hex characters"
+        raise ConfigError(message, secret=name)
     register_secret(value)
     return SecretStr(value)
 

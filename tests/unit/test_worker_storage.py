@@ -83,7 +83,8 @@ def stream() -> Iterator[io.StringIO]:
         (asyncpg.SerializationError("x"), "serialization_failure"),
         (wrapped(sa_exc.OperationalError, "40P01"), "deadlock"),
         (wrapped(sa_exc.OperationalError, "40001"), "serialization_failure"),
-        (wrapped(sa_exc.OperationalError, "40003"), "transaction_rollback"),
+        (wrapped(sa_exc.OperationalError, "40003"), "completion_unknown"),
+        (asyncpg.StatementCompletionUnknownError("x"), "completion_unknown"),
         (asyncpg.TransactionRollbackError("x"), "transaction_rollback"),
         # Lock, statement, idle and transaction timeouts set on the role.
         (asyncpg.LockNotAvailableError("x"), "lock_timeout"),

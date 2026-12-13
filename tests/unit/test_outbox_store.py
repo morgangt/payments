@@ -220,10 +220,11 @@ def _wrapped(orig: BaseException, *, invalidated: bool = False) -> sa_exc.DBAPIE
         # Faults of the server itself (payments.db.repo.SERVER_FAULTS): logged at ERROR.
         ("58000", StorageErrorCode.SERVER_FAULT),
         ("58030", StorageErrorCode.SERVER_FAULT),
+        # A COMMIT that may have taken effect, unlike a rollback.
+        ("40003", StorageErrorCode.COMPLETION_UNKNOWN),
         # The rest of the shared transient list (payments.db.repo.transient_state).
         ("40001", StorageErrorCode.TRANSIENT),
         ("40P01", StorageErrorCode.TRANSIENT),
-        ("40003", StorageErrorCode.TRANSIENT),
         ("57000", StorageErrorCode.TRANSIENT),
         ("25P04", StorageErrorCode.TRANSIENT),
         ("25006", StorageErrorCode.TRANSIENT),

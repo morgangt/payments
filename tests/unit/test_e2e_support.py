@@ -370,6 +370,45 @@ def test_parse_bootstrap_without_a_summary_fails(output: str) -> None:
         e2e.parse_bootstrap(output)
 
 
+@pytest.mark.parametrize(
+    "linked", [(".secrets-test",), ("artifacts",), (".secrets-test", "artifacts")]
+)
+def test_bootstrap_test_refuses_a_symlinked_mount_before_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: tuple[str, ...]
+) -> None:
+    """The README's host-side guard: Docker would mount the link's target, unseen inside."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    for name in (".secrets-test", "artifacts"):
+        if name in linked:
+            (tmp_path / name).symlink_to(elsewhere, target_is_directory=True)
+        else:
+            (tmp_path / name).mkdir()
+    monkeypatch.setattr(e2e, "ROOT", tmp_path)
+    calls = _fake_run(monkeypatch, lambda c, **_: pytest.fail("bootstrap-test ran"))
+
+    with pytest.raises(e2e.StackError, match="a symbolic link, bootstrap-test not run") as caught:
+        e2e.bootstrap_test_secrets("e2e-0123abcd")
+
+    assert str(caught.value).startswith(" and ".join(linked))
+    assert calls == []
+
+
+def test_bootstrap_test_runs_with_real_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in (".secrets-test", "artifacts"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "unrelated").symlink_to(tmp_path / "artifacts")  # not mounted: no matter
+    monkeypatch.setattr(e2e, "ROOT", tmp_path)
+    summary = "bootstrap: 0 created, 9 kept, all distinct\n"
+    calls = _fake_run(monkeypatch, lambda c, **_: subprocess.CompletedProcess(c, 0, summary, ""))
+
+    assert e2e.bootstrap_test_secrets("e2e-0123abcd") == e2e.BootstrapResult(created=0, kept=9)
+    (call,) = calls
+    assert "bootstrap-test" in call["command"]
+
+
 def test_project_resources_filter_by_the_compose_label(monkeypatch: pytest.MonkeyPatch) -> None:
     listing = {"ps": "e2e-0123abcd-api-1\n", "volume": "", "network": "e2e-0123abcd_data\n"}
     calls = _fake_run(

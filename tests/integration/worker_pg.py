@@ -88,7 +88,13 @@ class _Link:
 
 
 class PgProxy:
-    """A relay in front of PostgreSQL that can fail like a network does."""
+    """A relay in front of PostgreSQL that can fail like a network does.
+
+    It listens on :data:`host` (loopback, on the test's side), whereas the server it relays to
+    is wherever the account says: a container port on the host, or the stack's ``postgres``.
+    """
+
+    host: Final = pg.HOST
 
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
@@ -102,7 +108,7 @@ class PgProxy:
         self.port = 0
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._accept, self.host, 0)
         self.port = self._server.sockets[0].getsockname()[1]
 
     def cut(self) -> None:
@@ -651,10 +657,21 @@ async def worker_database(server: pg.PgServer) -> AsyncIterator[OutboxDatabase]:
         yield database
 
 
-def pg_settings(database: OutboxDatabase, port: int, **overrides: Any) -> WorkerSettings:
+def pg_settings(
+    database: OutboxDatabase,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    **overrides: Any,
+) -> WorkerSettings:
+    """Worker settings for ``database``, at the server itself unless a relay is given.
+
+    The server's address comes from the account (``PAYMENTS_IT_SERVICES``): a loopback port in
+    ``docker`` mode, the stack's ``postgres`` in ``external`` mode. Never a fixed host.
+    """
     return WorkerSettings(
-        db_host="127.0.0.1",
-        db_port=port,
+        db_host=database.server.host if host is None else host,
+        db_port=database.server.port if port is None else port,
         db_name=database.name,
         db_user=database.worker,
         **overrides,
@@ -677,7 +694,7 @@ async def pg_harness(
     await proxy.start()
     application_name = f"payments-it-{secrets.token_hex(4)}"
     engine = worker_engine(
-        pg_settings(database, proxy.port, **overrides),
+        pg_settings(database, host=proxy.host, port=proxy.port, **overrides),
         database.worker_password,
         application_name=application_name,
         command_timeout=command_timeout,

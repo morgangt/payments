@@ -68,8 +68,8 @@ async def fault_worker(
         "IT_WEBHOOK_MOCK_PORT": str(webhook.port),
         **barriers.env(*armed, gateway_mode=gateway_mode),
     }
-    if broker is not None:
-        env["AMQP_PORT"] = str(broker.port)
+    if broker is not None:  # the relay's own address: loopback, not the broker's host
+        env["AMQP_HOST"], env["AMQP_PORT"] = broker.host, str(broker.port)
     async with worker(stack, CHILD, **env) as child:
         await child.until("worker.started")
         yield child
@@ -184,6 +184,10 @@ class BrokerLink:
 
     def __init__(self, stack: Stack) -> None:
         self._relay = PgProxy(stack.rabbit.host, stack.rabbit.port)  # a plain TCP relay
+
+    @property
+    def host(self) -> str:
+        return self._relay.host
 
     @property
     def port(self) -> int:
