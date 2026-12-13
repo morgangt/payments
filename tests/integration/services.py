@@ -42,6 +42,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -192,13 +193,18 @@ async def _wait_ready(account: PgAccount) -> None:
         return
 
 
-# Server-side large-object writers, revoked from PUBLIC as tools/init-db.sh does.
-_LO_WRITERS: Final = (
-    "lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea), lo_import(text), "
-    "lo_import(text, oid), lo_open(oid, integer), lo_put(oid, bigint, bytea), "
-    "lowrite(integer, bytea), lo_truncate(integer, integer), lo_truncate64(integer, bigint), "
-    "lo_unlink(oid)"
-)
+_INIT_DB: Final = Path(__file__).resolve().parents[2] / "tools" / "init-db.sh"
+
+
+def large_object_writers() -> str:
+    """The server-side large-object writers ``tools/init-db.sh`` revokes from PUBLIC (its
+    ``LO_WRITERS``), read from there: one list for the stack and the suites' containers."""
+    found = re.search(
+        r"^readonly LO_WRITERS='([^']+)'$", _INIT_DB.read_text(encoding="utf-8"), re.MULTILINE
+    )
+    if found is None:
+        raise LookupError(f"no LO_WRITERS in {_INIT_DB}")
+    return " ".join(found.group(1).split())
 
 
 async def _create_test_account(superuser: PgAccount, account: PgAccount) -> None:
@@ -232,7 +238,9 @@ async def _create_test_account(superuser: PgAccount, account: PgAccount) -> None
     for database in ("postgres", "template1"):
         connection = await superuser.connect(database)
         try:
-            await connection.execute(f"REVOKE EXECUTE ON FUNCTION {_LO_WRITERS} FROM PUBLIC")
+            await connection.execute(
+                f"REVOKE EXECUTE ON FUNCTION {large_object_writers()} FROM PUBLIC"
+            )
         finally:
             await connection.close()
 

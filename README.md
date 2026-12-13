@@ -1083,10 +1083,13 @@ read-only с корневой ФС у api, consumer и qa (migrate остаёт�
 `unroutable_kind`): такую строку он забирает снова примерно раз в минуту, и она каждый раз
 падает так же, пока её не исправит оператор или код. По умолчанию CLI ходит в БД под ролью `payments_diag`.
 Писать ей не дают права: только `SELECT` на `payments` и `outbox`, ни large objects, ни
-CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Read-only транзакции и
-таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL позволяет роли
-переопределить их и для себя (`ALTER ROLE ... SET`). Поэтому `tools/stack_check.sh` сверяет
-настройки ролей (`pg_db_role_setting`) с `tools/init-db.sh` и сообщает о любом расхождении.
+CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Временных файлов
+(сортировки, не уместившиеся в память) — не больше 256 МБ на сессию: `temp_file_limit` —
+параметр суперпользователя, и роль не может его ни поменять, ни снять с себя. Read-only
+транзакции и таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL
+позволяет роли переопределить их и для себя (`ALTER ROLE ... SET`). Поэтому
+`tools/stack_check.sh` сверяет настройки ролей (`pg_db_role_setting`) с `tools/init-db.sh` и
+сообщает о любом расхождении.
 
 Роль задают свои переменные `DIAG_DB_USER` и `DIAG_DB_PASSWORD_SECRET`, а не `DB_USER` воркера;
 в `compose.yaml` они выставлены у consumer:
@@ -1099,9 +1102,9 @@ docker compose exec consumer python -m payments.tools.diag
 секрет `db_diag_password` из bootstrap. Скрипт работает только на пустом томе, поэтому стенд,
 поднятый раньше, нужно догнать.
 
-Если роль уже есть, но стенд старше лимита соединений и запрета large objects (`stack_check.sh`
-тогда падает на `rolconnlimit` и проверках large objects), хватит команд администратора, данные
-остаются:
+Если роль уже есть, но стенд старше лимита соединений, лимита временных файлов и запрета
+large objects (`stack_check.sh` тогда падает на `rolconnlimit`, настройках ролей и проверках
+large objects), хватит команд администратора, данные остаются:
 
 ```bash
 docker compose exec -T postgres sh -c '
@@ -1114,7 +1117,28 @@ docker compose exec -T postgres sh -c '
         lo_unlink(oid) FROM PUBLIC"
   done
   psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d payments \
-    -c "ALTER ROLE payments_diag CONNECTION LIMIT 3"'
+    -c "ALTER ROLE payments_diag CONNECTION LIMIT 3" \
+    -c "ALTER ROLE payments_diag SET temp_file_limit = '"'"'256MB'"'"'"'
+```
+
+**Роль сменила себе пароль.** Любая роль PostgreSQL может сменить пароль себе
+(`ALTER ROLE payments_diag PASSWORD ...`), и запретить это нельзя. Тогда diag и
+`stack_check.sh` падают на аутентификации (`password authentication failed for user
+"payments_diag"`). Пароль заново задаёт администратор из секрета `/run/secrets/db_diag_password`:
+значение попадает в psql через окружение и `\getenv`, а не через аргументы (их видно в
+`/proc/*/cmdline`), и сессия не пишет запрос в лог даже при ошибке, как в `tools/init-db.sh`:
+
+```bash
+docker compose exec -T postgres sh -c '
+  export PGPASSWORD="$(cat /run/secrets/db_admin_password)"
+  export PW_DIAG="$(cat /run/secrets/db_diag_password)"
+  exec psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d postgres' <<'SQL'
+SET log_statement = 'none';
+SET log_min_error_statement = 'panic';
+SET log_min_duration_statement = -1;
+\getenv pw_diag PW_DIAG
+ALTER ROLE payments_diag PASSWORD :'pw_diag';
+SQL
 ```
 
 Если роли нет совсем, повторный bootstrap создаст недостающий секрет, а сама роль появится

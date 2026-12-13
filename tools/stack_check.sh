@@ -114,14 +114,36 @@ tester() { psql_as payments_test db_test_password postgres "${2:-payments}" "$1"
 
 readonly DENIED='permission denied|must be owner'
 # Every row of pg_db_role_setting as role|database|settings ('*' for all). Role settings are
-# defaults a role may change on itself (ALTER ROLE ... SET); this pins them from outside.
-readonly ROLE_SETTINGS_SQL="SELECT coalesce(r.rolname, '*'), coalesce(d.datname, '*'), array_to_string(s.setconfig, ',') FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase ORDER BY 1, 2"
-# Every membership between roles outside pg_*, as role|member|admin|inherit|set, one per line.
-readonly MEMBERSHIPS_SQL="SELECT format('%s|%s|%s|%s|%s', r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option) FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolname !~ '^pg_' AND m.rolname !~ '^pg_' ORDER BY r.rolname, m.rolname"
-# Roles other than a superuser that may run a server-side large-object writer, one per line.
-readonly LO_WRITERS_SQL="SELECT r.rolname || ' ' || p.oid::regprocedure FROM pg_roles r CROSS JOIN pg_proc p WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname IN ('lo_creat', 'lo_create', 'lo_from_bytea', 'lo_import', 'lo_open', 'lo_put', 'lowrite', 'lo_truncate', 'lo_truncate64', 'lo_unlink') AND has_function_privilege(r.oid, p.oid, 'EXECUTE') ORDER BY 1"
-readonly API_SETTINGS='search_path=app,TimeZone=UTC,lock_timeout=3s,statement_timeout=5s,idle_in_transaction_session_timeout=15s'
-readonly WORKER_SETTINGS='search_path=app,TimeZone=UTC,lock_timeout=5s,statement_timeout=10s,idle_in_transaction_session_timeout=15s'
+# defaults a role may change on itself (ALTER ROLE ... SET); this pins them from outside. The
+# settings of a row are sorted (byte order), so the same ones applied in another order match.
+readonly ROLE_SETTINGS_SQL="SELECT coalesce(r.rolname, '*'), coalesce(d.datname, '*'), array_to_string(ARRAY(SELECT c FROM unnest(s.setconfig) c ORDER BY c COLLATE \"C\"), ',') FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase ORDER BY 1, 2"
+# Every membership in a role outside pg_*, as role|member|admin|inherit|set, one per line. The
+# member is not filtered: payments_test may hand payments_it to a predefined role as well.
+readonly MEMBERSHIPS_SQL="SELECT format('%s|%s|%s|%s|%s', r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option) FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolname !~ '^pg_' ORDER BY r.rolname, m.rolname"
+# Roles other than a superuser that may run a large-object function, one per line: every lo_*,
+# loread and lowrite in any schema except the read-only ones, not the names init-db.sh revokes,
+# so a writer added by a later PostgreSQL shows up here until init-db.sh revokes it too.
+readonly LO_WRITERS_SQL="SELECT r.rolname || ' ' || p.oid::regprocedure FROM pg_roles r CROSS JOIN pg_proc p WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname ~ '^lo(_|read\$|write\$)' AND p.proname NOT IN ('lo_close', 'lo_get', 'lo_lseek', 'lo_lseek64', 'lo_tell', 'lo_tell64', 'loread') AND has_function_privilege(r.oid, p.oid, 'EXECUTE') ORDER BY 1"
+# The group of the integration suites' login roles: can it log in, is it without a password.
+readonly IT_GROUP_SQL="SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE rolname = 'payments_it'"
+# sh script for the postgres container: payments_test makes the administrator a member of
+# payments_it, and pg_hba.conf must still refuse the administrator from the data network. The
+# membership is taken back on any exit of the script, an interruption (INT, TERM, HUP)
+# included; a failed REVOKE fails the probe, otherwise its exit code is that of the grep.
+readonly ADMIN_IN_GROUP_PROBE='
+    export PGPASSWORD="$(cat /run/secrets/db_test_password)"
+    as_tester() { psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "$1"; }
+    undo() { as_tester "REVOKE payments_it FROM payments_admin" || exit 1; }
+    trap undo EXIT
+    trap "exit 130" INT TERM HUP
+    as_tester "GRANT payments_it TO payments_admin" || exit 1
+    PGPASSWORD="$(cat /run/secrets/db_admin_password)" psql -X -q -h postgres -U payments_admin -d postgres -c "SELECT 1" 2>&1 | grep -q "pg_hba.conf rejects connection"'
+# The settings tools/init-db.sh gives each role (sorted, as ROLE_SETTINGS_SQL prints them).
+readonly MIGRATOR_SETTINGS='TimeZone=UTC,search_path=app'
+readonly API_SETTINGS='TimeZone=UTC,idle_in_transaction_session_timeout=15s,lock_timeout=3s,search_path=app,statement_timeout=5s'
+readonly WORKER_SETTINGS='TimeZone=UTC,idle_in_transaction_session_timeout=15s,lock_timeout=5s,search_path=app,statement_timeout=10s'
+readonly TEST_SETTINGS='TimeZone=UTC,createrole_self_grant=set, inherit,search_path=app'
+readonly DIAG_SETTINGS='TimeZone=UTC,default_transaction_read_only=on,idle_in_transaction_session_timeout=30s,lock_timeout=5s,search_path=app,statement_timeout=5s,temp_file_limit=256MB'
 readonly PAYMENT_ID=0193b8a0-0000-7000-8000-00000000c001
 readonly MESSAGE_ID=0193b8a0-0000-7000-8000-00000000c002
 readonly REQUEST_ID=0193b8a0-0000-7000-8000-00000000c003
@@ -356,9 +378,8 @@ expect "no postgres/guest-style default role" "0" admin "SELECT count(*) FROM pg
 expect "passwords are stored as SCRAM-SHA-256" "t" \
     admin "SELECT bool_and(rolpassword LIKE 'SCRAM-SHA-256\$%') FROM pg_authid WHERE rolcanlogin"
 expect "role settings: exactly those of init-db.sh, none per database or for a whole database" \
-    "$(printf '%s\n' 'migrator|*|search_path=app,TimeZone=UTC' "payments_api|*|$API_SETTINGS" \
-        'payments_test|*|createrole_self_grant=set, inherit,search_path=app,TimeZone=UTC' \
-        "payments_worker|*|$WORKER_SETTINGS")" \
+    "$(printf '%s\n' "migrator|*|$MIGRATOR_SETTINGS" "payments_api|*|$API_SETTINGS" \
+        "payments_test|*|$TEST_SETTINGS" "payments_worker|*|$WORKER_SETTINGS")" \
     admin "$ROLE_SETTINGS_SQL"
 expect "large objects: only the administrator may create or write them (payments)" "" \
     admin "$LO_WRITERS_SQL"
@@ -414,13 +435,17 @@ refused "payments_test: cannot alter the stack's roles" "$DENIED" \
 refused "payments_test: cannot grant itself the stack's roles" "$DENIED" \
     tester "GRANT payments_api TO payments_test WITH INHERIT TRUE" postgres
 # pg_hba admits the role (it gets as far as the CONNECT privilege it lacks), then it is dropped.
+# The role is dropped on any exit of the probe, as in ADMIN_IN_GROUP_PROBE.
 check "payments_test: a login role it creates in payments_it is admitted from the data network" \
     "${TEST[@]}" exec -T postgres sh -c '
         export PGPASSWORD="$(cat /run/secrets/db_test_password)"
-        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP ROLE IF EXISTS stack_check_it" -c "CREATE ROLE stack_check_it LOGIN IN ROLE payments_it PASSWORD '"'"'stack-check'"'"'" || exit 1
-        PGPASSWORD=stack-check psql -X -q -h postgres -U stack_check_it -d postgres -c "SELECT 1" 2>&1 | grep -q "permission denied for database"
-        status=$?
-        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "DROP ROLE stack_check_it" && exit $status'
+        as_tester() { psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "$1"; }
+        undo() { as_tester "DROP ROLE IF EXISTS stack_check_it" || exit 1; }
+        trap undo EXIT
+        trap "exit 130" INT TERM HUP
+        as_tester "DROP ROLE IF EXISTS stack_check_it" || exit 1
+        as_tester "CREATE ROLE stack_check_it LOGIN IN ROLE payments_it PASSWORD '"'"'stack-check'"'"'" || exit 1
+        PGPASSWORD=stack-check psql -X -q -h postgres -U stack_check_it -d postgres -c "SELECT 1" 2>&1 | grep -q "permission denied for database"'
 check "payments_test: creates an isolated database and applies init-db.sql there" \
     "${TEST[@]}" exec -T postgres sh -c '
         export PGPASSWORD="$(cat /run/secrets/db_test_password)"
@@ -431,18 +456,16 @@ check "payments_test: creates an isolated database and applies init-db.sql there
 # payments_test administers payments_it, so it can make the administrator a member; pg_hba.conf
 # must still reject the administrator from the data network.
 check "payments_admin: rejected from the data network, even as a member of payments_it" \
-    "${TEST[@]}" exec -T postgres sh -c '
-        export PGPASSWORD="$(cat /run/secrets/db_test_password)"
-        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "GRANT payments_it TO payments_admin" || exit 1
-        PGPASSWORD="$(cat /run/secrets/db_admin_password)" psql -X -q -h postgres -U payments_admin -d postgres -c "SELECT 1" 2>&1 | grep -q "pg_hba.conf rejects connection"
-        status=$?
-        psql -X -q -v ON_ERROR_STOP=1 -h postgres -U payments_test -d postgres -c "REVOKE payments_it FROM payments_admin" && exit $status'
+    "${TEST[@]}" exec -T postgres sh -c "$ADMIN_IN_GROUP_PROBE"
 # Nothing inside PostgreSQL stops payments_test from handing a role it administers (its own,
 # payments_it) to the stack's roles: the exact memberships are pinned from outside.
 expect "role memberships: exactly those of init-db.sh, all of them payments_test's" \
     "$(printf '%s\n' 'migrator|payments_test|f|f|t' 'payments_api|payments_test|f|f|t' \
         'payments_it|payments_test|t|f|f' 'payments_worker|payments_test|f|f|t')" \
     admin "$MEMBERSHIPS_SQL"
+# ADMIN OPTION on payments_it also lets payments_test ALTER or rename the group: it stays a
+# role that cannot log in and has no password, under this name (pg_hba.conf admits +payments_it).
+expect "payments_it: a group that cannot log in and has no password" "f|t" admin "$IT_GROUP_SQL"
 
 section "RabbitMQ: accounts"
 rabbit_users() { "${TEST[@]}" exec -T rabbitmq rabbitmqctl -q list_users --no-table-headers | sort; }
@@ -537,6 +560,18 @@ local_psql_as() {
 }
 local_admin() { local_psql_as payments_admin db_admin_password 127.0.0.1 "$1"; }
 diag_sql() { local_psql_as payments_diag db_diag_password postgres "$1"; }
+# Any role may change its own password (ALTER ROLE ... PASSWORD), and every check of the role
+# below then fails on authentication; the fix is the administrator's (README, «Диагностика»).
+if out="$(diag_sql "SELECT current_user" 2>&1)" && [[ "$out" == payments_diag ]]; then
+    pass "payments_diag: logs in with the password of secret db_diag_password"
+else
+    fail "payments_diag: logs in with the password of secret db_diag_password" "$(squash <<<"$out")"
+    if grep -q 'password authentication failed' <<<"$out"; then
+        note "If payments_diag changed its own password: the administrator sets it again from" \
+            "/run/secrets/db_diag_password through psql's \\getenv, never in argv (README.md," \
+            "«Диагностика», «Роль сменила себе пароль»)."
+    fi
+fi
 expect "payments_diag: login only, no superuser, createdb, createrole, replication or bypassrls; at most 3 connections" \
     "t|f|f|f|f|f|3" local_admin "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolconnlimit FROM pg_roles WHERE rolname = 'payments_diag'"
 # Every relation of schema app, not a fixed list: the role's SELECT comes from default
@@ -549,8 +584,16 @@ expect "payments_diag: no column grants, no sequences in schema app" "0|0" \
     local_admin "SELECT (SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(a.attacl) x WHERE n.nspname = 'app' AND x.grantee = 'payments_diag'::regrole), (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'app' AND c.relkind = 'S' AND (has_sequence_privilege('payments_diag', c.oid, 'USAGE') OR has_sequence_privilege('payments_diag', c.oid, 'SELECT') OR has_sequence_privilege('payments_diag', c.oid, 'UPDATE')))"
 expect "payments_diag: CONNECT only on payments (no CREATE, no TEMP), USAGE only on app (no CREATE), nothing on public, postgres or template1" \
     "t|f|f|t|f|f|f|f|f" local_admin "SELECT has_database_privilege('payments_diag', 'payments', 'CONNECT'), has_database_privilege('payments_diag', 'payments', 'CREATE'), has_database_privilege('payments_diag', 'payments', 'TEMP'), has_schema_privilege('payments_diag', 'app', 'USAGE'), has_schema_privilege('payments_diag', 'app', 'CREATE'), has_schema_privilege('payments_diag', 'public', 'USAGE'), has_schema_privilege('payments_diag', 'public', 'CREATE'), has_database_privilege('payments_diag', 'postgres', 'CONNECT'), has_database_privilege('payments_diag', 'template1', 'CONNECT')"
-expect "payments_diag session: read-only by default, 5s statement and lock timeouts, UTC, search_path app" \
-    "on|5s|5s|UTC|app" diag_sql "SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('TimeZone'), current_setting('search_path')"
+expect "payments_diag session: read-only by default, 5s statement and lock timeouts, UTC, search_path app, 256MB of temporary files" \
+    "on|5s|5s|UTC|app|256MB" diag_sql "SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('TimeZone'), current_setting('search_path'), current_setting('temp_file_limit')"
+# temp_file_limit is a superuser's parameter: unlike the defaults above the role cannot lift it,
+# neither for the session nor on itself (an ALTER ROLE ... RESET ALL of its own keeps it).
+refused "payments_diag: cannot SET temp_file_limit" "$DENIED" \
+    diag_sql "SET temp_file_limit = -1"
+refused "payments_diag: cannot ALTER ROLE ... RESET temp_file_limit on itself" "$DENIED" \
+    diag_sql "BEGIN READ WRITE; ALTER ROLE payments_diag RESET temp_file_limit; COMMIT"
+refused "payments_diag: cannot override temp_file_limit for its database" "$DENIED" \
+    diag_sql "BEGIN READ WRITE; ALTER ROLE payments_diag IN DATABASE payments SET temp_file_limit = -1; COMMIT"
 refused "payments_diag: cannot write, not even in a read-write transaction" "$DENIED" \
     diag_sql "BEGIN READ WRITE; UPDATE payments SET updated_at = now(); COMMIT"
 refused "payments_diag: no temporary tables, not even in a read-write transaction" "$DENIED" \
@@ -562,9 +605,8 @@ expect "local large objects: only the administrator may create or write them" ""
 # Read-only transactions and the timeouts above are defaults: PostgreSQL lets payments_diag
 # change its own (ALTER ROLE payments_diag [IN DATABASE ...] SET ...). Any such change fails here.
 expect "local role settings: exactly those of init-db.sh, none per database or for a whole database" \
-    "$(printf '%s\n' 'migrator|*|search_path=app,TimeZone=UTC' "payments_api|*|$API_SETTINGS" \
-        'payments_diag|*|search_path=app,TimeZone=UTC,default_transaction_read_only=on,lock_timeout=5s,statement_timeout=5s,idle_in_transaction_session_timeout=30s' \
-        "payments_worker|*|$WORKER_SETTINGS")" \
+    "$(printf '%s\n' "migrator|*|$MIGRATOR_SETTINGS" "payments_api|*|$API_SETTINGS" \
+        "payments_diag|*|$DIAG_SETTINGS" "payments_worker|*|$WORKER_SETTINGS")" \
     local_admin "$ROLE_SETTINGS_SQL"
 expect "local roles: a connection limit only for payments_diag (3)" \
     "$(printf '%s\n' 'migrator|-1' 'payments_api|-1' 'payments_diag|3' 'payments_worker|-1')" \

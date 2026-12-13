@@ -11,7 +11,8 @@
 #   payments_api     API runtime role                       secret db_api_password
 #   payments_worker  worker runtime role                    secret db_worker_password
 #   payments_diag    read-only diagnostics, payments.tools.diag (DB_DIAG_ROLE=true):
-#                    SELECT only, at most 3 connections        secret db_diag_password
+#                    SELECT only, at most 3 connections,       secret db_diag_password
+#                    256 MB of temporary files per session
 #   payments_test    test stack only (DB_TEST_ROLE=true):   secret db_test_password
 #                    creates isolated databases and the login roles of the integration suites
 #                    (members of the group payments_it); may SET ROLE to migrator, payments_api
@@ -136,6 +137,13 @@ ALTER ROLE payments_diag SET default_transaction_read_only = 'on';
 ALTER ROLE payments_diag SET lock_timeout = '5s';
 ALTER ROLE payments_diag SET statement_timeout = '5s';
 ALTER ROLE payments_diag SET idle_in_transaction_session_timeout = '30s';
+-- Temporary files are the one thing on disk the role can still make: a sort or hash spilling
+-- out of work_mem, unbounded once the session drops its statement_timeout. The parameter is
+-- the superuser's, so unlike the defaults above the role can neither SET it, nor ALTER ROLE
+-- ... SET or RESET it on itself (ALTER ROLE ... RESET ALL keeps it), nor pass it at login.
+-- The other roles may write tables (or own databases): a limit on temporary files would not
+-- bound their disk use, and a CREATE INDEX of migrator may spill legitimately.
+ALTER ROLE payments_diag SET temp_file_limit = '256MB';
 \endif
 
 \if :with_test_role
@@ -172,6 +180,10 @@ unset PW_MIGRATOR PW_API PW_WORKER PW_TEST PW_DIAG
 # this administrator, so the revoke happens here and not in init-db.sql (which the test role
 # also applies): POSTGRES_DB was copied from template1 before this script ran, and template1
 # passes the revoke on to every database created later (the integration tests' databases).
+# The list is the one source: tests/integration/services.py reads it from here for its own
+# containers. tools/stack_check.sh and tests/integration/test_init_db_diag.py do not check
+# these names but every large-object function (lo_*, loread, lowrite) other than the read-only
+# ones, so a writer a later PostgreSQL adds fails them until it is listed here.
 readonly LO_WRITERS='lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea),
     lo_import(text), lo_import(text, oid), lo_open(oid, integer), lo_put(oid, bigint, bytea),
     lowrite(integer, bytea), lo_truncate(integer, integer), lo_truncate64(integer, bigint),

@@ -19,7 +19,10 @@ its exposure to diagnostics is decided.
 What keeps the role from writing are its privileges, large objects included. Read-only
 transactions and the timeouts are only defaults: a session may change them, and PostgreSQL lets
 a role ``ALTER ROLE ... SET`` its own. So the role settings are pinned from the administrator's
-side (as in ``tools/stack_check.sh``), and a role that changed its own shows up there.
+side, with the very SQL of ``tools/stack_check.sh``, and a role that changed its own shows up
+there. The limit on temporary files is the exception: a superuser's parameter the role can
+neither change nor drop. Nor can PostgreSQL stop a role from changing its own password; the
+README's way back, the administrator setting it again from the secret, runs here as written.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -51,6 +55,7 @@ from payments.settings import DiagSettings
 from payments.tools import diag
 from tests.integration.services import PG_IMAGE
 from tests.migration_support import ROOT, alembic_config
+from tests.stack_check_values import stack_check_value
 
 # Starts a cluster of its own from the init scripts: Docker on the host, never in qa (§8.3).
 pytestmark = [pytest.mark.integration, pytest.mark.docker_host, pytest.mark.timeout(180)]
@@ -93,26 +98,23 @@ ROLE_SETTINGS: Final = {
         "lock_timeout=5s",
         "search_path=app",
         "statement_timeout=5s",
+        "temp_file_limit=256MB",
     ],
 }
 CONNECTION_LIMITS: Final = {"migrator": -1, "payments_api": -1, "payments_worker": -1, DIAG: 3}
-# Server-side large-object functions that create, open or change one.
-LO_WRITERS: Final = (
-    "lo_creat",
-    "lo_create",
-    "lo_from_bytea",
-    "lo_import",
-    "lo_open",
-    "lo_put",
-    "lowrite",
-    "lo_truncate",
-    "lo_truncate64",
-    "lo_unlink",
-)
+# The pins of tools/stack_check.sh for these roles, as its ROLE_SETTINGS_SQL prints them.
+STACK_CHECK_SETTINGS: Final = {
+    ("migrator", "*"): "MIGRATOR_SETTINGS",
+    ("payments_api", "*"): "API_SETTINGS",
+    (DIAG, "*"): "DIAG_SETTINGS",
+    ("payments_worker", "*"): "WORKER_SETTINGS",
+}
+TEMP_FILE_LIMIT: Final = "256MB"
 
 
 @dataclass(frozen=True, slots=True)
 class Cluster:
+    name: str  # of the container
     host: str
     port: int
     passwords: Mapping[str, str]  # secret file name -> value
@@ -267,7 +269,7 @@ async def cluster(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[Clu
     with os.fdopen(fd, "w", encoding="ascii") as file:
         file.write(passwords["db_diag_password"])
     with _container(passwords) as (name, host, port):
-        cluster = Cluster(host, port, passwords, secrets_dir)
+        cluster = Cluster(name, host, port, passwords, secrets_dir)
         await _wait_ready(name, cluster)
         await _migrate(cluster)
         yield cluster
@@ -326,7 +328,8 @@ async def test_the_session_is_read_only_and_bounded_by_default(cluster: Cluster)
                    current_setting('lock_timeout') AS lock_timeout,
                    current_setting('idle_in_transaction_session_timeout') AS idle,
                    current_setting('TimeZone') AS timezone,
-                   current_setting('search_path') AS search_path
+                   current_setting('search_path') AS search_path,
+                   current_setting('temp_file_limit') AS temp_file_limit
             """
         )
     assert row is not None
@@ -337,6 +340,7 @@ async def test_the_session_is_read_only_and_bounded_by_default(cluster: Cluster)
         "idle": "30s",
         "timezone": "UTC",
         "search_path": "app",
+        "temp_file_limit": TEMP_FILE_LIMIT,
     }
 
 
@@ -416,6 +420,162 @@ async def test_a_role_that_changes_its_own_defaults_is_caught(
     assert tampered != ROLE_SETTINGS
     assert tampered[changed] != ROLE_SETTINGS.get(changed)
     assert restored == ROLE_SETTINGS
+
+
+async def _stack_check_settings(admin: asyncpg.Connection) -> list[str]:
+    """``ROLE_SETTINGS_SQL`` of tools/stack_check.sh, its rows as ``psql -At`` prints them."""
+    rows = await admin.fetch(stack_check_value("ROLE_SETTINGS_SQL"))
+    return ["|".join(row) for row in rows]
+
+
+async def _restore_diag_settings(admin: asyncpg.Connection) -> None:
+    await admin.execute(f"ALTER ROLE {DIAG} RESET ALL")
+    for setting in ROLE_SETTINGS[(DIAG, "*")]:
+        name, _, value = setting.partition("=")
+        await admin.execute(f"ALTER ROLE {DIAG} SET {name} = '{value}'")
+
+
+async def test_the_settings_pin_of_stack_check_matches_the_init_script(cluster: Cluster) -> None:
+    admin = await cluster.admin()
+    try:
+        printed = await _stack_check_settings(admin)
+    finally:
+        await admin.close()
+    expected = [
+        f"{role}|{database}|{stack_check_value(STACK_CHECK_SETTINGS[role, database])}"
+        for role, database in sorted(ROLE_SETTINGS)
+    ]
+    assert printed == expected
+    # The same rows as this module's pin, in the same (sorted) order.
+    assert printed == [
+        f"{role}|{database}|{','.join(ROLE_SETTINGS[role, database])}"
+        for role, database in sorted(ROLE_SETTINGS)
+    ]
+
+
+async def test_the_same_settings_applied_in_another_order_pass_the_pin(cluster: Cluster) -> None:
+    """The role may drop its defaults and set them again; the stored order changes, the pin
+    of stack_check.sh (sorted) does not. Its RESET ALL leaves temp_file_limit in place."""
+    admin = await cluster.admin()
+    try:
+        before = await _stack_check_settings(admin)
+        stored = await admin.fetchval(
+            "SELECT setconfig FROM pg_db_role_setting WHERE setrole = $1::regrole", DIAG
+        )
+        async with _as_diag(cluster) as connection:
+            await connection.execute("BEGIN READ WRITE")
+            await connection.execute(f"ALTER ROLE {DIAG} RESET ALL")
+            for setting in reversed(stored):
+                name, _, value = setting.partition("=")
+                if name != "temp_file_limit":
+                    await connection.execute(f"ALTER ROLE {DIAG} SET {name} = '{value}'")
+            await connection.execute("COMMIT")
+        reordered = await admin.fetchval(
+            "SELECT setconfig FROM pg_db_role_setting WHERE setrole = $1::regrole", DIAG
+        )
+        after = await _stack_check_settings(admin)
+    finally:
+        await _restore_diag_settings(admin)
+        restored = await _role_settings(admin)
+        await admin.close()
+    assert reordered != stored  # the test changed the order it means to
+    assert sorted(reordered) == sorted(stored)
+    assert after == before
+    assert restored == ROLE_SETTINGS
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SET temp_file_limit = -1",
+        "SET LOCAL temp_file_limit = -1",
+        "SELECT set_config('temp_file_limit', '-1', false)",
+        "RESET temp_file_limit",
+        f"ALTER ROLE {DIAG} SET temp_file_limit = -1",
+        f"ALTER ROLE {DIAG} RESET temp_file_limit",
+        f"ALTER ROLE {DIAG} IN DATABASE {DATABASE} SET temp_file_limit = -1",
+    ],
+)
+async def test_the_role_cannot_lift_its_limit_on_temporary_files(
+    cluster: Cluster, statement: str
+) -> None:
+    async with _as_diag(cluster) as connection:
+        await connection.execute("BEGIN READ WRITE")
+        try:
+            with pytest.raises(asyncpg.InsufficientPrivilegeError, match="temp_file_limit"):
+                await connection.execute(statement)
+        finally:
+            await connection.execute("ROLLBACK")
+        await connection.execute("RESET ALL")  # back to the role's defaults, the limit kept
+        assert await connection.fetchval("SHOW temp_file_limit") == TEMP_FILE_LIMIT
+
+
+async def test_the_role_cannot_lift_the_limit_at_login_or_by_dropping_its_settings(
+    cluster: Cluster,
+) -> None:
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="temp_file_limit"):
+        await asyncpg.connect(
+            host=cluster.host,
+            port=cluster.port,
+            user=DIAG,
+            password=cluster.passwords["db_diag_password"],
+            database=DATABASE,
+            server_settings={"temp_file_limit": "-1"},
+        )
+    admin = await cluster.admin()
+    try:
+        async with _as_diag(cluster) as connection:
+            await connection.execute("BEGIN READ WRITE")
+            await connection.execute(f"ALTER ROLE {DIAG} RESET ALL")
+            await connection.execute("COMMIT")
+        left = (await _role_settings(admin))[DIAG, "*"]
+        async with _as_diag(cluster) as connection:
+            limit = await connection.fetchval("SHOW temp_file_limit")
+    finally:
+        await _restore_diag_settings(admin)
+        restored = await _role_settings(admin)
+        await admin.close()
+    assert left == [f"temp_file_limit={TEMP_FILE_LIMIT}"]  # every default gone but this one
+    assert limit == TEMP_FILE_LIMIT
+    assert restored == ROLE_SETTINGS
+
+
+def _readme_password_fix() -> tuple[str, str]:
+    """The README's command that sets the role's password again: the ``sh -c`` script for the
+    postgres container and the psql input it reads from stdin."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"^```bash\n(.*?)\n```$", readme, re.DOTALL | re.MULTILINE)
+    (block,) = [block for block in blocks if f"ALTER ROLE {DIAG} PASSWORD" in block]
+    command, _, heredoc = block.partition(" <<'SQL'\n")
+    prefix = "docker compose exec -T postgres sh -c '"
+    assert command.startswith(prefix) and command.endswith("'"), command
+    assert heredoc.endswith("\nSQL")
+    return command.removeprefix(prefix).removesuffix("'"), heredoc.removesuffix("SQL")
+
+
+async def test_a_password_the_role_changed_itself_is_set_again_as_the_readme_says(
+    cluster: Cluster,
+) -> None:
+    script, sql = _readme_password_fix()
+    assert "\\getenv pw_diag PW_DIAG" in sql and ":'pw_diag'" in sql
+    assert cluster.passwords["db_diag_password"] not in script + sql
+    async with _as_diag(cluster) as connection:
+        await connection.execute("BEGIN READ WRITE")
+        await connection.execute(f"ALTER ROLE {DIAG} PASSWORD 'changed-by-the-role'")
+        await connection.execute("COMMIT")
+    try:
+        with pytest.raises(asyncpg.InvalidPasswordError):
+            await cluster.as_diag()
+        _docker("exec", "--interactive", cluster.name, "sh", "-c", script, stdin=sql.encode())
+        async with _as_diag(cluster) as connection:
+            assert await connection.fetchval("SELECT current_user") == DIAG
+    finally:  # whatever happened, the other tests log in with the secret again
+        admin = await cluster.admin()
+        try:
+            password = cluster.passwords["db_diag_password"]
+            await admin.execute(f"ALTER ROLE {DIAG} PASSWORD '{password}'")
+        finally:
+            await admin.close()
 
 
 # --- privileges ---------------------------------------------------------------------------
@@ -513,19 +673,10 @@ async def test_no_create_or_temp_on_the_database_and_no_create_on_any_schema(
     }
 
 
-async def _large_object_writers(admin: asyncpg.Connection) -> list[tuple[str, str]]:
-    """(role, function) for every role but a superuser that may run a large-object writer."""
-    rows = await admin.fetch(
-        """
-        SELECT r.rolname, p.oid::regprocedure::text
-          FROM pg_roles r CROSS JOIN pg_proc p
-         WHERE NOT r.rolsuper AND r.rolname !~ '^pg_' AND p.proname = ANY($1::text[])
-           AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
-         ORDER BY 1, 2
-        """,
-        list(LO_WRITERS),
-    )
-    return [tuple(row) for row in rows]
+async def _large_object_writers(admin: asyncpg.Connection) -> list[str]:
+    """``LO_WRITERS_SQL`` of tools/stack_check.sh: "role function" for every role but a
+    superuser that may run a large-object function other than the read-only ones."""
+    return [row[0] for row in await admin.fetch(stack_check_value("LO_WRITERS_SQL"))]
 
 
 @pytest.mark.case("DB-07")
@@ -535,14 +686,8 @@ async def test_no_role_may_create_or_write_large_objects_in_any_database(
     """Also in template1 and so in a database created later (the integration tests' ones)."""
     admin = await cluster.admin()
     try:
-        assert (
-            await admin.fetchval(
-                "SELECT count(*) FROM pg_proc WHERE proname = ANY($1::text[])", list(LO_WRITERS)
-            )
-            == len(LO_WRITERS) + 1
-        )  # lo_import has two signatures
         await admin.execute("CREATE DATABASE lo_check")
-        found: dict[str, list[tuple[str, str]]] = {}
+        found: dict[str, list[str]] = {}
         for database in (DATABASE, "postgres", "template1", "lo_check"):
             connection = await cluster.admin(database)
             try:
@@ -553,6 +698,36 @@ async def test_no_role_may_create_or_write_large_objects_in_any_database(
         await admin.execute("DROP DATABASE IF EXISTS lo_check")
         await admin.close()
     assert found == {database: [] for database in found}
+
+
+@pytest.mark.case("DB-07")
+async def test_the_large_object_check_covers_functions_beyond_the_revoked_list(
+    cluster: Cluster,
+) -> None:
+    """lo_export is not in init-db.sh's list (PostgreSQL itself keeps it from PUBLIC); a grant
+    of it shows up all the same, a read-only function does not."""
+    admin = await cluster.admin()
+    try:
+        await admin.execute(f"GRANT EXECUTE ON FUNCTION lo_export(oid, text) TO {DIAG}")
+        try:
+            found = await _large_object_writers(admin)
+        finally:
+            await admin.execute(f"REVOKE EXECUTE ON FUNCTION lo_export(oid, text) FROM {DIAG}")
+        readers = await admin.fetchval(
+            """
+            SELECT count(*) FROM pg_proc
+             WHERE proname IN ('lo_close', 'lo_get', 'lo_lseek', 'lo_lseek64', 'lo_tell',
+                               'lo_tell64', 'loread')
+               AND has_function_privilege($1, oid, 'EXECUTE')
+            """,
+            DIAG,
+        )
+        after = await _large_object_writers(admin)
+    finally:
+        await admin.close()
+    assert found == [f"{DIAG} lo_export(oid,text)"]
+    assert readers == 8  # lo_get has two signatures; all of them stay with PUBLIC
+    assert after == []
 
 
 @pytest.mark.case("DB-07")

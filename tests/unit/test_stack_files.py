@@ -21,6 +21,8 @@ import pytest
 import yaml
 
 from payments.settings import DiagSettings
+from tests.integration.services import large_object_writers
+from tests.stack_check_values import stack_check_value
 
 pytestmark = pytest.mark.unit
 
@@ -191,7 +193,13 @@ def test_role_session_settings_follow_spec_2_3() -> None:
         "lock_timeout": "5s",
         "statement_timeout": "5s",
         "idle_in_transaction_session_timeout": "30s",
+        # A superuser's parameter: the one setting the role cannot change or drop itself.
+        "temp_file_limit": "256MB",
     }
+    # Nobody else gets a limit on temporary files: they may write tables anyway.
+    assert [role for role, values in settings.items() if "temp_file_limit" in values] == [
+        "payments_diag"
+    ]
 
 
 def test_only_the_diagnostics_role_has_a_connection_limit() -> None:
@@ -268,6 +276,129 @@ def test_large_object_writers_are_revoked_in_template1_and_the_main_database() -
         "lo_truncate64",
         "lo_unlink",
     }
+
+
+def test_the_large_object_writers_are_listed_once() -> None:
+    """init-db.sh holds the list; the suites' containers read it from there, and the README's
+    commands for an older stack repeat it word for word."""
+    listed = re.search(r"readonly LO_WRITERS='([^']*)'", _text("tools/init-db.sh"))
+    assert listed is not None
+    assert large_object_writers() == " ".join(listed[1].split())
+    readme = " ".join(_text("README.md").split())
+    assert f"REVOKE EXECUTE ON FUNCTION {large_object_writers()} FROM PUBLIC" in readme
+
+
+def test_stack_check_looks_for_any_large_object_function_but_the_read_only_ones() -> None:
+    sql = stack_check_value("LO_WRITERS_SQL")
+    assert "p.proname ~ '^lo(_|read$|write$)'" in sql
+    readers = re.search(r"p\.proname NOT IN \(([^)]*)\)", sql)
+    assert readers is not None
+    assert {name.strip(" '") for name in readers[1].split(",")} == {
+        "lo_close",
+        "lo_get",
+        "loread",
+        "lo_lseek",
+        "lo_lseek64",
+        "lo_tell",
+        "lo_tell64",
+    }
+    assert "lo_creat" not in sql  # no list of writers to fall behind PostgreSQL
+
+
+def test_stack_check_pins_the_role_settings_of_the_init_script_in_any_order() -> None:
+    """Its pins are init-db.sh's settings sorted, as its SQL prints a row's settings."""
+    canonical = {"timezone": "TimeZone"}  # the name pg_db_role_setting stores
+    settings: dict[str, list[str]] = {}
+    for statement in _sql_statements(_init_sh_sql()):
+        match = re.fullmatch(r"ALTER ROLE (\w+) SET (\w+) = '?([^']+)'?", statement)
+        if match:
+            name = canonical.get(match[2], match[2])
+            settings.setdefault(match[1], []).append(f"{name}={match[3]}")
+    pins = {
+        "migrator": "MIGRATOR_SETTINGS",
+        "payments_api": "API_SETTINGS",
+        "payments_worker": "WORKER_SETTINGS",
+        "payments_diag": "DIAG_SETTINGS",
+        "payments_test": "TEST_SETTINGS",
+    }
+    assert {role: stack_check_value(name) for role, name in pins.items()} == {
+        role: ",".join(sorted(values)) for role, values in settings.items()
+    }
+    # Byte order, as Python sorts: "TimeZone" before the lower-case names in any locale.
+    assert 'ORDER BY c COLLATE "C"' in stack_check_value("ROLE_SETTINGS_SQL")
+
+
+def test_stack_check_pins_every_membership_in_the_stacks_roles() -> None:
+    """Only the granted role is filtered by name: a member such as pg_monitor still shows."""
+    sql = stack_check_value("MEMBERSHIPS_SQL")
+    assert "WHERE r.rolname !~ '^pg_' ORDER BY" in sql
+    assert "m.rolname !~" not in sql
+
+
+# --- stack_check.sh: the probe that makes the administrator a member of payments_it ---------
+
+
+def _admin_in_group_probe(
+    tmp_path: Path, *, admitted: bool = False, interrupt: bool = False, fail: str = ""
+) -> tuple[int, list[str]]:
+    """ADMIN_IN_GROUP_PROBE under sh with psql and cat stubbed: its exit code and what it ran
+    (the -c of payments_test, "admin" for the administrator's login). ``interrupt`` sends TERM
+    to the script during that login; ``fail`` names the statement whose psql fails."""
+    log = tmp_path / "psql.log"
+    refusal = "password authentication failed" if admitted else "pg_hba.conf rejects connection"
+    stubs = f"""
+cat() {{ :; }}
+psql() {{
+    case "$*" in
+        *"-U payments_admin"*)
+            echo admin >>"{log}"
+            {"kill -TERM $$" if interrupt else ":"}
+            echo "FATAL: {refusal}"
+            return 2 ;;
+    esac
+    shift $(($# - 1))
+    echo "$1" >>"{log}"
+    case "$1" in "{fail or "-"}") return 3 ;; esac
+}}
+"""
+    result = subprocess.run(
+        ["sh", "-c", stubs + stack_check_value("ADMIN_IN_GROUP_PROBE")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return result.returncode, log.read_text(encoding="utf-8").splitlines()
+
+
+GRANT = "GRANT payments_it TO payments_admin"
+REVOKE = "REVOKE payments_it FROM payments_admin"
+
+
+def test_the_probe_passes_when_pg_hba_refuses_the_member_and_takes_the_grant_back(
+    tmp_path: Path,
+) -> None:
+    assert _admin_in_group_probe(tmp_path) == (0, [GRANT, "admin", REVOKE])
+
+
+def test_the_probe_fails_when_the_member_gets_through_and_still_takes_the_grant_back(
+    tmp_path: Path,
+) -> None:
+    assert _admin_in_group_probe(tmp_path, admitted=True) == (1, [GRANT, "admin", REVOKE])
+
+
+def test_an_interrupted_probe_takes_the_grant_back(tmp_path: Path) -> None:
+    """TERM (or INT, HUP) while the administrator logs in: the membership does not stay."""
+    assert _admin_in_group_probe(tmp_path, interrupt=True) == (130, [GRANT, "admin", REVOKE])
+
+
+def test_a_failed_revoke_fails_the_probe(tmp_path: Path) -> None:
+    assert _admin_in_group_probe(tmp_path, fail=REVOKE) == (1, [GRANT, "admin", REVOKE])
+
+
+def test_a_failed_grant_fails_the_probe_without_a_login(tmp_path: Path) -> None:
+    # The REVOKE of a membership that was never granted is a warning in PostgreSQL, not an error.
+    assert _admin_in_group_probe(tmp_path, fail=GRANT) == (1, [GRANT, REVOKE])
 
 
 @pytest.mark.parametrize("name", ["compose.yaml", "compose.test.yaml"])
