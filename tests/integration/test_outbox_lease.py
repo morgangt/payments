@@ -477,11 +477,15 @@ async def test_many_failures_respect_the_cap_and_keep_business_counters(
     for n in range(1, 11):
         task = await claim(store)
         assert task.lease.publish_attempts == n
+        started = time.monotonic()
         delay = await store.record_failure(task.lease, failures[n % len(failures)])
         assert delay is not None
         delays.append(delay)
         row = await outbox_row(admin, task_id)
-        assert delay - 0.05 < row["publish_in"] <= delay
+        # publish_in is read later than publish_after was written, by less than this took
+        # (a few ms, more under coverage in qa).
+        elapsed = time.monotonic() - started
+        assert delay - elapsed - 0.001 < row["publish_in"] <= delay
         assert row["last_publish_error"] == failures[n % len(failures)].value
         await make_due(admin, task_id)
     assert delays == [1.007, 2.007, 4.007, 8.007, 16.007, 32.007, 60.007, 60.007, 60.007, 60.007]

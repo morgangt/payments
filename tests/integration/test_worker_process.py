@@ -8,9 +8,11 @@ by the API's repository (T1 and ``NOTIFY``), exactly as ``POST /api/v1/payments`
 The compose mock URL cannot be resolved on the host, so the tests of a delivered webhook run
 the same entry point through ``tests/worker_main_child.py``, which only routes
 ``webhook-mock:8080`` to the real mock started here, or ``tests/worker_gateway_child.py``,
-which also builds the emulator in a given mode with the shortest pause (2 s). The other tests
-run the module itself; their webhooks fail to resolve, which exercises the retry schedule and
-the DLQ on the way.
+which also builds the emulator in a given mode with the shortest pause (2 s). The full payment
+of PAY-03 runs the same child with ``webhook-mock:8080`` routed to a loopback port nobody
+listens on: every delivery is refused, wherever the test runs (inside ``qa`` the name resolves
+to the test stack's own mock), which exercises the retry schedule and the DLQ on the way. The
+other tests run the module itself and deliver no webhook.
 """
 
 from __future__ import annotations
@@ -376,7 +378,8 @@ async def settled_in_flight(stack: Stack, payment_id: UUID, pause: float = 0.5) 
 async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
     stack: Stack,
 ) -> None:
-    async with worker(stack, SHUTDOWN_SECONDS="0.1") as child:
+    refused = {"IT_WEBHOOK_MOCK_PORT": str(_free_port())}
+    async with worker(stack, "tests.worker_main_child", SHUTDOWN_SECONDS="0.1", **refused) as child:
         await child.until("worker.started")
         await wait_healthy(stack)
 
@@ -423,7 +426,7 @@ async def test_module_processes_payments_and_returns_the_delivery_on_sigterm(
     assert_clean_output(child, stack, stderr)
 
     # The next process gets the redelivered message and finishes the payment.
-    async with worker(stack) as again:
+    async with worker(stack, "tests.worker_main_child", **refused) as again:
         await again.until("worker.started")
 
         async def payment_of_second() -> Any:
