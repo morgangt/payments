@@ -6,14 +6,17 @@ rely on honest without it.
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import json
 import math
 import socket
 import subprocess
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -24,14 +27,16 @@ from hypothesis import strategies as st
 from payments.domain.constants import PaymentStatus, WebhookStatus
 from payments.tools.run_report import check_e2e_summary, safe_name
 from tests.e2e import client as api
+from tests.e2e import conftest as e2e_conftest
 from tests.e2e import stack as e2e
 from tests.e2e.summary import (
     FILE_NAME,
+    SEC10_PARTS,
     Summary,
     burst_section,
     latency_stats,
     percentile,
-    sec10_section,
+    sec10_part,
     summary_path,
     unsettled_section,
 )
@@ -476,6 +481,102 @@ def test_resources_empty() -> None:
     assert not e2e.Resources(containers=("e2e-0123abcd-api-1",)).empty
 
 
+# --- selection: host, qa container, internet ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Item:
+    name: str
+    module: str
+    fixturenames: tuple[str, ...]
+    markers: tuple[str, ...] = ("e2e",)
+
+    @property
+    def path(self) -> Path:
+        return Path("tests/e2e") / self.module
+
+    def get_closest_marker(self, name: str) -> str | None:
+        return name if name in self.markers else None
+
+
+@dataclass
+class _Hook:
+    deselected: list[_Item] = field(default_factory=list)
+
+    def pytest_deselected(self, *, items: list[_Item]) -> None:
+        self.deselected.extend(items)
+
+
+@dataclass
+class _Config:
+    hook: _Hook = field(default_factory=_Hook)
+
+
+COLD_START = _Item("cold_start", "test_cold_start.py", ("session",))
+LOAD = _Item("load", "test_load_sanity.py", ("target",))
+HERMETIC = _Item("hermetic", "test_egress.py", ("local", "session", "project", "summary"))
+ONLINE = _Item(
+    "online", "test_egress.py", ("local", "session", "project", "summary"), ("e2e", "e2e_internet")
+)
+
+
+def _select(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Names of the selected and of the deselected items (each deselection reported once)."""
+    monkeypatch.delenv(e2e.INTERNET_ENV, raising=False)
+    monkeypatch.delenv("E2E_API_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    items = [HERMETIC, ONLINE, LOAD, COLD_START]
+    config = _Config()
+    e2e_conftest.pytest_collection_modifyitems(
+        cast(pytest.Config, config), cast(list[pytest.Item], items)
+    )
+    return [item.name for item in items], sorted(item.name for item in config.hook.deselected)
+
+
+QA = {"E2E_API_URL": "http://api:8000"}
+INTERNET = {e2e.INTERNET_ENV: "1"}
+
+
+@pytest.mark.parametrize(
+    ("env", "selected", "deselected"),
+    [
+        ({}, ["cold_start", "hermetic", "load"], ["online"]),
+        (INTERNET, ["cold_start", "hermetic", "online", "load"], []),
+        (QA, ["load"], ["cold_start", "hermetic", "online"]),
+        (QA | INTERNET, ["load"], ["cold_start", "hermetic", "online"]),
+    ],
+)
+def test_each_deselected_scenario_is_reported_once(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], selected: list[str], deselected: list[str]
+) -> None:
+    assert _select(monkeypatch, env) == (selected, deselected)
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, ["e2e: e2e_internet scenarios deselected (set E2E_INTERNET=1)"]),
+        (INTERNET, []),
+        (
+            QA,
+            [
+                "e2e: against the running stack (E2E_API_URL); Docker-driving scenarios deselected",
+                "e2e: e2e_internet scenarios deselected",  # host-only there: no hint
+            ],
+        ),
+    ],
+)
+def test_the_header_names_e2e_internet_only_where_it_selects_something(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: list[str]
+) -> None:
+    monkeypatch.delenv(e2e.INTERNET_ENV, raising=False)
+    monkeypatch.delenv("E2E_API_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert e2e_conftest.pytest_report_header(cast(pytest.Config, _Config())) == expected
+
+
 # --- waiting --------------------------------------------------------------------------------------
 
 
@@ -785,15 +886,76 @@ def test_a_failed_burst_writes_a_summary_qa_accepts(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("internet", [True, False])
-def test_the_sec10_section_is_one_qa_accepts(tmp_path: Path, internet: bool) -> None:
+def _run_sec10_part(summary: Summary, part: str, *, fails: bool) -> None:
+    with contextlib.suppress(AssertionError), sec10_part(summary, part):
+        assert not fails
+
+
+@pytest.mark.parametrize(
+    ("ran", "expected"),
+    [
+        ({"hermetic": False}, {"hermetic": "passed", "internet": None}),
+        ({"hermetic": True}, {"hermetic": "failed", "internet": None}),
+        ({"internet": False}, {"hermetic": None, "internet": "passed"}),  # -k on that part only
+        ({"internet": True}, {"hermetic": None, "internet": "failed"}),
+        ({"hermetic": False, "internet": True}, {"hermetic": "passed", "internet": "failed"}),
+        ({"hermetic": True, "internet": False}, {"hermetic": "failed", "internet": "passed"}),
+    ],
+)
+def test_the_sec10_section_holds_the_outcome_of_each_part_that_ran(
+    tmp_path: Path, ran: dict[str, bool], expected: dict[str, str | None]
+) -> None:
     summary = Summary(tmp_path / FILE_NAME, project="e2e-0123abcd")
     summary.data["mode"] = "host"
-    summary.record("sec10", sec10_section(internet=internet))
+    for part, fails in ran.items():
+        _run_sec10_part(summary, part, fails=fails)
 
     data = _written(summary)
     assert _summary_problems(data) == []
-    assert data["scenarios"]["sec10"] == {"case": "SEC-10", "sec10_internet": internet}
+    assert data["scenarios"] == {"sec10": {"case": "SEC-10", **expected}}
+
+
+def test_a_sec10_part_that_is_interrupted_is_failed(tmp_path: Path) -> None:
+    summary = Summary(tmp_path / FILE_NAME, project="")
+    with pytest.raises(KeyboardInterrupt), sec10_part(summary, "internet"):
+        raise KeyboardInterrupt
+    assert summary.data["scenarios"]["sec10"]["internet"] == "failed"
+
+
+def test_an_unknown_sec10_part_is_refused(tmp_path: Path) -> None:
+    summary = Summary(tmp_path / FILE_NAME, project="")
+    with pytest.raises(ValueError, match="unknown SEC-10 part"), sec10_part(summary, "public"):
+        pass
+    assert summary.data["scenarios"] == {}
+
+
+def _sec10_tests() -> dict[str, ast.FunctionDef]:
+    tree = ast.parse((ROOT / "tests/e2e/test_egress.py").read_text(encoding="utf-8"))
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and any("SEC-10" in ast.unparse(decorator) for decorator in node.decorator_list)
+    }
+
+
+def test_each_sec10_test_records_its_own_part_around_its_whole_body() -> None:
+    parts: dict[str, str] = {}
+    for name, node in _sec10_tests().items():
+        assert "summary" in [arg.arg for arg in node.args.args], name
+        assert len(node.body) == 1, name
+        (statement,) = node.body
+        assert isinstance(statement, ast.With), name
+        (item,) = statement.items
+        call = item.context_expr
+        assert isinstance(call, ast.Call), name
+        assert ast.unparse(call.func) == "sec10_part", name
+        assert ast.unparse(call.args[0]) == "summary", name
+        part = call.args[1]
+        assert isinstance(part, ast.Constant), name
+        assert isinstance(part.value, str), name
+        parts[name] = part.value
+    assert sorted(parts.values()) == sorted(SEC10_PARTS), parts
 
 
 def test_a_burst_without_deliveries_has_no_latency_section() -> None:
