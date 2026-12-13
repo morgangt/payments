@@ -66,7 +66,10 @@ def test_every_writer_role_is_exercised() -> None:
     assert all(case.writer == "payments_worker" for case in CHECK_CASES if case.op == "update")
 
 
-def test_parser_reads_tables_and_ignores_prose() -> None:
+def test_parser_reads_every_check_line_up_to_the_next_section() -> None:
+    """Table headings and CHECK lines count wherever they stand, in a fence or not: a CHECK
+    line in prose is a row too (before any table heading it is an error), never skipped.
+    Other lines and everything after the next ``##`` heading are ignored."""
     text = (
         "intro\n"
         f"{APPENDIX_HEADING}\n\n"
@@ -98,12 +101,29 @@ def test_parser_joins_the_spec_rows_written_on_two_lines() -> None:
         ("ck_one CHECK (x)\nck_one CHECK (y)\n", "listed twice"),
         ("ck_one CHECK x > 0\n", "without"),
         ("ck_one CHECK (x) OR y\n", "without"),
+        ("ck_one CHECK (x) OR (y)\n", "without"),
+        ("ck_one CHECK ((x) OR (y)\n", "without"),
+        ("ck_one CHECK (x)\n  ck_two CHECK (y)\n", "indented CHECK row: ck_two CHECK"),
+        ("ck_one CHECK (x\n  ck_two CHECK (y))\n", "indented CHECK row"),
     ],
-    ids=["duplicate", "no-parentheses", "unclosed"],
+    ids=[
+        "duplicate",
+        "no-parentheses",
+        "unclosed",
+        "two-groups",
+        "unbalanced",
+        "indented-row",
+        "indented-row-inside",
+    ],
 )
 def test_parser_rejects_malformed_rows(rows: str, message: str) -> None:
     with pytest.raises(AssertionError, match=message):
         parse(f"\n{APPENDIX_HEADING}\n**`a`**\n{rows}")
+
+
+def test_parser_skips_parentheses_in_string_literals() -> None:
+    text = f"\n{APPENDIX_HEADING}\n**`a`**\nck_one CHECK (x ~ '^[(]' AND y = ')')\n"
+    assert parse(text) == [Check("a", "ck_one", "x ~ '^[(]' AND y = ')'")]
 
 
 def test_parser_requires_the_appendix() -> None:

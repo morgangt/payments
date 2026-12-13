@@ -24,14 +24,40 @@ class Check(NamedTuple):
 
 
 def _logical_lines(section: str) -> list[str]:
-    """Lines of the section with indented continuation lines joined to the line above."""
+    """Lines of the section with indented continuation lines joined to the line above.
+
+    An indented line that is itself a CHECK row is an error, not a continuation: joined, it
+    would hide inside the expression of the row above.
+    """
     lines: list[str] = []
     for line in section.splitlines():
         if lines and line[:1].isspace() and line.strip():
+            assert not _CHECK_RE.match(line.strip()), f"indented CHECK row: {line.strip()}"
             lines[-1] = f"{lines[-1]} {line.strip()}"
         else:
             lines.append(line)
     return lines
+
+
+def _expression(name: str, body: str) -> str:
+    """The inside of ``(…)`` when the parenthesis opening ``body`` closes at its very end.
+
+    A depth scan, quotes skipped: ``(x) OR (y)`` starts and ends with a parenthesis, but the
+    first one closes after ``x``.
+    """
+    message = f"{name}: CHECK without (…) around all of it"
+    assert body.startswith("("), message
+    depth = 0
+    quoted = False
+    for i, char in enumerate(body):
+        if char == "'":
+            quoted = not quoted
+        elif not quoted and char in "()":
+            depth += 1 if char == "(" else -1
+            if depth == 0:
+                assert i == len(body) - 1, message
+                return body[1:-1].strip()
+    raise AssertionError(message)
 
 
 def parse(text: str) -> list[Check]:
@@ -47,8 +73,7 @@ def parse(text: str) -> list[Check]:
         elif check := _CHECK_RE.match(line):
             name, body = check.group(1), check.group(2).strip()
             assert table is not None, f"{name} before a table heading"
-            assert body.startswith("(") and body.endswith(")"), f"{name}: CHECK without (…)"
-            rows.append(Check(table, name, body[1:-1].strip()))
+            rows.append(Check(table, name, _expression(name, body)))
     seen = [(row.table, row.name) for row in rows]
     assert len(set(seen)) == len(seen), "a CHECK is listed twice"
     return rows
