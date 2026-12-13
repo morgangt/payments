@@ -1,0 +1,31 @@
+# secrets — never commit
+.secrets/
+.secrets-test/
+*.pem
+*.key
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+
+# reports and coverage
+artifacts/
+.coverage
+.coverage.*
+coverage.xml
+coverage.json
+htmlcov/
+mutants/
+
+# local tooling
+.env
+.idea/
+.vscode/
