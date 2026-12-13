@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, cast
 from uuid import UUID
 
 import aio_pika
@@ -47,6 +47,7 @@ from aiormq.exceptions import ChannelAccessRefused
 from faststream import AckPolicy
 from faststream.rabbit import Channel, RabbitBroker, RabbitMessage, RabbitQueue
 from faststream.rabbit.subscriber import RabbitSubscriber
+from faststream.rabbit.utils import RabbitClientProperties
 from faststream.security import SASLPlaintext
 from pamqp.commands import Basic
 from pydantic import SecretStr
@@ -71,6 +72,7 @@ INVALID_MESSAGE_TYPE: Final = "invalid.message"
 
 CONNECT_TIMEOUT_SECONDS: Final = 10.0
 RECONNECT_INTERVAL_SECONDS: Final = 2.0
+SUBSCRIBER_CONNECTION_NAME: Final = "payments-worker-subscriber"
 
 
 # --- topology (pure description) ----------------------------------------------------------
@@ -213,14 +215,26 @@ async def connect(
     )
 
 
-def create_broker(settings: WorkerSettings, password: SecretStr) -> RabbitBroker:
+def create_broker(
+    settings: WorkerSettings,
+    password: SecretStr,
+    *,
+    connect_timeout: float = CONNECT_TIMEOUT_SECONDS,
+) -> RabbitBroker:
     """FastStream broker for the single subscription (spec §6.1).
 
-    The URL carries no credentials; the JSON logger keeps exception texts out of stdout.
+    The URL carries no credentials; the JSON logger keeps exception texts out of stdout. The
+    connection is named in the management UI like the publishing one, and a broker that
+    does not answer fails the connect after ``connect_timeout`` instead of holding the start.
     """
     return RabbitBroker(
         settings.amqp_url(),
         security=SASLPlaintext(username=settings.amqp_user, password=password.get_secret_value()),
+        # Passed on as a URL query parameter, which aio-pika reads; the TypedDict omits it.
+        client_properties=cast(
+            "RabbitClientProperties", {"connection_name": SUBSCRIBER_CONNECTION_NAME}
+        ),
+        timeout=connect_timeout,
         logger=broker_logger(),
         reconnect_interval=RECONNECT_INTERVAL_SECONDS,
         graceful_timeout=settings.shutdown_seconds,
@@ -292,8 +306,15 @@ async def stop_broker(broker: RabbitBroker, graceful_seconds: float) -> None:
     resources: a handler still running then has outlived the drain. With the short wait the
     broker closes its channel and connection, and RabbitMQ requeues the unacknowledged
     delivery with ``redelivered`` (spec §6.1 step 6).
+
+    The timeout lives in FastStream's private configuration (pinned by a unit test). Should
+    it move, the broker is still stopped, only with its full graceful wait; the supervisor's
+    closer timeout bounds that wait.
     """
-    broker.config.broker_config.graceful_timeout = graceful_seconds
+    try:
+        broker.config.broker_config.graceful_timeout = graceful_seconds
+    except AttributeError:
+        log.warning("rabbit.broker_stop_unbounded", component="broker", reason="no_config")
     await broker.stop()
 
 
@@ -453,10 +474,14 @@ async def verify_topology(
 def redeclare_on_reconnect(
     connection: AbstractRobustConnection, topology: Topology = TOPOLOGY
 ) -> None:
-    """Declare the topology again after every reconnect of ``connection``.
+    """Declare the topology once after every reconnect of ``connection``.
 
-    aio-pika swallows exceptions of reconnect callbacks, so failures are logged here; until
-    the topology is back, publishing fails with a transport error and is retried.
+    aio-pika swallows exceptions of reconnect callbacks, so failures are logged here and not
+    retried by this callback. The retry is the Publisher's: a publish answered with
+    ``basic.return`` or a missing exchange makes it declare the topology again (rate-limited,
+    until it succeeds), so a declaration that failed here heals with the next row. The
+    FastStream connection of the subscription needs no callback of its own: the objects live
+    on the broker, and the subscription only checks the queue passively.
     """
 
     async def _redeclare(_connection: object) -> None:
@@ -483,6 +508,7 @@ class PublishErrorCode(StrEnum):
     NACKED = "amqp_nacked"
     TIMEOUT = "amqp_timeout"
     NO_EXCHANGE = "amqp_no_exchange"
+    ACCESS_REFUSED = "amqp_access_refused"
     UNAVAILABLE = "amqp_unavailable"
 
 
@@ -494,12 +520,27 @@ class PublishFailed(Exception):
         self.code = code
 
 
+def _check_message(message: aio_pika.Message) -> None:
+    """What every message of this service carries (§5.2); a gap is a bug, never sent."""
+    if message.message_id is None:
+        raise ValueError("message_id is required to match basic.return")
+    if message.delivery_mode != DeliveryMode.PERSISTENT:
+        raise ValueError("messages must be persistent")
+    if message.content_type != CONTENT_TYPE:
+        raise ValueError(f"content_type must be {CONTENT_TYPE}")
+    if not message.type:
+        raise ValueError("type is required")
+    _checked_body(message.body)
+
+
 class ConfirmedPublisher:
     """One publishing channel: confirms, ``mandatory`` and ``on_return_raises``.
 
     Success means a ``basic.ack`` without a preceding ``basic.return``. Publishes are
     serialized: aio-pika matches a return to its publish by ``message_id``, so two
-    publishes in flight with the same id on one channel would be ambiguous.
+    publishes in flight with the same id on one channel would be ambiguous. A message
+    without ``message_id``, persistence, the JSON content type or a ``type``, or over the
+    size limit, is refused with ``ValueError`` before anything is sent.
     """
 
     def __init__(self, channel: AbstractChannel, publish_timeout: float) -> None:
@@ -525,8 +566,7 @@ class ConfirmedPublisher:
 
     async def publish(self, route: Route, message: aio_pika.Message) -> None:
         """Publish persistently with ``mandatory``; raise :class:`PublishFailed` otherwise."""
-        if message.message_id is None:
-            raise ValueError("message_id is required to match basic.return")
+        _check_message(message)
         async with self._lock:
             exchange = await self._channel.get_exchange(route.exchange, ensure=False)
             try:
@@ -541,6 +581,9 @@ class ConfirmedPublisher:
                 raise PublishFailed(PublishErrorCode.TIMEOUT) from None
             except ChannelNotFoundEntity:
                 raise PublishFailed(PublishErrorCode.NO_EXCHANGE) from None
+            except ChannelAccessRefused:
+                # 403: the account may not write to the exchange; an operator must act.
+                raise PublishFailed(PublishErrorCode.ACCESS_REFUSED) from None
             except AMQPError, ChannelInvalidStateError, ConnectionError, OSError:
                 raise PublishFailed(PublishErrorCode.UNAVAILABLE) from None
         if not isinstance(result, Basic.Ack):

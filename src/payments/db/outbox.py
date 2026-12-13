@@ -98,6 +98,7 @@ class PublishFailure(StrEnum):
     NACK = "publish_nack"
     RETURNED = "publish_returned"
     NO_EXCHANGE = "publish_no_exchange"
+    ACCESS_REFUSED = "publish_access_refused"
     TIMEOUT = "publish_timeout"
     UNCONFIRMED = "publish_unconfirmed"
     BROKER_UNAVAILABLE = "broker_unavailable"

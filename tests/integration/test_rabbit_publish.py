@@ -167,9 +167,11 @@ async def test_connection_loss_fails_fast_and_recovers(
     assert (await _depth(topology))["payments.new"] == 2
 
 
-async def test_publishes_on_one_channel_are_serialized(
+async def test_concurrent_publishes_on_one_channel_all_land(
     topology: AbstractRobustConnection,
 ) -> None:
+    # Only that they all arrive confirmed: RabbitMQ would accept them unserialized too. The
+    # lock itself is proven by test_publishes_are_serialized in tests/unit/test_rabbit.py.
     publisher = await rabbit.ConfirmedPublisher.open(topology, publish_timeout=5)
     await asyncio.gather(*(publisher.publish(rabbit.WORK_ROUTE, _message()) for _ in range(20)))
     assert await _depth(topology) == {"payments.new": 20, "payments.dlq": 0}
