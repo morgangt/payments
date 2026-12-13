@@ -55,7 +55,6 @@ from payments.worker.publisher import (
 pytestmark = [pytest.mark.unit, pytest.mark.timeout(30)]
 
 TIMEOUT = 5.0
-LEASE = TIMEOUT + LEASE_MARGIN_SECONDS
 LOGGER = "payments.worker.publisher"
 
 
@@ -127,6 +126,7 @@ class FakeStore:
     mark_results: list[bool | BaseException] = field(default_factory=list)
     failure_results: list[float | BaseException | None] = field(default_factory=list)
     release_result: bool | BaseException | Hang = True
+    lease_seconds: int = int(TIMEOUT + 10)
     claimed: int = 0
     published: list[Lease] = field(default_factory=list)
     failures: list[tuple[Lease, PublishFailure]] = field(default_factory=list)
@@ -270,7 +270,6 @@ def rig(
         broker,
         wakeup,
         publish_timeout=timeout,
-        lease_seconds=timeout + LEASE_MARGIN_SECONDS,
         heal_topology=healer if heal else None,
         heartbeat=heartbeat,
         clock=clock,
@@ -339,15 +338,15 @@ def test_every_adapter_failure_is_mapped() -> None:
 @pytest.mark.parametrize("timeout", [0.0, -1.0])
 def test_publish_timeout_must_be_positive(timeout: float) -> None:
     with pytest.raises(ValueError, match="publish_timeout"):
-        Publisher(
-            FakeStore(), FakeBroker(), FakeWakeup(), publish_timeout=timeout, lease_seconds=60
-        )
+        Publisher(FakeStore(), FakeBroker(), FakeWakeup(), publish_timeout=timeout)
 
 
 def test_lease_must_outlast_the_publish_deadline() -> None:
+    store = FakeStore(lease_seconds=15)
     with pytest.raises(ValueError, match="lease_seconds"):
-        Publisher(FakeStore(), FakeBroker(), FakeWakeup(), publish_timeout=5, lease_seconds=14.999)
-    Publisher(FakeStore(), FakeBroker(), FakeWakeup(), publish_timeout=5, lease_seconds=15)
+        Publisher(store, FakeBroker(), FakeWakeup(), publish_timeout=5.001)
+    Publisher(store, FakeBroker(), FakeWakeup(), publish_timeout=5)
+    assert LEASE_MARGIN_SECONDS == 10
 
 
 # --- one row ------------------------------------------------------------------------------
@@ -455,6 +454,35 @@ async def test_own_deadline_bounds_a_publish_that_never_returns(
     assert await r.publisher.step() is Outcome.BROKER_DOWN
     assert r.store.failures == [(task.lease, PublishFailure.TIMEOUT)]
     assert r.store.published == []
+
+
+async def test_cancelled_error_from_the_transport_is_an_unknown_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """aiormq rejects a pending confirm with CancelledError when it closes the connection."""
+    first, second = make_task(), make_task()
+    r = rig(claims=[first, second], results=[asyncio.CancelledError()])
+    assert await r.publisher.step() is Outcome.BROKER_DOWN
+    assert r.store.failures == [(first.lease, PublishFailure.UNCONFIRMED)]
+    assert r.store.released == []
+    [entry] = fields(caplog, "publisher.publish_error")
+    assert entry["error_code"] == "CancelledError"
+    assert await r.publisher.step() is Outcome.PUBLISHED
+
+
+async def test_transport_cancellation_keeps_the_loop_but_a_stop_still_cancels_it() -> None:
+    first, second = make_task(), make_task()
+    r = rig(claims=[first, second], results=[asyncio.CancelledError(), hang])
+    loop = asyncio.create_task(r.publisher.run())
+    async with asyncio.timeout(1):
+        while len(r.broker.sent) < 2:
+            await asyncio.sleep(0.001)
+    assert not loop.done()
+    async with asyncio.timeout(1):
+        await r.publisher.stop(grace_seconds=0.01)
+    assert loop.cancelled()
+    assert r.store.failures == [(first.lease, PublishFailure.UNCONFIRMED)]
+    assert r.store.released == [second.lease]
 
 
 async def test_unexpected_publish_error_is_an_unknown_outcome(
@@ -677,23 +705,82 @@ async def test_heal_is_rate_limited_and_retried_after_the_interval(
         (OSError("connection reset"), "OSError"),
         (AMQPError("channel closed"), "AMQPError"),
         (hang, "TimeoutError"),
+        # A robust connection that is reconnecting has no transport yet.
+        (RuntimeError("Connection was not opened"), "RuntimeError"),
+        # aiormq rejecting a pending future; nobody is cancelling the loop.
+        (asyncio.CancelledError(), "CancelledError"),
     ],
 )
-async def test_heal_transport_errors_are_warnings(
+async def test_heal_errors_are_warnings_and_never_end_the_loop(
     error: BaseException | Hang, code: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     returned = PublishFailed(PublishErrorCode.RETURNED)
-    r = rig(claims=[make_task(), make_task(), make_task()], results=[returned], timeout=0.05)
+    r = rig(claims=[make_task() for _ in range(4)], results=[returned, returned], timeout=0.05)
     r.healer.results = [error]
-    await r.publisher.step()
-    await r.publisher.step()
+    assert await r.publisher.step() is Outcome.FAILED
+    assert await r.publisher.step() is Outcome.FAILED  # the loop goes on after the error
     assert r.healer.calls == 1
     [failed] = fields(caplog, "publisher.topology_heal_failed")
-    assert failed["error_code"] == code
+    assert failed == {"component": "topology", "error_code": code}
+    assert [r.levelno for r in caplog.records if r.msg == "publisher.topology_heal_failed"] == [
+        logging.WARNING
+    ]
     # Still suspect: tried again once the interval has passed.
     r.clock.now += TOPOLOGY_HEAL_INTERVAL_SECONDS
-    await r.publisher.step()
+    assert await r.publisher.step() is Outcome.PUBLISHED
     assert r.healer.calls == 2
+
+
+async def test_heal_during_a_broker_outage_does_not_crash_the_loop() -> None:
+    """Return, then the broker restarts: the heal fails on the reconnecting connection."""
+    returned = PublishFailed(PublishErrorCode.RETURNED)
+    down = PublishFailed(PublishErrorCode.UNAVAILABLE)
+    tasks = [make_task() for _ in range(3)]
+    r = rig(claims=list(tasks), results=[returned, down])
+    r.healer.results = [RuntimeError("Connection was not opened")]
+
+    def on_wait(n: int) -> None:
+        r.clock.now += TOPOLOGY_HEAL_INTERVAL_SECONDS
+        if n == 2:
+            r.publisher.request_stop()
+
+    r.wakeup.on_wait = on_wait
+    await r.publisher.run()
+    assert r.healer.calls == 2
+    assert r.store.published == [tasks[2].lease]
+
+
+async def test_cancelling_the_loop_during_a_heal_propagates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    returned = PublishFailed(PublishErrorCode.RETURNED)
+    r = rig(claims=[make_task(), make_task()], results=[returned])
+    healing = asyncio.Event()
+
+    async def slow_heal() -> None:
+        healing.set()
+        await hang()
+
+    r.healer.results = [slow_heal]
+    assert await r.publisher.step() is Outcome.FAILED
+    step = asyncio.create_task(r.publisher.step())
+    await healing.wait()
+    step.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await step
+    assert not fields(caplog, "publisher.topology_heal_failed")
+    assert r.store.claimed == 1
+
+
+async def test_an_acknowledged_publish_ends_the_suspicion() -> None:
+    returned = PublishFailed(PublishErrorCode.RETURNED)
+    r = rig(claims=[make_task() for _ in range(3)], results=[returned])
+    r.healer.results = [OSError("connection reset")]
+    assert await r.publisher.step() is Outcome.FAILED
+    assert await r.publisher.step() is Outcome.PUBLISHED  # heal failed, the route works
+    r.clock.now += TOPOLOGY_HEAL_INTERVAL_SECONDS
+    assert await r.publisher.step() is Outcome.PUBLISHED
+    assert r.healer.calls == 1
 
 
 async def test_without_a_healer_the_failure_is_only_recorded() -> None:
@@ -789,7 +876,7 @@ async def test_notify_wakes_the_loop_without_waiting_for_the_poll() -> None:
     store = FakeStore()
     claimed = asyncio.Event()
     store.on_claim = claimed.set
-    publisher = Publisher(store, FakeBroker(), wakeup, publish_timeout=TIMEOUT, lease_seconds=LEASE)
+    publisher = Publisher(store, FakeBroker(), wakeup, publish_timeout=TIMEOUT)
     loop = asyncio.create_task(publisher.run())
     async with asyncio.timeout(1):
         await claimed.wait()  # the first drain at start
@@ -929,6 +1016,7 @@ async def test_cancellation_propagates_from_a_publish_in_flight() -> None:
         (False, "publisher.released", {"state": "lease_lost"}),
         (storage_error(), "publisher.release_failed", {"error_code": "db_connection"}),
         (hang, "publisher.release_failed", {"error_code": "release_timeout"}),
+        (RuntimeError("pool closed"), "publisher.release_failed", {"error_code": "RuntimeError"}),
     ],
 )
 async def test_release_problems_on_cancellation_are_logged(

@@ -18,17 +18,20 @@ One iteration of :meth:`Publisher.run`:
 
 **Lease and deadline.** The publish is bounded by ``PUBLISH_TIMEOUT_SECONDS`` in the adapter
 and, around it, by :data:`PUBLISH_DEADLINE_GRACE_SECONDS` more in this loop, so it ends well
-inside the lease: the constructor requires ``lease ≥ timeout + 10`` (the same ratio the
-settings enforce), which leaves at least nine seconds for the closing UPDATE. The lease is
-therefore never extended. If the closing UPDATE still comes too late, another Publisher may
-publish the row again with the same ``message_id``; the consumer drops the duplicate by
-``handled_at`` (§6.4, FLT-02).
+inside the lease: the constructor requires the store's ``lease ≥ timeout + 10`` (the same
+ratio the settings enforce), which leaves at least nine seconds for the closing UPDATE. The
+lease is therefore never extended. A closing UPDATE that still comes after the lease expired
+changes nothing (0 rows, logged as ``lease_lost``): the row stays unpublished and is published
+again later with the same ``message_id``. The worst case is a duplicate in the queue, which
+the consumer drops by ``handled_at`` (§6.4, FLT-02).
 
 **Broker-level failures** (unavailable, timeout, unknown outcome) end the drain: the next row
 is tried at the next wake-up instead of hammering a broker that is down. Route-level failures
 (return, nack, missing exchange) do not, other rows may still be routable. After a return or
 a missing exchange the topology is declared again before the next claim, at most once per
-:data:`TOPOLOGY_HEAL_INTERVAL_SECONDS`, so a lost binding or exchange heals by itself (§5.1).
+:data:`TOPOLOGY_HEAL_INTERVAL_SECONDS` and until it succeeds or a publish is acknowledged, so
+a lost binding or exchange heals by itself (§5.1). A failed declaration, whatever the error
+(a reconnecting connection raises plain ``RuntimeError``), is logged and never ends the loop.
 
 **Storage unavailable.** A database failure pauses the loop with a growing delay capped at
 :data:`STORAGE_BACKOFF_CAP_SECONDS` — no hot loop, and short enough to keep the heartbeat
@@ -41,6 +44,11 @@ for the worker health check (§7.3, §8.4).
 **Stop.** :meth:`Publisher.request_stop` stops claiming; :meth:`Publisher.stop` waits for the
 in-flight row for at most the grace period and then cancels the loop. A publish interrupted by
 cancellation releases its lease (best effort) and the cancellation propagates.
+
+**Cancellation is told apart by** ``Task.cancelling()``: aiormq also completes a pending confirm
+with ``CancelledError`` when it closes a connection, and that is a transport failure of unknown
+outcome, not a request to stop. Only when this task is being cancelled does a
+``CancelledError`` propagate; otherwise it is recorded like any other unknown outcome.
 """
 
 from __future__ import annotations
@@ -50,20 +58,15 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Protocol
-
-import aio_pika
-from aio_pika.exceptions import AMQPError, ChannelInvalidStateError
+from typing import Any, Final
 
 from payments.adapters.rabbit import (
     PublishErrorCode,
     PublishFailed,
-    Route,
     TopologyError,
     route_for,
     task_message,
 )
-from payments.db.listen import WakeReason
 from payments.db.outbox import (
     ClaimedTask,
     CorruptTask,
@@ -72,6 +75,7 @@ from payments.db.outbox import (
     PublishFailure,
 )
 from payments.observability import Logger, get_logger
+from payments.worker.publisher_ports import OutboxPort, PublishPort, WakeupPort
 
 log = get_logger("payments.worker.publisher")
 
@@ -82,32 +86,6 @@ TOPOLOGY_HEAL_INTERVAL_SECONDS: Final = 10.0
 STORAGE_BACKOFF_BASE_SECONDS: Final = 0.5
 STORAGE_BACKOFF_CAP_SECONDS: Final = 5.0
 _STORAGE_MAX_EXPONENT: Final = 4  # 0.5 · 2^4 = 8 > 5: larger exponents only grow the number
-
-
-class OutboxPort(Protocol):
-    """The lease operations of :class:`payments.db.outbox.OutboxStore` the loop uses."""
-
-    async def claim_next(self) -> ClaimedTask | None: ...
-
-    async def mark_published(self, lease: Lease) -> bool: ...
-
-    async def record_failure(self, lease: Lease, failure: PublishFailure) -> float | None: ...
-
-    async def release(self, lease: Lease) -> bool: ...
-
-
-class PublishPort(Protocol):
-    """:class:`payments.adapters.rabbit.ConfirmedPublisher`: ack or :class:`PublishFailed`."""
-
-    async def publish(self, route: Route, message: aio_pika.Message) -> None: ...
-
-
-class WakeupPort(Protocol):
-    """:class:`payments.db.listen.Wakeup`."""
-
-    async def wait(self) -> WakeReason: ...
-
-    def notify(self) -> None: ...
 
 
 type HealTopology = Callable[[], Awaitable[None]]
@@ -141,7 +119,16 @@ _BROKER_DOWN: Final = frozenset(
     {PublishFailure.BROKER_UNAVAILABLE, PublishFailure.TIMEOUT, PublishFailure.UNCONFIRMED}
 )
 _TOPOLOGY_SUSPECT: Final = frozenset({PublishFailure.RETURNED, PublishFailure.NO_EXCHANGE})
-_HEAL_ERRORS: Final = (AMQPError, ChannelInvalidStateError, OSError, TimeoutError)
+
+
+def being_cancelled() -> bool:
+    """``True`` if the current task has a pending cancellation request (stop, shutdown).
+
+    A ``CancelledError`` raised while this is ``False`` came from a library future, not from
+    anyone cancelling us.
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def failure_for(code: PublishErrorCode) -> PublishFailure:
@@ -167,7 +154,6 @@ class Publisher:
         wakeup: WakeupPort,
         *,
         publish_timeout: float,
-        lease_seconds: float,
         heal_topology: HealTopology | None = None,
         heartbeat: Heartbeat | None = None,
         clock: Clock = time.monotonic,
@@ -177,8 +163,8 @@ class Publisher:
     ) -> None:
         if publish_timeout <= 0:
             raise ValueError("publish_timeout must be positive")
-        if lease_seconds < publish_timeout + LEASE_MARGIN_SECONDS:
-            raise ValueError("lease_seconds must be >= publish_timeout + 10")
+        if store.lease_seconds < publish_timeout + LEASE_MARGIN_SECONDS:
+            raise ValueError("the store's lease_seconds must be >= publish_timeout + 10")
         self._store = store
         self._publisher = publisher
         self._wakeup = wakeup
@@ -309,8 +295,12 @@ class Publisher:
         except TimeoutError:
             failure = PublishFailure.TIMEOUT
         except asyncio.CancelledError:
-            await self._release(task.lease)
-            raise
+            if being_cancelled():
+                await self._release(task.lease)
+                raise
+            # From the transport (a closed connection rejects pending confirms this way).
+            self._log.warning("publisher.publish_error", **_ids(task), error_code="CancelledError")
+            failure = PublishFailure.UNCONFIRMED
         except Exception:  # noqa: BLE001 - logged and recorded as an unknown outcome
             # Outcome unknown: the message may be queued; the consumer drops a duplicate.
             self._log.error("publisher.publish_error", exc=True, **_ids(task))
@@ -320,6 +310,8 @@ class Publisher:
         return await self._failed(task, failure)
 
     async def _published(self, task: ClaimedTask, started: float) -> Outcome:
+        # An acknowledged publish is the proof the topology works again.
+        self._topology_suspect = False
         duration_ms = round((self._clock() - started) * 1000, 3)
         try:
             owned = await self._store.mark_published(task.lease)
@@ -362,6 +354,9 @@ class Publisher:
             return
         except TimeoutError:
             self._release_failed(lease, "release_timeout")
+            return
+        except Exception as exc:  # noqa: BLE001 - must not replace the cancellation
+            self._release_failed(lease, type(exc).__name__)
             return
         self._log.info(
             "publisher.released",
@@ -414,15 +409,21 @@ class Publisher:
                 "publisher.topology_heal_failed", component=exc.component, error_code=exc.code
             )
             return
-        except _HEAL_ERRORS as exc:
-            self._log.warning(
-                "publisher.topology_heal_failed",
-                component="topology",
-                error_code=type(exc).__name__,
-            )
+        except asyncio.CancelledError:
+            if being_cancelled():
+                raise
+            self._heal_failed("CancelledError")
+            return
+        except Exception as exc:  # noqa: BLE001 - a broker outage must not end the loop
+            # AMQP and socket errors, TimeoutError, and RuntimeError("Connection was not
+            # opened") from a robust connection that is reconnecting. Only the class is logged.
+            self._heal_failed(type(exc).__name__)
             return
         self._topology_suspect = False
         self._log.info("publisher.topology_declared", component="topology")
+
+    def _heal_failed(self, code: str) -> None:
+        self._log.warning("publisher.topology_heal_failed", component="topology", error_code=code)
 
 
 def _ids(task: ClaimedTask) -> dict[str, Any]:
