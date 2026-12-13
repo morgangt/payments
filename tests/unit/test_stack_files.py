@@ -70,6 +70,7 @@ def test_default_privileges_follow_the_spec() -> None:
     assert grants == {
         "payments_worker": {"SELECT", "INSERT", "UPDATE"},
         "payments_api": {"SELECT", "INSERT"},
+        "payments_diag": {"SELECT"},
     }
 
 
@@ -122,6 +123,7 @@ def test_roles_have_no_elevated_attributes() -> None:
         "migrator",
         "payments_api",
         "payments_worker",
+        "payments_diag",
         "payments_test",
     ]
     for role in roles:
@@ -152,12 +154,21 @@ def test_role_session_settings_follow_spec_2_3() -> None:
         "idle_in_transaction_session_timeout": "15s",
     }
     assert settings["migrator"] == {"search_path": "app", "timezone": "UTC"}
+    # Diagnostics never write: read-only by default, and nothing to write with anyway.
+    assert settings["payments_diag"] == {
+        "search_path": "app",
+        "timezone": "UTC",
+        "default_transaction_read_only": "on",
+        "lock_timeout": "5s",
+        "statement_timeout": "5s",
+        "idle_in_transaction_session_timeout": "30s",
+    }
 
 
 def test_init_script_passes_passwords_through_the_environment() -> None:
     script = _text("tools/init-db.sh")
     assert re.search(r"[0-9a-fA-F]{64}", script) is None
-    for variable in ("PW_MIGRATOR", "PW_API", "PW_WORKER", "PW_TEST"):
+    for variable in ("PW_MIGRATOR", "PW_API", "PW_WORKER", "PW_TEST", "PW_DIAG"):
         assert f"\\getenv pw_{variable[3:].lower()} {variable}" in script
     assert "--set=pw" not in script and "-v pw" not in script
     assert "SET log_min_error_statement = 'panic';" in script

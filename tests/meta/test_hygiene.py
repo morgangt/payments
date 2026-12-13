@@ -166,6 +166,47 @@ def test_no_test_is_hidden_from_collection() -> None:
     assert not [key for key in _COLLECTION_SETTINGS if key in options]
 
 
+# pytest's own defaults of the collection settings, which nothing may override.
+_DEFAULT_COLLECTION: Final = {
+    "python_files": ["test_*.py", "*_test.py"],
+    "python_classes": ["Test"],
+    "python_functions": ["test"],
+    "norecursedirs": [
+        "*.egg",
+        ".*",
+        "_darcs",
+        "build",
+        "CVS",
+        "dist",
+        "node_modules",
+        "venv",
+        "{arch}",
+    ],
+}
+
+
+def test_this_run_collects_with_the_checked_configuration(pytestconfig: pytest.Config) -> None:
+    """The checks above read pyproject.toml; this one reads what the running pytest uses.
+
+    pytest takes the first of pytest.ini, .pytest.ini, pyproject.toml, tox.ini and setup.cfg
+    it finds, and ``-o``, ``-c``, ``--ignore`` and the like may come from the command line or
+    ``PYTEST_ADDOPTS``: any of them would bypass what pyproject.toml is checked for.
+    """
+    assert pytestconfig.inipath == ROOT / "pyproject.toml"
+    assert pytestconfig.rootpath == ROOT
+    for name in ("pytest.ini", ".pytest.ini"):
+        assert not (ROOT / name).exists(), name
+    for name, section in (("tox.ini", "[pytest]"), ("setup.cfg", "[tool:pytest]")):
+        path = ROOT / name
+        assert not path.exists() or section not in path.read_text(encoding="utf-8"), name
+    for key, default in _DEFAULT_COLLECTION.items():
+        assert pytestconfig.getini(key) == default, key
+    assert not pytestconfig.getoption("ignore")
+    assert not pytestconfig.getoption("ignore_glob")
+    assert not pytestconfig.getoption("deselect")
+    assert not pytestconfig.getoption("continue_on_collection_errors")
+
+
 def test_coverage_measures_everything() -> None:
     coverage = pyproject()["tool"]["coverage"]
 

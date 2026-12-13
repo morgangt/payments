@@ -26,7 +26,9 @@ from uuid import UUID
 
 import aio_pika
 import httpx
+from aio_pika.abc import AbstractIncomingMessage
 
+from payments.adapters import rabbit
 from payments.db.repo import PgPaymentRepository
 from payments.domain.constants import MOCK_WEBHOOK_URL
 from payments.tools.health import check_worker
@@ -117,7 +119,10 @@ class Stack:
         return declared.message_count or 0, declared.consumer_count or 0
 
     async def create_payment(self, *, simulate_decline: bool = False) -> UUID:
-        """T1 through the API's repository: payment, first task and NOTIFY."""
+        """T1 through the API's repository: payment, first task and NOTIFY.
+
+        ``simulate_decline`` is the stored draw of §6.2, fixed here instead of drawn.
+        """
         engine = self.db.worker_engine(pool_size=1)
         try:
             payment = new_payment(webhook_url=MOCK_WEBHOOK_URL, simulate_decline=simulate_decline)
@@ -158,6 +163,25 @@ class Stack:
             "ORDER BY id LIMIT 1",
             payment_id,
         )
+
+    async def dead_letters(self) -> list[AbstractIncomingMessage]:
+        """Take every message out of ``payments.dlq``, as an operator reading it would."""
+        connection = await aio_pika.connect(
+            host=self.rabbit.host,
+            port=self.rabbit.port,
+            virtualhost=self.vhost,
+            login=self.rabbit.user,
+            password=self.rabbit.password.get_secret_value(),
+        )
+        try:
+            channel = await connection.channel()
+            queue = await channel.get_queue(rabbit.QUEUE_DLQ, ensure=False)
+            messages = []
+            while (message := await queue.get(no_ack=True, fail=False)) is not None:
+                messages.append(message)
+        finally:
+            await connection.close()
+        return messages
 
     async def tasks(self, payment_id: UUID, kind: str | None = None) -> list[Any]:
         """The outbox rows of a payment in creation order, optionally of one kind."""

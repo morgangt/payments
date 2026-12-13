@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import time
+import traceback
 import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -609,7 +610,15 @@ async def test_wrong_password_is_a_storage_error_without_details(
     try:
         with pytest.raises(OutboxStorageError) as caught:
             await store.backlog()
-        assert caught.value.code is StorageErrorCode.ERROR
-        assert database.worker not in str(caught.value)
+        assert caught.value.code is StorageErrorCode.AUTH
+        # The whole traceback, chained exceptions included: the server's message names the
+        # role, the DSN names the password.
+        rendered = "".join(traceback.format_exception(caught.value))
+        for detail in (
+            database.worker,
+            database.migrator_password.get_secret_value(),
+            "password authentication",
+        ):
+            assert detail not in rendered
     finally:
         await engine.dispose()

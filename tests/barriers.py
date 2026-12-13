@@ -24,10 +24,11 @@ acknowledged. An unarmed point costs nothing and talks to no one. No timing gues
 parent knows exactly where the child stands, and every wait is bounded and reports what it saw.
 
 **Isolation from production.** Nothing here is reachable from ``src/payments``: the child
-entry replaces the component factories in its own process (``pytest.MonkeyPatch``) before it
-calls the unchanged :func:`payments.worker.main.main`. The emulator keeps the stored draw and
-the failure mode of the production code; only its 2–5 s wait becomes the ``gateway`` barrier,
-which returns at once when the point is not armed.
+entry replaces the component factories in its own process (``pytest.MonkeyPatch``) and passes
+the emulator through the ``gateway`` factory parameter of the unchanged
+:func:`payments.worker.main.main`. The emulator keeps the stored draw and the failure mode of
+the production code; only its 2–5 s wait becomes the ``gateway`` barrier, which returns at
+once when the point is not armed.
 """
 
 from __future__ import annotations
@@ -64,11 +65,13 @@ from payments.domain.constants import GATEWAY_FAILURE_MODE, GatewayFailureMode
 from payments.domain.transitions import DeliveryDecision, ProcessDecision
 from payments.worker import main as worker_main
 from payments.worker import subscriber as subscriber_module
+from payments.worker.main import GatewayFactory
 from payments.worker.subscriber import RabbitDelivery
 
 ADDRESS_ENV: Final = "FAULT_BARRIER_ADDRESS"
 ARMED_ENV: Final = "FAULT_BARRIERS"
-GATEWAY_MODE_ENV: Final = "FAULT_GATEWAY_MODE"
+# The same variable as tests/worker_gateway_child.py: what the negative draw means.
+GATEWAY_MODE_ENV: Final = "IT_GATEWAY_MODE"
 LOOPBACK: Final = "127.0.0.1"
 GO: Final = b"go\n"
 POLL_SECONDS: Final = 0.05
@@ -269,8 +272,14 @@ class BarrierDelivery(RabbitDelivery):
         await super().ack()
 
 
-def install(barriers: BarrierClient, patch: pytest.MonkeyPatch, env: Mapping[str, str]) -> None:
-    """Swap the component factories of the worker's composition root in this process only."""
+def install(
+    barriers: BarrierClient, patch: pytest.MonkeyPatch, env: Mapping[str, str]
+) -> GatewayFactory:
+    """Swap the component factories of the worker's composition root in this process only.
+
+    Returns the emulator factory for ``main(gateway=...)``: its default is bound when ``main``
+    is defined, so replacing the module's ``EmulatedGateway`` would change nothing.
+    """
     mode = GatewayFailureMode(env.get(GATEWAY_MODE_ENV, GATEWAY_FAILURE_MODE.value))
 
     def storage(engine: AsyncEngine) -> BarrierStorage:
@@ -287,8 +296,8 @@ def install(barriers: BarrierClient, patch: pytest.MonkeyPatch, env: Mapping[str
 
     patch.setattr(worker_main, "PgWorkerStorage", storage)
     patch.setattr(worker_main, "OutboxStore", outbox_store)
-    patch.setattr(worker_main, "EmulatedGateway", gateway)
     patch.setattr(subscriber_module, "RabbitDelivery", delivery)
+    return gateway
 
 
 # --- parent side --------------------------------------------------------------------------

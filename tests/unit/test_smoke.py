@@ -8,12 +8,14 @@ signed event to the mock exactly like the real worker would (up to three attempt
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -366,15 +368,54 @@ def test_waits_for_the_worker_with_polling(
     assert len(stack.api_requests("GET")) == 2 + 6 + 1  # health, polls, delivery check
 
 
-def test_empty_mock_url_skips_the_mock_step(
+def test_no_mock_skips_the_mock_step_for_an_external_receiver(
+    stack: Stack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert stack.run("--no-mock", "--webhook-url", "https://receiver.example/hooks") == 0
+    out, _ = _output(capsys)
+    assert _verdicts(out) == [("ok", name) for name in STEPS[:-1]]
+    assert "smoke: skip mock     (--no-mock)" in out
+    assert MOCK_HOST not in [r.url.host for r in stack.router.requests if r.method == "GET"]
+
+
+@pytest.mark.case("OPS-02")
+def test_empty_mock_url_in_the_environment_still_checks_the_mock(
     stack: Stack, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # An empty variable counts as unset, as for every other SMOKE_* variable: it never turns
+    # the delivery check off.
     monkeypatch.setenv("SMOKE_MOCK_URL", "")
     assert stack.run() == 0
     out, _ = _output(capsys)
-    assert _verdicts(out) == [("ok", name) for name in STEPS[:-1]]
-    assert "smoke: skip mock" in out
-    assert MOCK_HOST not in [r.url.host for r in stack.router.requests if r.method == "GET"]
+    assert _verdicts(out) == [("ok", name) for name in STEPS]
+    assert "skip" not in out
+    assert MOCK_HOST in [r.url.host for r in stack.router.requests if r.method == "GET"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--mock-url", ""], "--mock-url: "),
+        (["--no-mock"], "--no-mock needs a --webhook-url of the external receiver"),
+        (
+            ["--no-mock", "--webhook-url", smoke.DEFAULT_WEBHOOK_URL],
+            "--no-mock needs a --webhook-url of the external receiver",
+        ),
+        (
+            ["--no-mock", "--mock-url", "http://receiver.test"],
+            "not allowed with argument",
+        ),
+    ],
+    ids=["empty-mock-url", "no-mock-default-receiver", "no-mock-mock-receiver", "both"],
+)
+def test_the_mock_step_is_skipped_only_explicitly(
+    stack: Stack, capsys: pytest.CaptureFixture[str], argv: list[str], message: str
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        stack.run(*argv)
+    assert info.value.code == 2
+    assert message in capsys.readouterr().err
+    assert stack.router.requests == []
 
 
 def test_urls_and_timeout_come_from_the_environment(
@@ -520,6 +561,45 @@ def test_request_timeout_is_reported(stack: Stack, capsys: pytest.CaptureFixture
     assert stack.run() == 1
     out, err = _output(capsys)
     _failed_at(out, err, "ready", "timed out (ReadTimeout)")
+
+
+class _Trickle(httpx.AsyncByteStream):
+    """A body that arrives a byte at a time: each read is quick, the whole is not."""
+
+    def __init__(self, content: bytes, pause: float) -> None:
+        self.content = content
+        self.pause = pause
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for byte in self.content:
+            await asyncio.sleep(self.pause)  # real time: httpx and asyncio.timeout see it
+            yield bytes([byte])
+
+
+@pytest.mark.parametrize(
+    ("step", "host", "path"),
+    [("ready", API_HOST, "/health/ready"), ("mock", MOCK_HOST, "/internal/events/")],
+)
+def test_a_trickling_response_is_bounded_as_a_whole(
+    stack: Stack, capsys: pytest.CaptureFixture[str], step: str, host: str, path: str
+) -> None:
+    async def trickle(request: httpx.Request, response: httpx.Response) -> httpx.Response:
+        if request.url.host == host and request.url.path.startswith(path):
+            # 1 s in all, 0.02 s per read: far below the per-read timeout of httpx.
+            body = (response.content + b" " * 50)[:50]
+            headers = {k: v for k, v in response.headers.items() if k != "content-length"}
+            return httpx.Response(
+                response.status_code, headers=headers, stream=_Trickle(body, 0.02)
+            )
+        return response
+
+    stack.router.tamper = trickle
+    started = time.monotonic()
+    assert stack.run("--request-timeout", "0.2") == 1
+    elapsed = time.monotonic() - started
+    out, err = _output(capsys)
+    _failed_at(out, err, step, "request took longer than 0.2 s")
+    assert elapsed < 1.0
 
 
 def test_redirects_are_not_followed(stack: Stack, capsys: pytest.CaptureFixture[str]) -> None:
@@ -863,7 +943,7 @@ def test_bad_timeout_from_the_environment_is_a_usage_error(
 
 def test_webhook_url_is_sent_verbatim(stack: Stack, capsys: pytest.CaptureFixture[str]) -> None:
     url = "http://webhook-mock:8080/hooks/payments"
-    stack.run("--webhook-url", url, "--mock-url", "")
+    stack.run("--webhook-url", url)
     _output(capsys)
     assert {json.loads(r.content)["webhook_url"] for r in stack.api_requests("POST")} == {url}
 
