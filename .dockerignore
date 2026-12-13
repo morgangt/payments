@@ -16,3 +16,8 @@ docs
 .hypothesis
 .coverage*
 coverage.*
+.claude
+**/.secrets
+**/.secrets-test
+*.pem
+*.key
