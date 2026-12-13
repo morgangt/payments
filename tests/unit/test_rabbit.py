@@ -23,7 +23,7 @@ from aiormq.exceptions import (
     PublishError,
 )
 from faststream import AckPolicy
-from faststream.rabbit import RabbitBroker
+from faststream.rabbit import RabbitBroker, RabbitMessage
 from hypothesis import given
 from hypothesis import strategies as st
 from pamqp.commands import Basic, Queue
@@ -302,6 +302,19 @@ def test_work_queue_subscription() -> None:
     assert subscriber.channel.prefetch_count == PREFETCH == 1
 
 
+@pytest.mark.parametrize("body", [b"{not json", b'{"a": 1}', b"", "тело".encode()])
+async def test_raw_body_decoder_never_parses(body: bytes) -> None:
+    delivered = DeliveredMessage(
+        delivery=Basic.Deliver(delivery_tag=1),
+        header=ContentHeader(properties=Basic.Properties(content_type="application/json")),
+        body=body,
+        channel=None,  # type: ignore[arg-type]
+    )
+    raw = aio_pika.IncomingMessage(delivered)
+    message = RabbitMessage(raw_message=raw, body=body, content_type="application/json")
+    assert await rabbit.raw_body(message) == body
+
+
 # --- declaration with a fake channel ------------------------------------------------------
 
 
@@ -433,6 +446,21 @@ async def test_verify_names_missing_object() -> None:
     with pytest.raises(TopologyMissing) as exc:
         await rabbit.verify_topology(FakeConnection(channel))  # type: ignore[arg-type]
     assert exc.value.component == "payments.dead"
+    assert channel.closed
+
+
+async def test_verify_reraises_unexpected_amqp_errors() -> None:
+    # Only the three topology answers are translated; anything else keeps its own type so
+    # that the caller's reconnect logic still sees a connection-level failure as such.
+    channel = FakeChannel("payments.dlq", ConnectionClosed(320, "CONNECTION_FORCED"))
+    with pytest.raises(ConnectionClosed):
+        await rabbit.verify_topology(FakeConnection(channel))  # type: ignore[arg-type]
+    assert [entry[1] for entry in channel.log] == [
+        "payments.commands",
+        "payments.dead",
+        "payments.new",
+        "payments.dlq",
+    ]
     assert channel.closed
 
 
