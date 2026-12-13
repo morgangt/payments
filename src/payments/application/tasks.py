@@ -81,7 +81,7 @@ class TaskOutcome:
         )
 
     @classmethod
-    def handler_error(cls, body_sha256: str, message_id: UUID | None) -> TaskOutcome:
+    def handler_error(cls, body_sha256: str, message_id: UUID) -> TaskOutcome:
         reason = QuarantineReason.HANDLER_ERROR
         return cls(
             Disposition.HANDLER_ERROR,
