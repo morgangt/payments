@@ -25,7 +25,6 @@ from payments.domain.constants import GatewayFailureMode
 from tests.barriers import Barriers, Point
 from tests.integration.fault_support import (
     BrokerLink,
-    dead_letters,
     duplicates,
     fault_worker,
     for_payment,
@@ -316,7 +315,8 @@ async def test_sigkill_after_the_dlq_commit_before_ack_creates_the_dead_task_onc
     assert ids(await stack.tasks(payment_id, "payment.dead")) == [dead["id"]]
     assert ids(await stack.tasks(payment_id, "webhook.send")) == [send["id"]]
     assert ids(await stack.tasks(payment_id, "payment.process")) == ids(processes)
-    assert await dead_letters(stack) == [(str(dead["id"]), "payment.dead")]
+    letters = [(message.message_id, message.type) for message in await stack.dead_letters()]
+    assert letters == [(str(dead["id"]), "payment.dead")]
     assert (done["status"], done["process_attempts"]) == ("failed", 3)
     view = await webhook.event(done["event_id"])
     assert (view["status"], view["effects"]) == ("failed", 1)
