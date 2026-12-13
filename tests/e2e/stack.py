@@ -573,9 +573,27 @@ def bootstrap_compose(project: str) -> Compose:
     return Compose(f"{check_project_name(project)}-bootstrap", files=(BOOTSTRAP_FILE,))
 
 
+# Host directories bootstrap-test mounts and may hand to uid 10001 (compose.bootstrap.yaml).
+BOOTSTRAP_TEST_MOUNTS: Final = (SECRETS_DIR, "artifacts")
+
+
+def refuse_symlinked_mounts(root: Path) -> None:
+    """Refuse a symlinked ``.secrets-test`` or ``artifacts`` under ``root``, as README does.
+
+    Docker would mount the link's target, and inside the container the link no longer shows:
+    bootstrap-test could hand a directory elsewhere on the host to uid 10001. The entrypoint's
+    check of the mount source is the second line of defence, this one comes first.
+    """
+    linked = [name for name in BOOTSTRAP_TEST_MOUNTS if (root / name).is_symlink()]
+    if linked:
+        raise StackError(f"{' and '.join(linked)}: a symbolic link, bootstrap-test not run")
+
+
 def bootstrap_test_secrets(project: str) -> BootstrapResult:
     """``compose.bootstrap.yaml run --build --rm bootstrap-test``: create missing keys in
-    ``.secrets-test/``, keep existing ones (spec §8.1). Values are never printed."""
+    ``.secrets-test/``, keep existing ones (spec §8.1). Values are never printed. Refused
+    before anything runs when ``.secrets-test`` or ``artifacts`` is a symbolic link."""
+    refuse_symlinked_mounts(ROOT)
     compose = bootstrap_compose(project)
     result = compose.run("run", "--build", "--rm", "bootstrap-test", timeout=BUILD_TIMEOUT_SECONDS)
     return parse_bootstrap(result.stdout)
