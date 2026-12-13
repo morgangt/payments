@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -89,8 +89,14 @@ class Rig:
 
 
 async def eventually(check: Callable[[], bool], seconds: float = 20) -> None:
+    """Wait for ``check``; it runs in a thread, off the event loop.
+
+    Most checks call ``rabbitmqctl``, which takes seconds on a loaded host. Run on the loop,
+    they would freeze the very subscriber they wait for: it only got the short sleeps between
+    two checks, and a few redeliveries could outlast the deadline.
+    """
     deadline = time.monotonic() + seconds
-    while not check():
+    while not await asyncio.to_thread(check):
         assert time.monotonic() < deadline, "condition not reached"
         await asyncio.sleep(0.05)
 
@@ -100,10 +106,33 @@ def rig(rabbit_server: RabbitServer, vhost: str, topology: AbstractRobustConnect
     return Rig(rabbit_server, vhost, topology)
 
 
+class PauseGate:
+    """The subscriber's sleep: every pause waits until the test opens the gate.
+
+    With real delays a fast test depends on timing: a few pauses of 0.05…0.4 s can all pass
+    while one ``rabbitmqctl`` call is still running on a loaded host.
+    """
+
+    def __init__(self) -> None:
+        self.opened = asyncio.Event()
+        self.pauses = 0
+
+    async def __call__(self, _seconds: float) -> None:
+        self.pauses += 1
+        await self.opened.wait()
+
+
 @asynccontextmanager
-async def running(rig: Rig, settings: WorkerSettings) -> AsyncIterator[Subscriber]:
+async def running(
+    rig: Rig,
+    settings: WorkerSettings,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> AsyncIterator[Subscriber]:
     quarantine = await Quarantine.open(rig.connection, publish_timeout=5)
-    subscriber = Subscriber(rig.handle, quarantine, rig.probe, backoff=Backoff(0.05, 0.4))
+    subscriber = Subscriber(
+        rig.handle, quarantine, rig.probe, backoff=Backoff(0.05, 0.4), sleep=sleep
+    )
     broker = rabbit.create_broker(settings, rig.server.password)
     consumption = attach(broker, subscriber)
     await broker.start()
@@ -224,12 +253,19 @@ async def test_poison_message_is_quarantined_on_the_fifth_failure(
             raise RuntimeError("deterministic bug")
 
     rig.worker.gateway.before_charge = explode
-    async with running(rig, worker_settings):
+    gate = PauseGate()
+    async with running(rig, worker_settings, sleep=gate) as subscriber:
         await rig.send_task(poison)
-        await eventually(lambda: len(rig.handled) == 1)
-        # FLT-10: no unconditional ACK, consumption paused.
-        await eventually(lambda: sum(rig.counts()) == 1)
+        # The first failure: consumer cancelled, delivery released, the pause held open. Every
+        # state checked here stays put until the gate opens, however slow the host is.
+        await eventually(lambda: gate.pauses == 1)
+        assert subscriber.paused
+        assert len(rig.handled) == 1
+        # FLT-10: no unconditional ACK, consumption paused, the message back in the queue.
+        await eventually(lambda: rig.counts() == (1, 0))
+        assert rig.consumers() == 0
         await rig.send_task(healthy)
+        gate.opened.set()
         await eventually(lambda: rig.counts(rabbit.QUEUE_DLQ)[0] == 1)
         await eventually(lambda: rig.counts() == (0, 0))
         await eventually(

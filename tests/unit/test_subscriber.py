@@ -979,6 +979,7 @@ async def test_rabbit_delivery_reads_raw_properties_and_settles() -> None:
         type="payment.process",
         content_type="application/json",
     )
+    assert delivery.body == b"{}"
     await delivery.ack()
     assert channel.calls == [("ack", 7, False)]
     other = RabbitDelivery(_aio_message(channel, b"{}"))
