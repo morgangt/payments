@@ -11,6 +11,14 @@ are checked separately and exactly: ``covered * 100 * d >= n * total`` for a thr
 ``n/d``, with no floats and no rounding. A zero denominator means "not applicable" only for
 a single file without that kind of element; for the package it is an error.
 
+A critical module may not hide code from measurement: a coverage pragma anywhere in it fails
+the gate, and every line that coverage reports as excluded must be explained by one of
+coverage's built-in default exclusions in a place where it cannot hide a branch: a genuine
+``if TYPE_CHECKING:`` block at module or class level, or a ``def``/``class`` whose whole body is
+``...``, neither right after a compound statement (see ``default_exclusions``). Coverage drops
+every arc that lands on an excluded line, so anything else (a custom pattern, ``...`` as the
+body of an ``if``, a block after a loop) could report 100% for a path that never ran.
+
 The critical set, modules the plan names but that do not exist yet, and the case IDs that
 must keep at least one test live in ``coverage-gate.toml``. Thresholds are fixed here on
 purpose: lowering them is a code change, not a configuration tweak.
@@ -24,6 +32,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -32,7 +41,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from payments.tools.cases_report import TIERS, ReportError, read_case_tests, tier_rank
 
@@ -79,6 +88,8 @@ class Counts:
     num_branches: int
     covered_branches: int
     excluded_lines: int = 0
+    # Line numbers behind ``excluded_lines``; only meaningful for a single file.
+    excluded: tuple[int, ...] = ()
 
     def __add__(self, other: Counts) -> Counts:
         return Counts(
@@ -120,6 +131,226 @@ def meets(covered: int, total: int, threshold: Fraction) -> bool | None:
     if total == 0:
         return None
     return covered * 100 * threshold.denominator >= threshold.numerator * total
+
+
+# A statement after one of these can be reached by several arcs (the false branch of an ``if``,
+# the end of a loop, ``try``/``with`` exits). Coverage drops every arc that lands on an excluded
+# line, so excluding the next statement would silently delete a branch of this one.
+_COMPOUND: Final = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.TryStar,
+    ast.With,
+    ast.AsyncWith,
+    ast.Match,
+)
+_STUB_SCOPES: Final = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+_TYPE_CHECKING_SCOPES: Final = (ast.Module, ast.ClassDef)
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """Names that ``node`` binds in its scope; ``["*"]`` for a star import."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+            return [name]
+        case ast.ImportFrom(names=aliases):  # ``import`` is handled by the caller
+            return [alias.asname or alias.name for alias in aliases]
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            return [name]
+        case ast.arg(arg=name):
+            return [name]
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            return list(names)
+        case ast.ExceptHandler(name=str() as name):
+            return [name]
+        case ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name):
+            return [name]
+        case ast.MatchMapping(rest=str() as name):
+            return [name]
+        case ast.TypeVar(name=name) | ast.ParamSpec(name=name) | ast.TypeVarTuple(name=name):
+            return [name]
+    return []
+
+
+_SETTERS: Final = frozenset({"setattr", "delattr"})
+
+
+def _patches_flag(node: ast.AST) -> bool:
+    """Whether ``node`` may rebind the flag behind the module's back.
+
+    That is a store to any ``*.TYPE_CHECKING`` attribute, ``setattr``/``delattr`` or a keyword
+    argument, dict key or subscript store with the literal name ``TYPE_CHECKING`` (as in
+    ``globals()["TYPE_CHECKING"] = True`` or ``vars().update(TYPE_CHECKING=True)``), and any
+    assignment into ``sys.modules`` (a substitute ``typing``).
+    """
+    name: ast.expr | None = None
+    match node:
+        case ast.Attribute(attr="TYPE_CHECKING", ctx=ast.Store() | ast.Del()):
+            return True
+        case ast.Subscript(value=ast.Attribute(attr="modules"), ctx=ast.Store() | ast.Del()):
+            return True
+        case ast.Subscript(slice=name, ctx=ast.Store() | ast.Del()):
+            pass
+        case ast.Call(func=ast.Name(id=func) | ast.Attribute(attr=func), args=args, keywords=kw):
+            if any(keyword.arg == "TYPE_CHECKING" for keyword in kw):
+                return True
+            if func in _SETTERS and len(args) > 1:
+                name = args[1]
+        case ast.Dict(keys=keys):
+            return any(_is_flag_name(key) for key in keys)
+    return _is_flag_name(name)
+
+
+def _is_flag_name(node: ast.expr | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value == "TYPE_CHECKING"
+
+
+def _trusted_flags(tree: ast.Module) -> frozenset[str]:
+    """Spellings of the flag that really are ``typing.TYPE_CHECKING`` in this module.
+
+    ``TYPE_CHECKING`` counts only when ``from typing import TYPE_CHECKING`` is its one kind of
+    binding, ``typing.TYPE_CHECKING`` only when ``import typing`` is. Any other binding of the
+    name (assignment, another import, a loop or ``with`` target, a parameter, ``global``, a star
+    import) could make the block run, so the block is then treated as ordinary code. So does
+    anything in the module that patches the flag by other means (``_patches_flag``): then
+    neither spelling is trusted.
+
+    The check sees one module only: code elsewhere that assigns ``module.TYPE_CHECKING`` or
+    ``typing.TYPE_CHECKING`` at run time is out of its reach, as is a substitute ``typing``
+    installed by another module. Code review has to keep such patches out of the code base.
+    """
+    trusted: dict[str, bool] = {}
+
+    def mark(name: str, *, genuine: bool) -> None:
+        trusted[name] = trusted.get(name, True) and genuine
+
+    for node in ast.walk(tree):
+        if _patches_flag(node):
+            return frozenset()
+        if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0:
+            for alias in node.names:
+                name = alias.asname or alias.name
+                genuine = alias.name == "TYPE_CHECKING" and name == "TYPE_CHECKING"
+                mark(name, genuine=genuine)
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                mark(name, genuine=alias.name == "typing" and name == "typing")
+            continue
+        for name in _bound_names(node):
+            if name == "*":
+                mark("TYPE_CHECKING", genuine=False)
+                mark("typing", genuine=False)
+            else:
+                mark(name, genuine=False)
+    flags = set()
+    if trusted.get("TYPE_CHECKING"):
+        flags.add("TYPE_CHECKING")
+    if trusted.get("typing"):
+        flags.add("typing.TYPE_CHECKING")
+    return frozenset(flags)
+
+
+def _flag(test: ast.expr) -> str | None:
+    if isinstance(test, ast.Name):
+        return test.id
+    if isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name):
+        return f"{test.value.id}.{test.attr}"
+    return None
+
+
+def _is_ellipsis(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is Ellipsis
+    )
+
+
+def _is_docstring(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    )
+
+
+def _is_stub(node: ast.stmt) -> bool:
+    """A ``def`` or ``class`` whose whole body is a single ``...``, after an optional docstring."""
+    if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return False
+    body = node.body[1:] if _is_docstring(node.body[0]) else node.body
+    return len(body) == 1 and _is_ellipsis(body[0])
+
+
+def _span(node: ast.stmt, first: int | None = None) -> range:
+    return range(node.lineno if first is None else first, (node.end_lineno or node.lineno) + 1)
+
+
+def default_exclusions(source: str) -> frozenset[int]:
+    """Lines that coverage's default exclusion regexes may legitimately report as excluded.
+
+    Coverage drops every arc that lands on an excluded line, so an exclusion is harmless only
+    where no branch can land on it. Accepted are:
+
+    * ``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:`` with its body (not the ``else``
+      branch, which coverage measures), at module or class level, when the flag is genuinely
+      ``typing.TYPE_CHECKING`` (see ``_trusted_flags``);
+    * a ``def`` or ``class`` whose whole body is ``...`` (a stub), with decorators and signature,
+      at module, class or function level;
+    * blank and comment-only lines, which the regexes' leading ``^\\s*`` drags in.
+
+    Both kinds must not follow a compound statement (``if``, loops, ``try``, ``with``,
+    ``match``), whose exits would land on them. A ``...`` among other statements or as the body
+    of ``if``/``for``/``while``/``else``/``except`` is never accepted: it would hide a branch.
+    Raises ``SyntaxError`` for unparsable source.
+    """
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    flags = _trusted_flags(tree)
+    allowed = {
+        number
+        for number, text in enumerate(lines, start=1)
+        if not text.strip() or text.lstrip().startswith("#")
+    }
+    allowed.add(len(lines) + 1)  # the empty "line" after the final newline
+    for scope in ast.walk(tree):
+        if not isinstance(scope, _STUB_SCOPES):
+            continue
+        for index, node in enumerate(scope.body):
+            if index and isinstance(scope.body[index - 1], _COMPOUND):
+                continue
+            if (
+                isinstance(scope, _TYPE_CHECKING_SCOPES)
+                and isinstance(node, ast.If)
+                and _flag(node.test) in flags
+                and lines[node.lineno - 1].lstrip().startswith("if ")
+            ):
+                allowed.update(range(node.lineno, _span(node.body[-1]).stop))
+            elif _is_stub(node):
+                decorated = cast("ast.FunctionDef | ast.ClassDef", node).decorator_list
+                first = min([node.lineno, *(item.lineno for item in decorated)])
+                allowed.update(_span(node, first))
+    return frozenset(allowed)
+
+
+def hidden_lines(source: str, counts: Counts) -> list[int] | None:
+    """Excluded lines that no default exclusion explains; ``None`` when that is unknowable.
+
+    Unknowable means the report gave a count without the matching list of line numbers, or the
+    source does not parse; the caller treats both as a failure.
+    """
+    if len(counts.excluded) != counts.excluded_lines:
+        return None
+    try:
+        allowed = default_exclusions(source)
+    except SyntaxError:
+        return None
+    return sorted(set(counts.excluded) - allowed)
 
 
 def _is_relative_posix(value: str) -> bool:
@@ -217,7 +448,20 @@ def parse_coverage(data: object, root: Path) -> dict[str, Counts]:
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise GateError(f"coverage: {name} has an invalid {key}")
             values.append(value)
-        counts = Counts(*values)
+        excluded = entry.get("excluded_lines", [])
+        if not isinstance(excluded, list) or not all(
+            isinstance(line, int) and not isinstance(line, bool) and line > 0 for line in excluded
+        ):
+            raise GateError(f"coverage: {name} has an invalid excluded_lines list")
+        statements, covered_lines, branches, covered_branches, excluded_count = values
+        counts = Counts(
+            statements,
+            covered_lines,
+            branches,
+            covered_branches,
+            excluded_count,
+            tuple(sorted(set(excluded))),
+        )
         if (
             counts.covered_lines > counts.num_statements
             or counts.covered_branches > counts.num_branches
@@ -279,15 +523,23 @@ def evaluate(
         if not (root / path).is_file():
             result.problems.append(f"critical module is missing: {path}")
             continue
-        if _PRAGMA_RE.search((root / path).read_text(encoding="utf-8", errors="replace")):
+        source = (root / path).read_text(encoding="utf-8", errors="replace")
+        if _PRAGMA_RE.search(source):
             result.problems.append(f"critical module uses a coverage pragma: {path}")
         if path not in package_files:
             result.problems.append(f"critical module is not in the coverage report: {path}")
         elif package_files[path].num_statements == 0:
             result.problems.append(f"critical module has no statements: {path}")
         else:
-            if package_files[path].excluded_lines:
+            counts = package_files[path]
+            hidden = hidden_lines(source, counts) if counts.excluded_lines else []
+            if hidden is None:
                 result.problems.append(f"critical module has excluded lines: {path}")
+            elif hidden:
+                listed = ", ".join(map(str, hidden))
+                result.problems.append(
+                    f"critical module has excluded lines: {path} (lines {listed})"
+                )
             result.checks.extend(_checks("critical", path, package_files[path], CRITICAL))
 
     # A module that was never imported is absent from the report unless coverage was told
