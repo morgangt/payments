@@ -1,6 +1,12 @@
 # Coverage gate configuration (test plan §9.1, §9.3), read by payments.tools.coverage_gate.
 # Thresholds are fixed in the tool; this file only names what is critical and what must be tested.
 # Paths are relative to this file.
+#
+# Thresholds per tier (lines / branches, measured over `qa unit` + `qa test` combined):
+#   P0 and up  every module in `critical` on its own                       100% / 100%
+#   P1 and up  the whole package, entry points and configuration included  >= 98% / >= 95%
+#              every other module with 20 or more statements               >= 90% / >= 85%
+# `--tier P1` applies all three rows.
 
 package = "src/payments"
 
