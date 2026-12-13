@@ -772,6 +772,58 @@ def test_payment_that_stays_pending_times_out(
     assert "2000 ms" in out.splitlines()[6]
 
 
+def _slow_polls(seconds: float) -> Tamper:
+    async def slow(request: httpx.Request, response: httpx.Response) -> httpx.Response:
+        if request.method == "GET" and PAYMENT_PATH.fullmatch(request.url.path):
+            await asyncio.sleep(seconds)  # real time: asyncio.timeout sees it
+        return response
+
+    return slow
+
+
+@pytest.mark.case("OPS-02")
+def test_a_poll_still_running_at_the_deadline_is_cut_there(
+    stack: Stack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 0.3 s left, 5 s allowed per request: the deadline is the tighter bound.
+    stack.worker.outcome = None
+    stack.router.tamper = _slow_polls(1.0)
+    started = time.monotonic()
+    assert stack.run("--timeout", "0.3", "--request-timeout", "5") == 1
+    elapsed = time.monotonic() - started
+    out, err = _output(capsys)
+    _failed_at(out, err, "final", "no final status within 0.3 s; the request was cut at the")
+    assert elapsed < 1.0
+
+
+def test_a_slow_poll_well_before_the_deadline_is_a_request_timeout(
+    stack: Stack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stack.router.tamper = _slow_polls(1.0)
+    assert stack.run("--request-timeout", "0.2") == 1
+    out, err = _output(capsys)
+    _failed_at(out, err, "final", "request took longer than 0.2 s")
+
+
+@pytest.mark.case("OPS-02")
+def test_no_poll_starts_after_the_deadline(
+    stack: Stack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The answer that ends the final step arrives exactly at the deadline: nothing is left
+    # for the delivery step, which fails without another request.
+    async def late(request: httpx.Request, response: httpx.Response) -> httpx.Response:
+        if request.method == "GET" and PAYMENT_PATH.fullmatch(request.url.path):
+            stack.time.now += 60.0
+        return response
+
+    stack.worker.after_polls = 0  # the first poll already sees the outcome
+    stack.router.tamper = late
+    assert stack.run() == 1
+    out, err = _output(capsys)
+    _failed_at(out, err, "webhook", "no webhook delivery within 60 s; no time left for a request")
+    assert len(stack.api_requests("GET")) == 2 + 1  # health, the one poll of the final step
+
+
 def test_default_timeout_is_sixty_seconds(stack: Stack, capsys: pytest.CaptureFixture[str]) -> None:
     stack.worker.outcome = None
     assert stack.run() == 1

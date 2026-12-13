@@ -14,7 +14,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -541,14 +543,17 @@ def _plant(root: Path) -> Path:
     return log
 
 
-def _scan(root: Path, log: Path) -> subprocess.CompletedProcess[str]:
+def _scan(
+    root: Path, log: Path, *options: str, path: str | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(SCRIPT), "--scan-secrets", str(root), str(log)],
+        ["bash", str(SCRIPT), "--scan-secrets", *options, str(root), str(log)],
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
-        env={"PATH": os.environ["PATH"]},
+        env={"PATH": path or os.environ["PATH"]},
+        stdin=subprocess.DEVNULL,
     )
 
 
@@ -578,8 +583,7 @@ def test_scan_checks_every_secret_directory(tmp_path: Path) -> None:
 
 
 def test_scan_reports_an_unreadable_target(tmp_path: Path) -> None:
-    result = _scan(tmp_path, _plant(tmp_path) / "not-a-dir")
-    assert result.returncode == 0  # a missing log is skipped, not an error
+    _plant(tmp_path)
     directory = tmp_path / "artifacts" / "logs"
     directory.chmod(0)
     try:
@@ -588,3 +592,256 @@ def test_scan_reports_an_unreadable_target(tmp_path: Path) -> None:
         directory.chmod(0o755)
     assert result.returncode == 1  # tests run as an ordinary uid (the host user or 10001)
     assert f"secret scan could not read {tmp_path / 'artifacts'}" in result.stderr
+
+
+def test_scan_without_secrets_checks_nothing_and_fails(tmp_path: Path) -> None:
+    (tmp_path / "artifacts").mkdir()
+    result = _scan(tmp_path, tmp_path / "run.log")
+    assert result.returncode == 1
+    assert f"secret scan read no secret value in {tmp_path}/.secrets*/" in result.stderr
+
+
+def test_scan_of_secrets_the_user_cannot_read_fails(tmp_path: Path) -> None:
+    """After bootstrap .secrets*/ are 0700 of uid 10001: the host user reads no value."""
+    log = _plant(tmp_path)
+    directories = [tmp_path / ".secrets", tmp_path / ".secrets-test"]
+    for directory in directories:
+        directory.chmod(0)
+    try:
+        result = _scan(tmp_path, log)
+    finally:
+        for directory in directories:
+            directory.chmod(0o700)
+    assert result.returncode == 1  # tests run as an ordinary uid (the host user or 10001)
+    for directory in directories:
+        assert f"secret scan could not read {directory}\n" in result.stderr
+    assert "nothing was checked" in result.stderr
+
+
+def test_scan_reports_an_unreadable_secret_file(tmp_path: Path) -> None:
+    log = _plant(tmp_path)
+    secret = tmp_path / ".secrets" / "webhook_key"
+    secret.chmod(0)
+    try:
+        result = _scan(tmp_path, log)
+    finally:
+        secret.chmod(0o600)
+    assert result.returncode == 1
+    assert result.stderr == f"secret scan could not read {secret}\n"
+
+
+def test_scan_reports_unusable_secrets_without_matching_everything(tmp_path: Path) -> None:
+    log = _plant(tmp_path)
+    for directory in (".secrets", ".secrets-test"):
+        for file in (tmp_path / directory).iterdir():
+            file.unlink()
+    secrets = tmp_path / ".secrets"
+    (secrets / "empty").write_text("", encoding="ascii")
+    (secrets / "blank").write_text(" \r\n\n", encoding="ascii")
+    (tmp_path / ".secrets-test" / "late").write_text("\n" + FAKE_SECRET, encoding="ascii")
+    log.write_text(f"{FAKE_SECRET}\n", encoding="utf-8")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert result.stderr.splitlines() == [
+        f"secret file is empty: {secrets / 'blank'}",
+        f"secret file is empty: {secrets / 'empty'}",
+        f"unexpected multi-line secret: {tmp_path / '.secrets-test' / 'late'}",
+        f"secret scan read no secret value in {tmp_path}/.secrets*/: nothing was checked",
+    ]
+
+
+def test_scan_takes_the_whole_file_like_the_readers(tmp_path: Path) -> None:
+    """settings.read_secret: the file's content with trailing whitespace stripped."""
+    log = _plant(tmp_path)
+    (tmp_path / ".secrets" / "webhook_key").write_text(FAKE_SECRET + " \t\r\n\n \n", "ascii")
+    log.write_text(f"key={FAKE_SECRET}\n", encoding="utf-8")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert result.stderr == f"secret value found in {log}\n"
+
+
+def test_scan_refuses_a_multi_line_secret(tmp_path: Path) -> None:
+    log = _plant(tmp_path)
+    secret = tmp_path / ".secrets" / "webhook_key"
+    secret.write_text(f"{FAKE_SECRET}\n{'cd' * 32}\n", encoding="ascii")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert result.stderr == f"unexpected multi-line secret: {secret}\n"
+
+
+def test_scan_reads_hidden_and_nested_secret_files(tmp_path: Path) -> None:
+    log = _plant(tmp_path)
+    nested = tmp_path / ".secrets-test" / "old"
+    nested.mkdir()
+    (nested / ".api_key.0f1e.partial").write_text("cd" * 32 + "\n", encoding="ascii")
+    log.write_text("cd" * 32 + "\n", encoding="utf-8")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert result.stderr == f"secret value found in {log}\n"
+
+
+def test_scan_follows_no_symlink(tmp_path: Path) -> None:
+    log = _plant(tmp_path)
+    link = tmp_path / ".secrets" / "link"
+    link.symlink_to(tmp_path / ".secrets-test" / "api_key")
+    # A link in artifacts/ to a secret is not followed either (it would always be a hit).
+    (tmp_path / "artifacts" / "secret").symlink_to(tmp_path / ".secrets" / "webhook_key")
+    result = _scan(tmp_path, log)
+    assert result.returncode == 1
+    assert result.stderr == f"not a regular secret file: {link}\n"
+
+
+@pytest.mark.parametrize("missing", ["artifacts", "run.log"])
+@pytest.mark.parametrize("container", [False, True])
+def test_scan_fails_on_a_missing_target(tmp_path: Path, missing: str, container: bool) -> None:
+    root = tmp_path / "clone"
+    root.mkdir()
+    log = _plant(root)
+    if missing == "artifacts":
+        shutil.rmtree(root / missing)
+    else:
+        log.unlink()
+    result = _scan_in_container(root, log) if container else _scan(root, log)
+    assert result.returncode == 1
+    assert result.stderr == f"secret scan target is missing: {root / missing}\n"
+
+
+def _fake(directory: Path, name: str, text: str) -> str:
+    directory.mkdir(exist_ok=True)
+    program = directory / name
+    program.write_text(text, encoding="utf-8")
+    program.chmod(0o755)
+    return f"{directory}:{os.environ['PATH']}"
+
+
+def test_scan_gives_grep_the_values_on_stdin_never_in_argv(tmp_path: Path) -> None:
+    root, record = tmp_path / "clone", tmp_path / "record"
+    root.mkdir()
+    record.mkdir()
+    log = _plant(root)
+    log.write_text(f"token {FAKE_SECRET}\n", encoding="utf-8")
+    grep = shutil.which("grep")
+    assert grep is not None
+    path = _fake(
+        tmp_path / "bin",
+        "grep",
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" >>'{record}/argv'\n"
+        f"cat >'{record}/stdin.'$$\nexec '{grep}' \"$@\" <'{record}/stdin.'$$\n",
+    )
+    result = _scan(root, log, path=path)
+    assert result.returncode == 1
+    assert result.stderr == f"secret value found in {log}\n"
+    argv = (record / "argv").read_text(encoding="ascii")
+    assert FAKE_SECRET not in argv
+    assert "ab" * 32 not in argv
+    assert "-f\n-\n" in argv
+    # Each call reads one pattern from stdin: the value alone, no empty line that would match
+    # everything (a secret file ends with a newline or not), once per target.
+    patterns = [file.read_text("ascii") for file in record.glob("stdin.*")]
+    assert sorted(pattern.removesuffix("\n") for pattern in patterns) == sorted(
+        [FAKE_SECRET, "ab" * 32] * 2
+    )
+    assert all("\n" not in pattern.removesuffix("\n") for pattern in patterns)
+
+
+FAKE_DOCKER = """
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+here = Path(sys.argv[0]).parent
+(here / "docker.json").write_text(json.dumps({"argv": args, "env": dict(os.environ)}))
+# The container: /clone is the mounted directory, /tmp/cc-log a copy of stdin.
+source = args[args.index("-v") + 1].removesuffix(":/clone:ro")
+copy = str(here / "cc-log")
+script = args[args.index("-c") + 1].replace("/tmp/cc-log", copy)
+names = {"/clone": source, "/tmp/cc-log": copy}
+rest = [names.get(arg, arg) for arg in args[args.index("-c") + 2 :]]
+run = subprocess.run(["sh", "-c", script, *rest], check=False, capture_output=True, text=True)
+# Output with the paths as seen inside the container.
+sys.stdout.write(run.stdout.replace(copy, "/tmp/cc-log").replace(source, "/clone"))
+sys.exit(run.returncode)
+"""
+
+
+def _scan_in_container(root: Path, log: Path) -> subprocess.CompletedProcess[str]:
+    path = _fake(root.parent / "bin", "docker", f"#!{sys.executable}\n{FAKE_DOCKER}")
+    return _scan(root, log, "--container", path=path)
+
+
+def _docker_call(root: Path) -> Any:
+    return json.loads((root.parent / "bin" / "docker.json").read_text("utf-8"))
+
+
+def test_container_scan_runs_as_the_owner_of_the_secrets(tmp_path: Path) -> None:
+    root = tmp_path / "clone"
+    root.mkdir()
+    log = _plant(root)
+    result = _scan_in_container(root, log)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    argv = _docker_call(root)["argv"]
+    assert argv[:1] == ["run"]
+    for option in (["--user", "10001:10001"], ["--network", "none"], ["--cap-drop", "ALL"]):
+        assert option in [argv[index : index + 2] for index in range(len(argv))]
+    assert ["-v", f"{root}:/clone:ro"] in [argv[index : index + 2] for index in range(len(argv))]
+    assert argv[-3:-1] == ["sh", "/clone"]  # then the copy of the log inside the container
+
+
+@pytest.mark.parametrize("where", ["artifacts/logs/unit.pytest.log", "run.log"])
+def test_container_scan_keeps_values_out_of_docker_argv_and_env(tmp_path: Path, where: str) -> None:
+    root = tmp_path / "clone"
+    root.mkdir()
+    log = _plant(root)
+    with (root / where).open("a", encoding="utf-8") as file:
+        file.write(f"Authorization: X-API-Key {FAKE_SECRET}\n")
+    result = _scan_in_container(root, log)
+    assert result.returncode == 1
+    assert result.stderr == f"secret value found in {root / where}\n"
+    docker = _docker_call(root)
+    for value in (FAKE_SECRET, "ab" * 32):
+        assert not any(value in arg for arg in docker["argv"])
+        assert not any(value in item for pair in docker["env"].items() for item in pair)
+
+
+def test_container_scan_without_secrets_fails(tmp_path: Path) -> None:
+    root = tmp_path / "clone"
+    (root / "artifacts").mkdir(parents=True)
+    (root / "run.log").write_text("clean-clone: PASSED\n", encoding="utf-8")
+    result = _scan_in_container(root, root / "run.log")
+    assert result.returncode == 1
+    assert result.stderr == (
+        f"secret scan read no secret value in {root}/.secrets*/: nothing was checked\n"
+    )
+
+
+def test_container_scan_names_an_unreadable_log_and_scans_the_rest(tmp_path: Path) -> None:
+    root = tmp_path / "clone"
+    root.mkdir()
+    log = _plant(root)
+    (root / "artifacts" / "leak.txt").write_text(FAKE_SECRET, encoding="ascii")
+    log.chmod(0)
+    try:
+        result = _scan_in_container(root, log)
+    finally:
+        log.chmod(0o644)
+    assert result.returncode == 1  # tests run as an ordinary uid (the host user or 10001)
+    assert sorted(result.stderr.splitlines()) == [
+        f"secret scan could not read {log}",
+        f"secret value found in {root / 'artifacts' / 'leak.txt'}",
+    ]
+
+
+def test_container_scan_refuses_a_root_docker_cannot_mount(tmp_path: Path) -> None:
+    root = tmp_path / "a:b"
+    root.mkdir()
+    log = _plant(root)
+    result = _scan_in_container(root, log)
+    assert result.returncode == 1
+    assert result.stderr == (
+        f'secret scan did not run: {root} contains ":", which docker run -v cannot mount\n'
+    )
+    assert not (tmp_path / "bin" / "docker.json").exists()

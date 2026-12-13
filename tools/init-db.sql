@@ -11,6 +11,10 @@
 --                    of init-db.sh; the test stack and isolated test databases go without)
 --   nobody           DELETE, TRUNCATE, REFERENCES, TRIGGER, DDL (runtime roles)
 --
+-- Large objects are not for any of them; tools/init-db.sh revokes their functions from PUBLIC
+-- in template1 and the main database (they belong to the administrator, not to whoever runs
+-- this file), and databases created later inherit that from template1.
+--
 -- Tables are created by migrator later, so their grants come from ALTER DEFAULT PRIVILEGES.
 -- `alembic_version` is created here, before those defaults: runtime roles may only read it
 -- (/health/ready), never write it.
@@ -47,6 +51,10 @@ GRANT SELECT ON TABLE app.alembic_version TO payments_api, payments_worker;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 \if :with_diag
+-- Whole tables: default privileges cannot name columns, and the tables do not exist yet. What
+-- the role can read is pinned instead (tools/stack_check.sh and
+-- tests/integration/test_init_db_diag.py): SELECT on payments and outbox and nothing else in
+-- `app`, so a table of a later migration fails both until its exposure is decided.
 ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app
     GRANT SELECT ON TABLES TO payments_diag;
 \endif

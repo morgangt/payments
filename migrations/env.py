@@ -2,7 +2,8 @@
 
 Online mode connects through an async SQLAlchemy engine (asyncpg) as the schema owner
 ``migrator``; the password comes from ``db_migrator_password`` and never reaches the log,
-which is JSON with one ``migration.applied`` line per revision (:mod:`payments.db.migrate`).
+which is JSON with one ``migration.applied`` line per stamped revision, written before its
+transaction commits (:mod:`payments.db.migrate`).
 A caller that already holds a sync connection (integration tests) passes it in
 ``config.attributes["connection"]``; anything else there is refused rather than silently
 replaced by a new engine. Offline mode (``--sql``) needs neither a database nor secrets and

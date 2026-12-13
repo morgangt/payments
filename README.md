@@ -352,8 +352,7 @@ link-local, multicast и служебные адреса запрещены: л�
      | sed -n 's/.*"payment_id":"\([^"]*\)".*/\1/p')"
    sleep 30
    api "$API/api/v1/payments/$EXTERNAL_ID"
-   docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
-     python -m payments.tools.diag --payment "$EXTERNAL_ID"
+   docker compose exec consumer python -m payments.tools.diag --payment "$EXTERNAL_ID"
    ```
 
    ```text
@@ -475,8 +474,7 @@ for i in $(seq 1 20); do
   echo
 done
 sleep 120
-docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
-  python -m payments.tools.diag
+docker compose exec consumer python -m payments.tools.diag
 ```
 
 ```text
@@ -522,8 +520,7 @@ for i in $(seq 1 20); do
   echo
 done
 sleep 180
-docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
-  python -m payments.tools.diag
+docker compose exec consumer python -m payments.tools.diag
 ```
 
 ```text
@@ -559,7 +556,7 @@ payment.process 2`), получил `failed / processing_exhausted`, клиен�
 DLQ:
 
 ```bash
-docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
+docker compose exec consumer \
   python -m payments.tools.diag --payment 01a2700d-cb83-7284-ae85-67d4b1f1d2ae
 ```
 
@@ -714,10 +711,8 @@ payment.dead 01a2700d-cb83-7284-ae85-67d4b1f1d2ae 01a2700c-9301-703d-ae9c-47be35
 цепочку заданий:
 
 ```bash
-docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
-  python -m payments.tools.diag
-docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password consumer \
-  python -m payments.tools.diag --payment "$UNDELIVERED_ID"
+docker compose exec consumer python -m payments.tools.diag
+docker compose exec consumer python -m payments.tools.diag --payment "$UNDELIVERED_ID"
 ```
 
 ```text
@@ -789,8 +784,8 @@ api "$API/api/v1/payments/$PAYMENT_ID"
 <!-- clean-clone: keep-going -->
 ```bash
 export QA_PROJECT="${QA_PROJECT:-payments-qa}"
-install -d -m 0755 artifacts                 # каталог прогона: владелец — uid 10001 из qa
-PYTHON_IMAGE="$(sed -n 's/^ARG PYTHON_IMAGE=//p' Dockerfile)"
+mkdir -p -m 0755 artifacts                   # каталог прогона: владелец — uid 10001 из qa
+PYTHON_IMAGE="$(sed -n 's/^ARG PYTHON_IMAGE=//p' Dockerfile | head -n 1)"
 docker run --rm --network none -v "$PWD/artifacts:/a" "$PYTHON_IMAGE" chown 10001:10001 /a
 docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test
 docker compose -p "$QA_PROJECT" -f compose.test.yaml config --quiet
@@ -850,11 +845,26 @@ docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps --entryp
   выполняет блоки этого README, помеченные `<!-- clean-clone -->` и
   `<!-- clean-clone: keep-going -->`, в одном bash по порядку (с уникальными `COMPOSE_PROJECT_NAME`,
   `QA_PROJECT`, `IMAGE_TAG` и `API_PORT`), затем проверяет, что платёж из примера завершён и его
-  событие с валидной подписью записано mock, что отчёты появились, и всегда убирает за собой
-  проекты, тома, образы, секреты и клон. `--print-blocks` показывает, что будет выполнено.
-  С `--results artifacts` вердикт ещё и записывается как результат сценария QA-06 в
-  `artifacts/cases/` текущего прогона (`QA_RUN_ID` или `run_id` из `qa-run.json`); следующий
-  `qa coverage-gate` включает его в `cases.json`.
+  событие с валидной подписью записано mock, что отчёты появились и что ни одно значение из
+  `.secrets*/` не попало в `artifacts/` и лог (QA-06, «без секретов»), и всегда убирает за собой
+  проекты, тома, образы, секреты и клон. Секреты и отчёты принадлежат uid 10001, поэтому поиск
+  идёт в контейнере от этого uid без сети, на клоне, смонтированном только для чтения; значение
+  попадает в `grep` через stdin, а не в аргументы (их видно в `/proc/*/cmdline` хоста), и в
+  выводе остаются только имена файлов. Значение секрета — весь файл без хвостовых пробельных
+  символов, как его читает сервис; ищутся все файлы под `.secrets*/`, включая скрытые и
+  вложенные, символические ссылки не разыменовываются ни там, ни в `artifacts/`. Проверка
+  проваливается, а не считается чистой, если: нет `artifacts/` или лога; не удалось прочитать
+  каталог секретов, файл секрета, отчёт или лог; файл секрета пуст, содержит больше одной
+  строки или не является обычным файлом; не прочитано ни одного значения.
+  `--scan-secrets --container КОРЕНЬ ЛОГ` запускает ту же проверку отдельно (КОРЕНЬ без `:`,
+  иначе `docker run -v` его не смонтирует); без `--container`
+  она идёт с правами пользователя хоста и после bootstrap (каталоги `.secrets*/` — 0700 uid
+  10001) падает, потому что ничего не может прочитать. `--print-blocks` показывает, что будет
+  выполнено. С `--results artifacts` вердикт ещё и записывается как результат сценария QA-06 в
+  `artifacts/cases/` текущего прогона; ID прогона берётся из `qa-run.json` этого каталога, а
+  если манифеста нет — из `QA_RUN_ID` (иначе `local`). `QA_RUN_ID`, отличный от `run_id`
+  манифеста, отклоняется: результат попал бы в чужой прогон. Следующий `qa coverage-gate`
+  включает его в `cases.json`.
 
 ### Допущения и ограничения
 
@@ -871,11 +881,16 @@ docker compose -p "$QA_PROJECT" -f compose.test.yaml run --rm --no-deps --entryp
 - Повтор POST отдаёт текущий статус, а не исходный `pending` (§3.3).
 - 4xx от приёмника тоже повторяется: правило трёх попыток одно для всех ошибок.
 - Данные не архивируются (§4.4); `diag` показывает строки Outbox старше 30 дней.
-- Отступление от §7.2 (C30): в демо сеть `egress` по умолчанию закрыта (`EGRESS_INTERNAL=true`),
-  и webhook из коробки доставляется только в `webhook-mock`. Compose не умеет подключать сеть
-  только в одном профиле, а открытая по умолчанию сеть дала бы выход в интернет и стенду без
-  профиля `demo`. Внешний приёмник работает после `EGRESS_INTERNAL=false` — см.
-  [Свой приёмник](#свой-приёмник-webhook-и-проверка-подписи).
+- Отступление от §7.2, §8.1 и этапа 6 из §10 (C30): в демо сеть `egress` по умолчанию закрыта
+  (`EGRESS_INTERNAL=true`), и webhook из коробки доставляется только в `webhook-mock`. Compose
+  не умеет подключать сеть только в одном профиле, а открытая по умолчанию сеть дала бы выход
+  в интернет и стенду без профиля `demo`. Внешний приёмник работает после
+  `EGRESS_INTERNAL=false` — см. [Свой приёмник](#свой-приёмник-webhook-и-проверка-подписи).
+- Медленный DNS в контейнерах — особенность хоста, а не сервиса: если первый nameserver, который
+  Docker передал контейнерам, не отвечает, каждый запрос ждёт 5 с, и доставка на внешний
+  приёмник не укладывается в дедлайн вебхука (5 с, вместе с DNS). Для E2E обход — `E2E_DNS`
+  (раздел [Разработка](#разработка)); для демо — рабочие серверы в настройке `dns` демона
+  Docker.
 - API опубликован через `api-proxy` (TCP-форвардер без секретов), а не портом самого API, как в
   тексте §8.1 — см. [Требования к хосту](#требования-к-хосту).
 - Каталог `artifacts/` для `qa` создаётся до прогона и передаётся uid 10001: иначе его создаёт
@@ -1030,28 +1045,110 @@ PostgreSQL, RabbitMQ, мок и smoke в интернет не ходят. Оп�
 Dev-оверлей `compose.dev.yaml` нарушает правила `compose.yaml` намеренно: публикует PostgreSQL
 и management UI RabbitMQ на 127.0.0.1 через неinternal-сеть `dev-host` (у этих двух
 контейнеров появляется маршрут наружу), монтирует код read-only поверх образа и снимает
-read-only с корневой ФС у migrate, api, consumer и qa. Для него в `tools/compose_policy.py` есть
-отдельный набор правил `dev`: разрешены ровно эти отступления, всё остальное — как у `local`.
+read-only с корневой ФС у api, consumer и qa (migrate остаётся read-only). Для него в
+`tools/compose_policy.py` есть отдельный набор правил `dev`: разрешены ровно эти отступления,
+всё остальное — как у `local`.
 `stack_check.sh` проверяет им собранную модель `compose.yaml` + `compose.dev.yaml`.
 
 ## Диагностика
 
 `python -m payments.tools.diag` запускается в контейнере consumer и только читает: сводка по
 платежам и outbox, застрявшие строки, глубина DLQ (`--json`, `--log`), либо один платёж с
-цепочкой outbox (`--payment <id>`). По умолчанию CLI ходит в БД под ролью воркера; в локальном
-стенде есть отдельная роль `payments_diag` — только `SELECT`, транзакции read-only по
-умолчанию, таймауты 5 с:
+цепочкой outbox (`--payment <id>`). По умолчанию CLI ходит в БД под ролью `payments_diag`.
+Писать ей не дают права: только `SELECT` на `payments` и `outbox`, ни large objects, ни
+CREATE/TEMP; соединений не больше 3 (лимит меняет только администратор). Read-only транзакции и
+таймауты 5 с — лишь значения по умолчанию: сессия может их поменять, а PostgreSQL позволяет роли
+переопределить их и для себя (`ALTER ROLE ... SET`). Поэтому `tools/stack_check.sh` сверяет
+настройки ролей (`pg_db_role_setting`) с `tools/init-db.sh` и сообщает о любом расхождении.
+
+Роль задают свои переменные `DIAG_DB_USER` и `DIAG_DB_PASSWORD_SECRET`, а не `DB_USER` воркера;
+в `compose.yaml` они выставлены у consumer:
 
 ```bash
-docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password \
-    consumer python -m payments.tools.diag
+docker compose exec consumer python -m payments.tools.diag
 ```
 
 Роль создаёт `tools/init-db.sh` при первом старте PostgreSQL (`DB_DIAG_ROLE=true`), пароль —
-секрет `db_diag_password` из bootstrap. Стенд, поднятый до появления роли, нужно догнать:
-повторный bootstrap создаст недостающий секрет, а роль появится только на новом томе
-(`docker compose down -v`). В тестовом стенде роли нет.
+секрет `db_diag_password` из bootstrap. Скрипт работает только на пустом томе, поэтому стенд,
+поднятый раньше, нужно догнать.
+
+Если роль уже есть, но стенд старше лимита соединений и запрета large objects (`stack_check.sh`
+тогда падает на `rolconnlimit` и проверках large objects), хватит команд администратора, данные
+остаются:
+
+```bash
+docker compose exec -T postgres sh -c '
+  export PGPASSWORD="$(cat /run/secrets/db_admin_password)"
+  for db in postgres template1 payments; do
+    psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d "$db" -c "
+      REVOKE EXECUTE ON FUNCTION lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea),
+        lo_import(text), lo_import(text, oid), lo_open(oid, integer), lo_put(oid, bigint, bytea),
+        lowrite(integer, bytea), lo_truncate(integer, integer), lo_truncate64(integer, bigint),
+        lo_unlink(oid) FROM PUBLIC"
+  done
+  psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d payments \
+    -c "ALTER ROLE payments_diag CONNECTION LIMIT 3"'
+```
+
+Если роли нет совсем, повторный bootstrap создаст недостающий секрет, а сама роль появится
+только на новом томе (`docker compose down -v`). **Внимание:** `down -v` удаляет тома, то есть
+все платежи, outbox и очереди брокера. До этого diag можно запускать под ролью воркера:
+
+```bash
+docker compose exec -e DIAG_DB_USER=payments_worker \
+  -e DIAG_DB_PASSWORD_SECRET=db_worker_password consumer python -m payments.tools.diag
+```
+
+В тестовом стенде роли нет, там diag запускается так же, под ролью воркера.
 
 `--payment` ищет по `payment_id`, `message_id` и `event_id` по индексам; `request_id` индекса не
 имеет, поэтому outbox сканируется только если по остальным ID ничего не нашлось. Показывается
 не больше 10 платежей; если совпало больше, вывод об этом сообщает (`truncated` в JSON).
+
+## Мутационное тестирование (`qa mutation`)
+
+`python -m payments.tools.qa mutation` — тест-план §9.4–9.5, кейс QA-05. Шаги:
+
+1. `prepare` — проверяет конфигурацию и копирует проект (код, тесты, конфиги, без кешей) в `artifacts/<прогон>/mutation/project`. mutmut работает только в этой копии, поэтому мутанты и его кеш (`mutants/`) остаются в артефактах прогона и в следующий прогон не переносятся.
+2. `named` — `pytest -m mutation` (`tests/mutation/test_named_mutants.py`): пять именованных мутантов на настоящих копиях проекта. `mutation` — отдельный уровень тестов (ровно один уровень у каждого теста, §9.2), по умолчанию не выбирается: прогон занимает десятки секунд.
+3. `mutmut-run` — `mutmut run` в копии; Hypothesis с профилем `ci` (детерминированные примеры).
+4. `gate` — ещё раз пять именованных мутантов, разбор результатов mutmut и отчёт `artifacts/<прогон>/mutation.json`. Шаг падает, если выжил хотя бы один именованный мутант или score ниже 85%. Итог шага — единственный источник QA-05 (`cases/mutation-gate.json`): ни один тест этот кейс не отмечает. Если gate не дошёл до вердикта (`prepare` или `mutmut-run` упали, `mutation` пропущен через `--skip`), QA-05 в `cases.json` остаётся `missing` и блокирует тир P2. Если gate упал с ошибкой, даже непредвиденной, он всё равно пишет `mutation.json` с полем `error` и QA-05 как `failed`.
+
+Копии именованных мутантов удаляются после прохода, логи pytest остаются в `mutation/named/<id>.out/`; копия выжившего мутанта сохраняется для разбора. Временные каталоги тестов шага `named` лежат в `mutation/named-tests/`.
+
+**Конфигурация.** mutmut 3 читает настройки только из `[tool.mutmut]` в `pyproject.toml` (или `setup.cfg`), поэтому `mutmut.toml` из плана реализации не заведён. `only_mutate` — список `critical` из `coverage-gate.toml`. Тесты — набор `qa unit` (маркеры `unit or property or contract`) без трёх модулей:
+
+- `tests/unit/test_coverage_processes.py` и `tests/unit/test_mutation_gate.py` проверяют сами инструменты и в копии mutmut пройти не могут: первый ждёт пакет из `src/` проекта, второй — что фрагменты именованных мутантов встречаются в исходниках ровно один раз, а mutmut исходники переписывает;
+- `tests/contract/test_schemathesis.py` генерирует тесты во время прогона, и их нельзя выбрать по node ID, а mutmut запускает тесты мутанта именно так: все мутанты, до которых он доходит, стали бы `suspicious`. Код API, который он задевает, покрыт unit- и contract-тестами.
+
+Проверка гигиены (`tests/meta/test_hygiene.py`) по-прежнему запрещает `--ignore` в любом прогоне. Исключение одно: прогон набора mutmut, помеченный `MUTATION_GATE_SELECTION=1`, может исключить ровно эти модули из `[tool.mutmut]`. Метку ставит `qa mutation` на шаге `mutmut-run` и `mutation_gate` для своих прогонов этого набора (`named --full`); `qa` убирает её из окружения всех остальных шагов.
+
+`also_copy` перечисляет всё, что читают тесты в корне проекта: compose-файлы, `Dockerfile`, `.dockerignore`, `.gitignore`, `.env.example`, `README.md`, каталоги `docs/`, `contracts/` и другие. Unit-тест проверяет, что каждый файл корня, который упоминают тесты, попадает и в копию gate, и в копию mutmut.
+
+`payments.tools.mutation_gate` не запускается, если:
+
+- в `[tool.mutmut]` есть ключ вне разрешённого списка;
+- `only_mutate` расходится с критическим набором;
+- выбор тестов отличается от `-m <маркеры qa unit> tests` плюс `--ignore=tests/…py`;
+- в `also_copy` не хватает файла из копии;
+- в критическом модуле стоит `# pragma: no mutate`.
+
+Функции, которые mutmut 3 не мутирует сам (с декораторами вроде `@property`, методы `Protocol`), перечислены в `not_mutated` отчёта, чтобы код без мутантов был виден.
+
+**Score** — убитые / все мутанты критического набора; `timeout` и `suspicious` в числитель не входят. Выжившие перечислены в `survivors` отчёта `mutation.json`: путь, строка, статус и имя мутанта (`mutmut show <имя>` в `artifacts/<прогон>/mutation/project` покажет diff). CI публикует этот файл.
+
+**Пять именованных мутантов** заданы в `mutation-gate.toml` данными: файл, исходный фрагмент и замена. Фрагмент должен встречаться в файле ровно один раз, иначе gate падает с ошибкой, поэтому рефакторинг не превратит мутанта в пустышку. Мутант убит, если все тесты из его `detected_by` падают на копии с мутантом и проходят на той же копии без него.
+
+Какие тесты обнаруживают каждый мутант, установлено реальным прогоном `python -m payments.tools.mutation_gate named --full`: на каждой копии с мутантом выполняется весь набор тестов mutmut, и в отчёт попадают все упавшие тесты. В `detected_by` вынесены тесты, которые проверяют именно это правило. Прогон сделан до тестов на логи, добавленных вместе с gate; они проверяют логи и в таблицу не входят.
+
+| Мутант | Изменение | Обнаруживают тесты |
+|---|---|---|
+| `no-request-hash-check` | `application/create_payment.py:83`: удалена проверка `hmac.compare_digest(match.request_hash, digest)`, повтор с другим телом получает существующий платёж | `test_create_payment.py::test_lost_race_with_other_request_is_a_conflict`; `contract/test_api.py::TestIdempotency::test_conflict[change0…change4]` (все пять); ещё 27 тестов `test_smoke.py` |
+| `final-status-transition` | `domain/transitions.py:96`: удалён запрет менять конечный статус | `test_transitions.py::test_final_outcome_is_immutable[succeeded/declined/transient_error]`; `property/test_transitions_props.py::test_terminal_outcome_never_changes` и `::test_every_reachable_state_satisfies_invariants` |
+| `http-500-is-success` | `adapters/http_transport.py:133`: HTTP 500 считается доставкой | `test_http_transport.py::test_status_classification[500-http_5xx]`; `test_http_transport_local.py::test_error_statuses_are_classified[500-http_5xx]`; `test_send_webhook.py::test_non_2xx_schedules_a_delayed_retry[500-http_5xx]` и ещё 5 тестов `test_send_webhook.py` |
+| `fourth-attempt` | `domain/retry.py:21`: `attempt >= MAX_ATTEMPTS` → `attempt > MAX_ATTEMPTS`, у этапа появляется четвёртая попытка | `test_retry.py::test_stage_schedule_is_2_then_4_then_dlq`; `test_transitions.py::test_transient_errors_schedule_2_and_4_seconds_then_dead`, `::test_delivery_retries_then_dead_letter`; `test_process_payment.py::test_three_technical_errors_exhaust_the_stage`; `test_send_webhook.py::test_three_failures_end_in_one_dead_letter`; `property/test_worker_props.py::test_attempts_never_exceed_the_budget`; ещё 8 unit- и property-тестов |
+| `basic-return-ignored` | `adapters/rabbit.py:505`: `PublishError` от `basic.return` проглатывается, публикация считается успешной | только `test_rabbit.py::test_every_other_outcome_is_a_failure[outcome0-amqp_returned]` |
+
+`http_transport.py` и `rabbit.py` не входят в критический набор, но эти мутанты по §9.4 обязательны и проверяются так же.
+
+**Последний полный прогон** (`qa mutation`, 2572 мутанта): score 93,58% (2407 убито), 131 выжил, 34 по тайм-ауту (бесконечный цикл или ожидание, которое тест не дождался; по §9.5 в числитель не входят), все пять именованных мутантов убиты. Больше всего выживших в `adapters/urlpolicy.py` (46) и `domain/jsonparse.py` (26). На загруженной машине прогон занял около 50 минут, `mutmut-run` из них около 48.

@@ -1138,3 +1138,280 @@ async def test_logs_use_only_allowed_fields_and_never_the_body(
         assert task.envelope.model_dump()["event_id"] not in output
     assert "hunter2" not in output
     assert "amqp://" not in output
+
+
+# --- exact lifecycle entries (§7.3: an operator searches by action and state) -------------
+
+
+def logged(caplog: pytest.LogCaptureFixture, *actions: str) -> list[tuple[str, str, Any, bool]]:
+    """``(action, level, fields, with traceback)`` of the publisher's entries for ``actions``."""
+    return [
+        (rec.msg, rec.levelname, getattr(rec, "fields", {}), bool(rec.exc_info))
+        for rec in caplog.records
+        if rec.name == LOGGER and rec.msg in actions
+    ]
+
+
+LIFECYCLE = ("publisher.started", "publisher.stopped", "publisher.crashed")
+STARTED = ("publisher.started", "INFO", {"component": "publisher", "state": "running"}, False)
+STOPPED = ("publisher.stopped", "INFO", {"component": "publisher", "state": "stopped"}, False)
+
+
+async def test_start_and_stop_are_logged_exactly(caplog: pytest.LogCaptureFixture) -> None:
+    r = rig()
+    r.wakeup.on_wait = lambda _n: r.publisher.request_stop()
+    await r.publisher.run()
+    assert logged(caplog, *LIFECYCLE) == [STARTED, STOPPED]
+
+
+async def test_crash_is_logged_exactly_between_start_and_stop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r = rig(claims=[ZeroDivisionError()])
+    with pytest.raises(ZeroDivisionError):
+        await r.publisher.run()
+    crashed = ("publisher.crashed", "ERROR", {"component": "publisher"}, True)
+    assert logged(caplog, *LIFECYCLE) == [STARTED, crashed, STOPPED]
+
+
+async def test_stop_timeout_is_logged_exactly(caplog: pytest.LogCaptureFixture) -> None:
+    r = rig(claims=[make_task()], results=[hang])
+    loop = asyncio.create_task(r.publisher.run())
+    await r.broker.started.wait()
+    async with asyncio.timeout(1):
+        await r.publisher.stop(grace_seconds=0.01)
+    assert loop.cancelled()
+    assert logged(caplog, "publisher.stop_timeout") == [
+        (
+            "publisher.stop_timeout",
+            "WARNING",
+            {"component": "publisher", "state": "cancelled"},
+            False,
+        )
+    ]
+
+
+async def test_heartbeat_failure_is_logged_exactly(caplog: pytest.LogCaptureFixture) -> None:
+    def broken() -> None:
+        raise OSError("read-only file system")
+
+    r = rig(heartbeat=broken)
+    r.wakeup.on_wait = lambda _n: r.publisher.request_stop()
+    await r.publisher.run()
+    entry = ("publisher.heartbeat_failed", "ERROR", {"component": "publisher"}, True)
+    # Once in the first drain and once after the wake-up.
+    assert logged(caplog, "publisher.heartbeat_failed") == [entry, entry]
+
+
+async def test_successful_heal_is_logged_once_and_ends_the_suspicion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    returned = PublishFailed(PublishErrorCode.RETURNED)
+    r = rig(claims=[make_task() for _ in range(3)], results=[returned])
+    assert await r.publisher.step() is Outcome.FAILED
+    assert await r.publisher.step() is Outcome.PUBLISHED
+    r.clock.now += TOPOLOGY_HEAL_INTERVAL_SECONDS
+    assert await r.publisher.step() is Outcome.PUBLISHED
+    assert r.healer.calls == 1
+    assert logged(caplog, "publisher.topology_declared") == [
+        ("publisher.topology_declared", "INFO", {"component": "topology"}, False)
+    ]
+
+
+async def test_release_failure_on_cancellation_is_logged_exactly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = make_task()
+    r = rig(claims=[task], results=[hang])
+    r.store.release_result = OSError("gone")
+    loop = asyncio.create_task(r.publisher.run())
+    await r.broker.started.wait()
+    async with asyncio.timeout(1):
+        await r.publisher.stop(grace_seconds=0.01)
+    assert loop.cancelled()
+    assert logged(caplog, "publisher.release_failed") == [
+        (
+            "publisher.release_failed",
+            "WARNING",
+            {"message_id": task.outbox_id, "error_code": "OSError"},
+            False,
+        )
+    ]
+
+
+# --- exact row entries --------------------------------------------------------------------
+
+
+def ids_of(task: ClaimedTask) -> dict[str, Any]:
+    """§7.3: the correlation fields every row event carries."""
+    return {
+        "message_id": task.outbox_id,
+        "payment_id": task.payment_id,
+        "request_id": task.request_id,
+        "kind": task.kind.value,
+        "attempt": task.attempt,
+        "publish_attempts": task.lease.publish_attempts,
+    }
+
+
+async def test_unroutable_kind_names_the_row(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def no_route(kind: TaskKind) -> Route:
+        raise KeyError(kind)
+
+    monkeypatch.setattr(publisher_module, "route_for", no_route)
+    task = make_task(publish_attempts=2)
+    r = rig(claims=[task])
+    await r.publisher.step()
+    assert logged(caplog, "publisher.unroutable_kind") == [
+        ("publisher.unroutable_kind", "ERROR", ids_of(task), False)
+    ]
+
+
+async def test_invalid_task_names_the_row(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def oversize(*_args: object) -> aio_pika.Message:
+        raise ValueError("envelope exceeds the message size limit")
+
+    monkeypatch.setattr(publisher_module, "task_message", oversize)
+    task = make_task()
+    r = rig(claims=[task])
+    await r.publisher.step()
+    assert logged(caplog, "publisher.invalid_task") == [
+        ("publisher.invalid_task", "ERROR", ids_of(task), False)
+    ]
+
+
+async def test_transport_cancellation_is_logged_with_the_row(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = make_task()
+    r = rig(claims=[task], results=[asyncio.CancelledError()])
+    await r.publisher.step()
+    assert logged(caplog, "publisher.publish_error") == [
+        (
+            "publisher.publish_error",
+            "WARNING",
+            ids_of(task) | {"error_code": "CancelledError"},
+            False,
+        )
+    ]
+
+
+async def test_unexpected_publish_error_is_logged_with_the_row_and_frames(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = make_task()
+    r = rig(claims=[task], results=[RuntimeError("boom")])
+    await r.publisher.step()
+    assert logged(caplog, "publisher.publish_error") == [
+        ("publisher.publish_error", "ERROR", ids_of(task), True)
+    ]
+
+
+async def test_lost_leases_are_logged_with_the_row(caplog: pytest.LogCaptureFixture) -> None:
+    first, second = make_task(), make_task()
+    r = rig(claims=[first, second], results=[None, PublishFailed(PublishErrorCode.NACKED)])
+    r.store.mark_results = [False]
+    r.store.failure_results = [None]
+    assert await r.publisher.step() is Outcome.LEASE_LOST
+    assert await r.publisher.step() is Outcome.LEASE_LOST
+    assert logged(caplog, "publisher.lease_lost") == [
+        ("publisher.lease_lost", "WARNING", ids_of(first) | {"reason": "mark_published"}, False),
+        ("publisher.lease_lost", "WARNING", ids_of(second) | {"reason": "record_failure"}, False),
+    ]
+
+
+async def test_storage_lost_while_marking_is_logged_exactly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r = rig(claims=[make_task()], backoff=0.01)
+    r.store.mark_results = [storage_error()]
+    assert await r.publisher.step() is Outcome.STORAGE_DOWN
+    assert r.backoffs == [1]
+    assert logged(caplog, "publisher.storage_unavailable") == [
+        (
+            "publisher.storage_unavailable",
+            "WARNING",
+            {
+                "component": "publisher",
+                "error_code": "db_connection",
+                "reason": "mark_published",
+                "count": 1,
+                "delay_seconds": 0.01,
+            },
+            False,
+        )
+    ]
+
+
+async def test_released_row_is_logged_exactly(caplog: pytest.LogCaptureFixture) -> None:
+    task = make_task(publish_attempts=3)
+    r = rig(claims=[task], results=[hang])
+    loop = asyncio.create_task(r.publisher.run())
+    await r.broker.started.wait()
+    async with asyncio.timeout(1):
+        await r.publisher.stop(grace_seconds=0.01)
+    assert loop.cancelled()
+    assert logged(caplog, "publisher.released") == [
+        (
+            "publisher.released",
+            "INFO",
+            {"message_id": task.outbox_id, "publish_attempts": 3, "state": "released"},
+            False,
+        )
+    ]
+
+
+async def test_publish_duration_is_logged_in_milliseconds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = make_task()
+    r = rig(claims=[task])
+
+    async def slow_confirm() -> None:
+        r.clock.now += 0.0123456
+
+    r.broker.results = [slow_confirm]
+    assert await r.publisher.step() is Outcome.PUBLISHED
+    assert logged(caplog, "publisher.published") == [
+        ("publisher.published", "INFO", ids_of(task) | {"duration_ms": 12.346}, False)
+    ]
+
+
+async def test_confirm_slower_than_the_timeout_is_still_within_the_grace() -> None:
+    """The own deadline is ``publish_timeout`` plus a grace for the adapter's own timeout."""
+
+    async def slow_confirm() -> None:
+        await asyncio.sleep(0.1)
+
+    task = make_task()
+    r = rig(claims=[task], results=[slow_confirm], timeout=0.05)
+    assert await r.publisher.step() is Outcome.PUBLISHED
+    assert r.store.published == [task.lease]
+
+
+def test_invalid_settings_are_refused_with_exact_messages() -> None:
+    with pytest.raises(ValueError, match=r"^failures starts at 1$"):
+        storage_backoff_seconds(0)
+    with pytest.raises(ValueError, match=r"^publish_timeout must be positive$"):
+        rig(timeout=0)
+    store = FakeStore()
+    with pytest.raises(
+        ValueError, match=r"^the store's lease_seconds must be >= publish_timeout \+ 10$"
+    ):
+        Publisher(store, FakeBroker(), FakeWakeup(), publish_timeout=store.lease_seconds)
+
+
+async def test_second_run_is_refused_with_an_exact_message() -> None:
+    r = rig()
+    started = asyncio.Event()
+    r.wakeup.on_wait = lambda _n: started.set()
+    loop = asyncio.create_task(r.publisher.run())
+    await started.wait()
+    with pytest.raises(RuntimeError, match=r"^the publisher is already running$"):
+        await r.publisher.run()
+    await r.publisher.stop(grace_seconds=1)
+    await loop

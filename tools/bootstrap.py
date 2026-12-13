@@ -13,7 +13,10 @@ trailing newline, one file per secret, mode 0600. Missing files are created; exi
 never rewritten, only validated (readers strip trailing whitespace, so a stray newline is fine).
 A new file appears under its name only once it is complete: it is written and flushed under a
 hidden temporary name and then hard-linked into place, so a run killed half-way leaves at most
-a stray ``.<name>.<random>.partial`` that nothing reads, never a truncated secret.
+a stray ``.<name>.<random>.partial`` that nothing reads, never a truncated secret; the next run
+removes such leftovers of its profile's secrets first. Where the filesystem has no hard links,
+the file is written in place: a run killed then leaves a truncated file that the next run
+refuses as malformed.
 The run fails when a file is malformed or open to group/others, when the directory is writable
 by group/others, or when two secrets are equal: in particular the API key and
 the webhook signing key, which no runtime container can compare (§8.2). Values never reach the
@@ -65,8 +68,10 @@ _HEX_RE: Final = re.compile(rb"[0-9a-fA-F]{64}")
 _GROUP_OTHER: Final = 0o077
 _GROUP_OTHER_WRITE: Final = stat.S_IWGRP | stat.S_IWOTH
 _PARTIAL_SUFFIX: Final = ".partial"
+# What _create names its temporary file: a dot, the secret's name, 16 hex characters.
+_PARTIAL_RE: Final = re.compile(r"\.(?P<name>[a-z_]+)\.[0-9a-f]{16}" + re.escape(_PARTIAL_SUFFIX))
 # A filesystem without hard links (some bind mounts of desktop Docker) answers with these.
-_NO_HARD_LINKS: Final = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+_NO_HARD_LINKS: Final = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
 _NEW_FILE: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -239,6 +244,30 @@ def _create(path: Path, value: str) -> None:
         partial.unlink(missing_ok=True)
 
 
+def _remove_partials(directory: Path, names: Sequence[str]) -> None:
+    """Remove the temporary files a killed run left behind, for the secrets of ``names`` only.
+
+    Each holds a full or partial secret value (mode 0600) that nothing will ever read. The
+    entry is unlinked, never followed; anything but a file or a symlink under such a name (a
+    directory, say) was not made by this script and stays. A run started at the same moment in
+    the same directory may lose its temporary file this way; it then fails and can simply be
+    run again.
+    """
+    wanted = set(names)
+    for entry in directory.iterdir():
+        match = _PARTIAL_RE.fullmatch(entry.name)
+        if match is not None and match["name"] in wanted and _file_or_link(entry):
+            entry.unlink(missing_ok=True)
+
+
+def _file_or_link(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:  # gone meanwhile
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
+
+
 def _fsync_directory(directory: Path) -> None:
     """Persist the new directory entries; some filesystems refuse fsync on a directory."""
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -252,11 +281,13 @@ def _fsync_directory(directory: Path) -> None:
 def bootstrap(directory: Path, names: Sequence[str]) -> list[Secret]:
     """Create the missing secrets in ``directory`` and verify the whole set.
 
-    Nothing is written unless every existing file is valid and the complete set, including
-    the freshly generated values, is pairwise distinct. After writing, the files are read
-    back and must hold exactly the expected keys.
+    Temporary files a killed run left behind are removed first. Nothing is written unless
+    every existing file is valid and the complete set, including the freshly generated
+    values, is pairwise distinct. After writing, the files are read back and must hold
+    exactly the expected keys.
     """
     _prepare_directory(directory)
+    _remove_partials(directory, names)
     existing = _load(directory, names)
     planned = {name: generate_secret() for name in names if name not in existing}
     expected = {

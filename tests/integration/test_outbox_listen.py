@@ -234,6 +234,9 @@ async def test_polling_publishes_while_listen_is_down_then_listen_returns(
             assert await terminate(admin, APPLICATION_NAME) == 1
             await until(lambda: not listener.connected, "the loss to be noticed")
             assert await listen_backends(admin) == 0
+            # A wake-up queued before the loss (a NOTIFY just before it, or the drain it
+            # started) must be recorded before the count, or it would land among the polls.
+            await until(lambda: publisher.idle, "the publisher to settle")
             woken_before = len(publisher.reasons)
 
             # Rows written without anyone listening (and without NOTIFY at all).

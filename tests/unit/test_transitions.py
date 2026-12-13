@@ -80,13 +80,13 @@ def test_transient_errors_schedule_2_and_4_seconds_then_dead() -> None:
 @pytest.mark.case("ST-01")
 @pytest.mark.parametrize("outcome", list(ProcessOutcome))
 def test_final_outcome_is_immutable(outcome: ProcessOutcome) -> None:
-    with pytest.raises(InvalidTransition):
+    with pytest.raises(InvalidTransition, match=r"^payment outcome is immutable$"):
         decide_process(SUCCEEDED, 2, outcome)
 
 
 @pytest.mark.parametrize(("done", "attempt"), [(0, 2), (0, 0), (1, 1), (2, 4), (0, 4)])
 def test_process_attempt_must_be_next(done: int, attempt: int) -> None:
-    with pytest.raises(InvalidTransition):
+    with pytest.raises(InvalidTransition, match=r"^unexpected process attempt$"):
         decide_process(replace(PENDING, process_attempts=done), attempt, ProcessOutcome.SUCCEEDED)
 
 
@@ -136,17 +136,26 @@ def test_third_attempt_success_is_delivered() -> None:
     ],
 )
 def test_delivery_requires_active_schedule(state: PaymentState) -> None:
-    with pytest.raises(InvalidTransition):
+    reason = "delivery already finished" if state.is_final else "delivery before outcome"
+    with pytest.raises(InvalidTransition, match=f"^{reason}$"):
         decide_delivery(state, state.webhook_attempts + 1, None)
 
 
 @pytest.mark.parametrize("attempt", [0, 2, 4])
 def test_delivery_attempt_must_be_next(attempt: int) -> None:
-    with pytest.raises(InvalidTransition):
+    with pytest.raises(InvalidTransition, match=r"^unexpected delivery attempt$"):
         decide_delivery(SUCCEEDED, attempt, None)
 
 
 class TestClassify:
+    @pytest.mark.parametrize("status", [WebhookStatus.DELIVERED, WebhookStatus.DEAD_LETTER])
+    def test_delivery_of_a_finished_schedule_is_inconsistent(self, status: WebhookStatus) -> None:
+        state = replace(SUCCEEDED, webhook_status=status, webhook_attempts=1)
+        verdict = classify_task(
+            state, TaskKind.WEBHOOK_SEND, 2, handled=False, available_in_future=False
+        )
+        assert verdict is TaskVerdict.INCONSISTENT
+
     def test_handled_row_is_acked(self) -> None:
         verdict = classify_task(
             PENDING, TaskKind.PAYMENT_PROCESS, 1, handled=True, available_in_future=False
@@ -276,5 +285,5 @@ class TestValidateState:
         ],
     )
     def test_invalid(self, state: PaymentState) -> None:
-        with pytest.raises(InvalidTransition):
+        with pytest.raises(InvalidTransition, match=r"^state violates invariants$"):
             validate_state(state)

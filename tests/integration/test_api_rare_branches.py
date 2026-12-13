@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Final
 from uuid import UUID, uuid7
 
+import asyncpg
 import httpx
 import pytest
 
@@ -315,12 +316,52 @@ async def test_every_timestamp_column_is_timestamptz(admin: Any) -> None:
 # --- OPS-11 -------------------------------------------------------------------------------
 
 
+async def create_login_role(admin: Any, role: str, password: str) -> None:
+    """``CREATE ROLE ... LOGIN PASSWORD`` without the password reaching the server log.
+
+    A utility statement takes no bind parameters, so the value is a quoted literal in the
+    SQL text; as in tools/init-db.sh, the transaction keeps that text out of the log even
+    if the statement fails.
+    """
+    assert role.replace("_", "").isalnum(), role
+    literal = "'" + password.replace("'", "''") + "'"
+    async with admin.transaction():
+        await admin.execute("SET LOCAL log_statement = 'none'")
+        await admin.execute("SET LOCAL log_min_error_statement = 'panic'")
+        await admin.execute("SET LOCAL log_min_duration_statement = -1")
+        await admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD {literal}")
+
+
+async def test_a_failed_role_creation_keeps_the_password_out_of_the_log(
+    pg_server: pg.PgServer, admin: Any
+) -> None:
+    role = f"payments_api_patient_{secrets.token_hex(4)}"
+    password = secrets.token_hex(32)
+    await create_login_role(admin, role, password)
+    try:
+        with pytest.raises(asyncpg.DuplicateObjectError):
+            await create_login_role(admin, role, password)
+    finally:
+        await admin.execute(f"DROP ROLE {role}")
+    process = await asyncio.create_subprocess_exec(
+        "docker",
+        "logs",
+        pg_server.container,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,  # the server logs to stderr
+    )
+    out, _ = await process.communicate()
+    assert process.returncode == 0
+    server_log = out.decode(errors="replace")
+    assert f'role "{role}" already exists' in server_log  # the error itself is logged
+    assert password not in server_log
+
+
 @asynccontextmanager
 async def patient_api_role(pg_server: pg.PgServer, admin: Any) -> AsyncIterator[str]:
     """The API role's privileges and password with :data:`PATIENT_LOCK_TIMEOUT`."""
     role = f"payments_api_patient_{secrets.token_hex(4)}"
-    password = pg_server.passwords[pg.API_ROLE]
-    await admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    await create_login_role(admin, role, pg_server.passwords[pg.API_ROLE])
     try:
         settings = {**pg.ROLE_SETTINGS[pg.API_ROLE], "lock_timeout": PATIENT_LOCK_TIMEOUT}
         for name, value in settings.items():

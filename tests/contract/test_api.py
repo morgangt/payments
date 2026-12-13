@@ -26,6 +26,8 @@ from payments.domain.constants import (
 from tests.api_support import API_KEY, BODY, HEADERS, URL, build, client, is_uuid7, post
 
 pytestmark = pytest.mark.contract
+# Fixed, so that test IDs are the same in every process (mutmut selects tests by node ID).
+UNKNOWN_PAYMENT = "0193c4a0-0000-7000-8000-000000000001"
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 
 
@@ -191,7 +193,7 @@ async def test_unknown_and_malformed_uuid() -> None:
     ("method", "path"),
     [
         ("POST", URL),
-        ("GET", f"{URL}/{uuid7()}"),
+        ("GET", f"{URL}/{UNKNOWN_PAYMENT}"),
         ("GET", "/health/live"),
         ("GET", "/health/ready"),
         ("GET", "/nope"),
