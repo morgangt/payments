@@ -867,8 +867,8 @@ def secrets_dir(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
-        "DB_USER",
-        "DB_PASSWORD_SECRET",
+        "DIAG_DB_USER",
+        "DIAG_DB_PASSWORD_SECRET",
         "DB_HOST",
         "DB_PORT",
         "DB_NAME",
@@ -881,21 +881,39 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-def test_diag_settings_defaults_to_the_worker_role(secrets_dir: Path) -> None:
+def test_diag_settings_default_to_the_read_only_role(secrets_dir: Path) -> None:
     settings = DiagSettings(secrets_dir=secrets_dir)
-    assert (settings.db_user, settings.db_password_secret) == (
+    assert (settings.diag_db_user, settings.diag_db_password_secret) == (
+        "payments_diag",
+        "db_diag_password",
+    )
+    assert settings.load_db_password().get_secret_value() == "1" * 64
+    assert settings.load_amqp_password().get_secret_value() == "3" * 64
+
+
+def test_diag_settings_ignore_the_worker_role_of_the_container(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The consumer's own DB_USER and secret are the worker's: diagnostics never inherit them.
+    monkeypatch.setenv("DB_USER", "payments_worker")
+    monkeypatch.setenv("DB_PASSWORD_SECRET", "db_worker_password")
+    settings = DiagSettings(secrets_dir=secrets_dir)
+    assert settings.diag_db_user == "payments_diag"
+    assert settings.load_db_password().get_secret_value() == "1" * 64
+
+
+def test_diag_settings_from_their_own_variables(
+    secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A stack without the read-only role (compose.test.yaml) names the worker's explicitly.
+    monkeypatch.setenv("DIAG_DB_USER", "payments_worker")
+    monkeypatch.setenv("DIAG_DB_PASSWORD_SECRET", "db_worker_password")
+    settings = DiagSettings(secrets_dir=secrets_dir)
+    assert (settings.diag_db_user, settings.diag_db_password_secret) == (
         "payments_worker",
         "db_worker_password",
     )
     assert settings.load_db_password().get_secret_value() == PASSWORD
-    assert settings.load_amqp_password().get_secret_value() == "3" * 64
-
-
-def test_diag_settings_with_a_dedicated_role(secrets_dir: Path) -> None:
-    settings = DiagSettings(
-        secrets_dir=secrets_dir, db_user="payments_diag", db_password_secret="db_diag_password"
-    )
-    assert settings.load_db_password().get_secret_value() == "1" * 64
 
 
 @pytest.mark.parametrize(
@@ -910,28 +928,29 @@ def test_diag_settings_with_a_dedicated_role(secrets_dir: Path) -> None:
     ],
 )
 def test_diag_settings_refuse_another_roles_secret(user: str, secret: str) -> None:
-    with pytest.raises((ConfigError, ValidationError), match=f"DB_USER {user} goes with"):
-        DiagSettings(db_user=user, db_password_secret=secret)
+    with pytest.raises((ConfigError, ValidationError), match=f"DIAG_DB_USER {user} goes with"):
+        DiagSettings(diag_db_user=user, diag_db_password_secret=secret)
 
 
 @pytest.mark.parametrize("secret", sorted(DIAG_DB_PASSWORD_SECRETS))
 def test_diag_settings_pairing(secrets_dir: Path, secret: str) -> None:
     # every known role with its own secret; a role of an isolated database takes any of them
     user = next(role for role, paired in DIAG_ROLE_SECRETS.items() if paired == secret)
-    assert DiagSettings(db_user=user, db_password_secret=secret).db_user == user
-    assert DiagSettings(db_user="diag_it_1f2e", db_password_secret=secret).db_user == "diag_it_1f2e"
+    assert DiagSettings(diag_db_user=user, diag_db_password_secret=secret).diag_db_user == user
+    other = DiagSettings(diag_db_user="diag_it_1f2e", diag_db_password_secret=secret)
+    assert other.diag_db_user == "diag_it_1f2e"
 
 
 @pytest.mark.parametrize("secret", ["db_migrator_password", "db_admin_password", "api_key", "../x"])
 def test_diag_settings_refuse_other_secrets(secret: str) -> None:
-    with pytest.raises((ConfigError, ValidationError), match="DB_PASSWORD_SECRET"):
-        DiagSettings(db_password_secret=secret)
+    with pytest.raises((ConfigError, ValidationError), match="DIAG_DB_PASSWORD_SECRET"):
+        DiagSettings(diag_db_user="diag_it_1f2e", diag_db_password_secret=secret)
 
 
-@pytest.mark.parametrize("user", ["postgres", "migrator", "payments_test"])
+@pytest.mark.parametrize("user", ["postgres", "payments_admin", "migrator", "payments_test"])
 def test_diag_settings_refuse_owner_and_superuser(user: str) -> None:
-    with pytest.raises((ConfigError, ValidationError), match="DB_USER"):
-        DiagSettings(db_user=user)
+    with pytest.raises((ConfigError, ValidationError), match="DIAG_DB_USER must not be"):
+        DiagSettings(diag_db_user=user)
 
 
 def test_diag_settings_refuse_guest() -> None:
@@ -944,7 +963,7 @@ async def test_engine_is_read_only_bounded_and_quiet(secrets_dir: Path) -> None:
     engine = diag.diag_engine(settings, settings.load_db_password())
     try:
         assert (engine.url.username, engine.url.host, engine.url.port) == (
-            "payments_worker",
+            "payments_diag",
             "db.internal",
             6543,
         )
@@ -1348,7 +1367,7 @@ def test_cli_missing_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
     code, out, err = run("--no-broker")
     assert (code, out) == (diag.EXIT_UNAVAILABLE, "")
-    assert err.strip() == "diag: cannot read configuration: secret 'db_worker_password' is missing"
+    assert err.strip() == "diag: cannot read configuration: secret 'db_diag_password' is missing"
 
 
 def test_cli_missing_amqp_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1359,10 +1378,10 @@ def test_cli_missing_amqp_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_cli_invalid_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DB_PASSWORD_SECRET", "db_migrator_password")
+    monkeypatch.setenv("DIAG_DB_PASSWORD_SECRET", "db_migrator_password")
     code, _, err = run("--no-broker")
     assert code == diag.EXIT_UNAVAILABLE
-    assert "DB_PASSWORD_SECRET must be one of" in err
+    assert "DIAG_DB_PASSWORD_SECRET must be one of" in err
 
 
 def _free_port() -> int:
@@ -1379,6 +1398,7 @@ def test_cli_against_a_closed_port(secrets_dir: Path, monkeypatch: pytest.Monkey
     code, out, err = run("--no-broker")
     assert (code, out) == (diag.EXIT_UNAVAILABLE, "")
     assert err.startswith("diag: cannot read database: ")
+    assert "1" * 64 not in err  # db_diag_password, the default
     assert PASSWORD not in err
 
 

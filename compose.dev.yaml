@@ -4,8 +4,8 @@
 #   docker compose -f compose.yaml -f compose.dev.yaml run --rm qa unit
 #
 # - src/ (and tests/ for qa) are mounted read-only over the image copies, so a container
-#   restart picks up edits without a rebuild;
-# - the application containers get a writable root filesystem;
+#   restart picks up edits without a rebuild; migrate also gets migrations/;
+# - api, consumer and qa get a writable root filesystem (§8.5); migrate keeps a read-only one;
 # - PostgreSQL (127.0.0.1:5432) and the RabbitMQ management UI (127.0.0.1:15672) are
 #   published on loopback through the extra `dev-host` network: the `data` network is
 #   internal and cannot publish ports. AMQP itself stays unpublished. `dev-host` is not
@@ -28,7 +28,6 @@ services:
     networks: [data, dev-host]
 
   migrate:
-    read_only: false
     volumes:
       - ./src:/app/src:ro
       - ./migrations:/app/migrations:ro

@@ -166,22 +166,42 @@ def test_no_secret_value_in_any_environment(
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [
-        ("pgdata:/var/lib/postgresql/data", Mount("volume", "pgdata", False)),
-        ("./tools/a.conf:/etc/a.conf:ro", Mount("bind", "./tools/a.conf", True)),
-        ("./artifacts:/app/artifacts:rw,z", Mount("bind", "./artifacts", False)),
-        ("~/.ssh:/root/.ssh:ro", Mount("bind", "~/.ssh", True)),
-        ("${HOME}:/h", Mount("bind", "${HOME}", False)),
-        ("/:/host", Mount("bind", "/", False)),
-        ("/data", Mount("anonymous", "", False)),
-        ({"type": "volume", "target": "/x"}, Mount("anonymous", "", False)),
-        ({"type": "volume", "source": "v", "target": "/x"}, Mount("volume", "v", False)),
+        (
+            "pgdata:/var/lib/postgresql/data",
+            Mount("volume", "pgdata", False, "/var/lib/postgresql/data"),
+        ),
+        ("./tools/a.conf:/etc/a.conf:ro", Mount("bind", "./tools/a.conf", True, "/etc/a.conf")),
+        (
+            "./artifacts:/app/artifacts:rw,z",
+            Mount("bind", "./artifacts", False, "/app/artifacts"),
+        ),
+        ("~/.ssh:/root/.ssh:ro", Mount("bind", "~/.ssh", True, "/root/.ssh")),
+        ("${HOME}:/h", Mount("bind", "${HOME}", False, "/h")),
+        ("/:/host", Mount("bind", "/", False, "/host")),
+        ("./src:/run/secrets/:ro", Mount("bind", "./src", True, "/run/secrets")),
+        ("./src:/app//x/../src:ro", Mount("bind", "./src", True, "/app/src")),
+        ("/data", Mount("anonymous", "", False, "/data")),
+        ({"type": "volume", "target": "/x"}, Mount("anonymous", "", False, "/x")),
+        ({"type": "volume", "source": "v", "target": "/x"}, Mount("volume", "v", False, "/x")),
         (
             {"type": "bind", "source": "/srv/p/tools/x", "target": "/x", "read_only": True},
-            Mount("bind", "/srv/p/tools/x", True),
+            Mount("bind", "/srv/p/tools/x", True, "/x"),
         ),
-        ({"type": "tmpfs", "target": "/x"}, Mount("tmpfs", "", False)),
-        ({"type": "npipe", "source": "x", "target": "/x"}, Mount("other", "x", False)),
-        ({"type": "image", "source": "busybox", "target": "/x"}, Mount("other", "busybox", False)),
+        ({"type": "bind", "source": "./src"}, Mount("bind", "./src", False, "")),
+        (
+            {"type": "bind", "source": "./src", "target": "/app/src", "read_only": "false"},
+            Mount("bind", "./src", False, "/app/src"),  # a string is not read-only
+        ),
+        (
+            {"type": "bind", "source": "./src", "target": "/app/src", "read_only": "true"},
+            Mount("bind", "./src", False, "/app/src"),
+        ),
+        ({"type": "tmpfs", "target": "/x"}, Mount("tmpfs", "", False, "/x")),
+        ({"type": "npipe", "source": "x", "target": "/x"}, Mount("other", "x", False, "/x")),
+        (
+            {"type": "image", "source": "busybox", "target": "/x"},
+            Mount("other", "busybox", False, "/x"),
+        ),
     ],
 )
 def test_mounts_reads_short_and_long_syntax(entry: str | dict[str, Any], expected: Mount) -> None:
@@ -313,6 +333,34 @@ def _writable_tools_bind(model: dict[str, Any]) -> None:
 
 
 LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
+    "database volume over the binaries": (
+        lambda model: _svc(model, "postgres").update(
+            volumes=[
+                "pgdata:/usr/local/bin" if str(v).startswith("pgdata:") else v
+                for v in _svc(model, "postgres")["volumes"]
+            ]
+        ),
+        "postgres: volume pgdata must go to /var/lib/postgresql/data, got '/usr/local/bin'",
+    ),
+    "mock volume over the code (long syntax)": (
+        _set(
+            "webhook-mock", "volumes", [{"type": "volume", "source": "mock-data", "target": "/app"}]
+        ),
+        "webhook-mock: volume mock-data must go to /data, got '/app'",
+    ),
+    "string read_only on a writable bind": (
+        lambda model: _svc(model, "api-proxy").update(
+            volumes=[
+                {
+                    "type": "bind",
+                    "source": "./tools/nginx-api-proxy.conf",
+                    "target": "/etc/payments/nginx.conf",
+                    "read_only": "yes",
+                }
+            ]
+        ),
+        "api-proxy: bind mount of tools/nginx-api-proxy.conf must be read-only",
+    ),
     "postgres port": (_set("postgres", "ports", ["127.0.0.1:5432:5432"]), "postgres: must not"),
     "proxy on all interfaces": (
         _set("api-proxy", "ports", ["8000:8000"]),
@@ -447,6 +495,14 @@ LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         "api: bind mount of './tools/pg_hba.conf'",
     ),
     "writable tools bind": (_writable_tools_bind, "postgres: bind mount of tools/init-db.sh must"),
+    "hba file over the init script": (
+        _set("postgres", "volumes", ["./tools/pg_hba.conf:/docker-entrypoint-initdb.d/x.sh:ro"]),
+        "postgres: bind mount of tools/pg_hba.conf must go to /etc/postgresql/pg_hba.conf",
+    ),
+    "artifacts over the secrets": (
+        _set("qa", "volumes", ["./artifacts:/run/secrets"]),
+        "qa: bind mount of artifacts must go to /app/artifacts, got '/run/secrets'",
+    ),
     "foreign volume": (_add_volume("api", "pgdata:/pg"), "api: volume 'pgdata' is not allowed"),
     "volume over a host path": (
         lambda model: model["volumes"].update(
@@ -758,6 +814,22 @@ DEV_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         _set("api", "volumes", ["./src:/app/src"]),
         "api: bind mount of src must be read-only",
     ),
+    "src over the secrets": (
+        _set("api", "volumes", ["./src:/run/secrets:ro"]),
+        "api: bind mount of src must go to /app/src, got '/run/secrets'",
+    ),
+    "tests over the code": (
+        _set("qa", "volumes", ["./artifacts:/app/artifacts", "./tests:/app/src:ro"]),
+        "qa: bind mount of tests must go to /app/tests, got '/app/src'",
+    ),
+    "migrations over the entrypoint": (
+        _set("migrate", "volumes", ["./migrations:/usr/local/bin:ro"]),
+        "migrate: bind mount of migrations must go to /app/migrations",
+    ),
+    "writable migrate root": (
+        _set("migrate", "read_only", False),
+        "migrate: root filesystem must be read-only",
+    ),
     "consumer gets the tests": (
         _set("consumer", "volumes", ["./src:/app/src:ro", "./tests:/app/tests:ro"]),
         "consumer: bind mount of './tests' is not allowed",
@@ -822,6 +894,10 @@ BOOTSTRAP_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "secret": (_set("bootstrap", "secrets", ["api_key"]), "bootstrap: must not set secrets"),
     "port": (_set("bootstrap-test", "ports", ["8000"]), "bootstrap-test: must not set ports"),
     "extra service": (_extra_bootstrap_service, "unexpected services"),
+    "secrets elsewhere": (
+        _set("bootstrap", "volumes", [{"type": "bind", "source": "./.secrets", "target": "/srv"}]),
+        "bootstrap: the only mount must be the bind of ./.secrets at /secrets",
+    ),
     "privileged": (_set("bootstrap", "privileged", True), "bootstrap: must not set privileged"),
     "host pid": (_set("bootstrap", "pid", "host"), "bootstrap: must not set pid"),
     "devices": (_set("bootstrap-test", "devices", ["/dev/mem"]), "must not set devices"),

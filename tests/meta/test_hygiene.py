@@ -15,6 +15,7 @@ import ast
 import io
 import os
 import re
+import shlex
 import tokenize
 import tomllib
 from collections.abc import Mapping
@@ -249,6 +250,91 @@ def test_this_run_collects_with_the_checked_configuration(pytestconfig: pytest.C
     assert not pytestconfig.getoption("ignore_glob")
     assert not pytestconfig.getoption("deselect")
     assert not pytestconfig.getoption("continue_on_collection_errors")
+
+
+# Options that run a subset of the collected tests; from PYTEST_ADDOPTS nobody sees them.
+_SELECTING_LONG: Final = (
+    "--deselect",
+    "--ignore",
+    "--ignore-glob",
+    "--lf",
+    "--last-failed",
+    "--ff",
+    "--failed-first",
+    "--sw",
+    "--stepwise",
+    "--sw-skip",
+    "--stepwise-skip",
+)
+_SELECTING_SHORT: Final = frozenset("km")
+_VALUE_SHORT: Final = frozenset("kmpcorW")  # the rest of the cluster is the option's value
+
+
+def selecting_options(addopts: str) -> list[str]:
+    """Options in a PYTEST_ADDOPTS value that narrow which tests run.
+
+    ``-k``/``-m`` also inside a cluster (``-xk expr``, ``-mfast``) but not as the value of
+    another short option (``-p mod``); long options also as ``--opt=value``.
+    """
+    found: list[str] = []
+    for token in shlex.split(addopts):
+        if token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if name in _SELECTING_LONG:
+                found.append(name)
+        elif token.startswith("-"):
+            for letter in token[1:]:
+                if letter in _SELECTING_SHORT:
+                    found.append(f"-{letter}")
+                if letter in _VALUE_SHORT:
+                    break
+    return found
+
+
+@pytest.mark.parametrize(
+    ("addopts", "expected"),
+    [
+        ("", []),
+        ("-x -q --tb=short -p no:randomly", []),
+        ("-k 'not slow'", ["-k"]),
+        ("-xk smoke", ["-k"]),
+        ("-mfast", ["-m"]),
+        ("-m unit --deselect tests/a.py::t", ["-m", "--deselect"]),
+        ("--lf", ["--lf"]),
+        ("--last-failed --sw", ["--last-failed", "--sw"]),
+        (
+            "--stepwise-skip --ignore=tests/unit --ignore-glob='*x*'",
+            [
+                "--stepwise-skip",
+                "--ignore",
+                "--ignore-glob",
+            ],
+        ),
+        ("-p kafka -o markers=x", []),
+        ("--keep-duplicates --last-failed-no-failures none", []),
+    ],
+)
+def test_selecting_options(addopts: str, expected: list[str]) -> None:
+    assert selecting_options(addopts) == expected
+
+
+def test_this_run_is_not_narrowed_behind_the_scenes(pytestconfig: pytest.Config) -> None:
+    """Selections from PYTEST_ADDOPTS are invisible in the command; --lf/--sw do nothing here.
+
+    qa drops PYTEST_ADDOPTS from every step it runs; this catches a local run that would
+    otherwise look complete (when this test is among the selected ones at all). ``--lf``,
+    ``--ff`` and ``--sw`` need the cache, which pyproject.toml turns off (``-p
+    no:cacheprovider``), so they cannot narrow a run wherever they come from.
+
+    Limits: a test cannot catch what keeps it from running. ``-k``/``--deselect`` that drop
+    this test, ``--co``/``--collect-only``, ``--setup-plan``/``--setup-only`` (no test body
+    runs) and ``-x``/``--maxfail`` (stops before it) pass unnoticed here. Against those from
+    the environment, qa drops PYTEST_ADDOPTS; on the command line they are in plain sight.
+    """
+    assert selecting_options(os.environ.get("PYTEST_ADDOPTS", "")) == []
+    assert not pytestconfig.pluginmanager.has_plugin("cacheprovider")
+    assert pytestconfig.pluginmanager.is_blocked("stepwise")
+    assert getattr(pytestconfig, "cache", None) is None
 
 
 def test_coverage_measures_everything() -> None:

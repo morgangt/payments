@@ -19,7 +19,9 @@ Steps, each reported on its own line with ``ok``/``FAIL`` and its duration:
 8. ``mock``     — ``GET /internal/events/{event_id}`` on the webhook mock: the event was
    recorded for this payment with exactly one local effect.
 
-Steps 6 and 7 share one deadline (``--timeout``, 60 s by default, §8.3). Every API response
+Steps 6 and 7 share one deadline (``--timeout``, 60 s by default, §8.3), which bounds their
+requests too: a GET still running at the deadline is cut there, not at ``--request-timeout``,
+so the two steps never take longer than ``--timeout`` in all. Every API response
 must carry a UUID ``X-Request-ID`` and ``Cache-Control: no-store`` (§3). The first failure stops
 the run. The exit code is 0 only when every step passed, 1 when a step failed, 2 on bad usage.
 
@@ -75,6 +77,10 @@ type Json = dict[str, Any]
 
 class StepFailed(Exception):
     """A check did not hold. The message is printed: it never contains secrets or bodies."""
+
+
+class RequestTimedOut(StepFailed):
+    """A whole request, body included, did not finish within its bound."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,21 +217,24 @@ class Smoke:
             "webhook_url": self.config.webhook_url,
         }
 
-    async def _bounded(self, request: Awaitable[httpx.Response]) -> httpx.Response:
-        """One whole request, body included, within ``request_timeout``.
+    async def _bounded(
+        self, request: Awaitable[httpx.Response], limit: float | None = None
+    ) -> httpx.Response:
+        """One whole request, body included, within ``limit`` (``request_timeout`` by default).
 
         httpx applies its read timeout to each read, so a server that sends a byte now and
         then would keep the request going far longer than that.
         """
-        limit = self.config.request_timeout
+        if limit is None:
+            limit = self.config.request_timeout
         try:
             async with asyncio.timeout(limit):
                 return await request
         except TimeoutError:
-            raise StepFailed(f"request took longer than {limit:g} s") from None
+            raise RequestTimedOut(f"request took longer than {limit:g} s") from None
 
-    async def _api_get(self, path: str) -> httpx.Response:
-        response = await self._bounded(self.api.get(path))
+    async def _api_get(self, path: str, limit: float | None = None) -> httpx.Response:
+        response = await self._bounded(self.api.get(path), limit)
         _check_api_headers(response)
         return response
 
@@ -288,23 +297,37 @@ class Smoke:
         return "idempotency_conflict"
 
     async def _poll(self, done: Callable[[Json], bool], waiting_for: str) -> Json:
-        """GET the payment until ``done`` holds or the shared deadline passes."""
+        """GET the payment until ``done`` holds or the shared deadline passes.
+
+        Each GET gets at most the time left until the deadline.
+        """
         path = f"{PAYMENTS_PATH}/{self.payment.payment_id}"
+        seen: Json | None = None
         while True:
-            response = await self._api_get(path)
-            _expect_status(response, 200)
-            data = _json_object(response)
-            _field(data, "payment_id", self.payment.payment_id)
-            if done(data):
-                return data
             remaining = self.payment.deadline - self.clock()
             if remaining <= 0:
-                raise StepFailed(
-                    f"no {waiting_for} within {self.config.timeout:g} s; "
-                    f"status {_show(data.get('status'))}, "
-                    f"webhook {_show(_webhook(data).get('status'))}"
-                )
+                raise self._too_late(waiting_for, _seen(seen))
+            limit = min(self.config.request_timeout, remaining)
+            try:
+                response = await self._api_get(path, limit)
+            except RequestTimedOut:
+                if limit < self.config.request_timeout:
+                    raise self._too_late(
+                        waiting_for, "the request was cut at the deadline"
+                    ) from None
+                raise
+            _expect_status(response, 200)
+            seen = _json_object(response)
+            _field(seen, "payment_id", self.payment.payment_id)
+            if done(seen):
+                return seen
+            remaining = self.payment.deadline - self.clock()
+            if remaining <= 0:
+                raise self._too_late(waiting_for, _seen(seen))
             await self.sleep(min(self.config.poll_interval, remaining))
+
+    def _too_late(self, waiting_for: str, detail: str) -> StepFailed:
+        return StepFailed(f"no {waiting_for} within {self.config.timeout:g} s; {detail}")
 
     async def final(self) -> str:
         data = await self._poll(lambda d: d.get("status") in FINAL_STATUSES, "final status")
@@ -347,6 +370,13 @@ class Smoke:
         _field(data, "status", self.payment.status)
         _field(data, "effects", 1)
         return f"event recorded once, calls {data.get('calls')}"
+
+
+def _seen(data: Json | None) -> str:
+    """What the last answer showed, for the failure message."""
+    if data is None:
+        return "no time left for a request"
+    return f"status {_show(data.get('status'))}, webhook {_show(_webhook(data).get('status'))}"
 
 
 def _webhook(data: Mapping[str, Any]) -> Mapping[str, Any]:
