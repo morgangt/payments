@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from dataclasses import dataclass
 from typing import Any, Final
@@ -28,7 +27,6 @@ from payments.domain.timefmt import format_timestamp
 from payments.observability import get_logger, request_id_var
 
 PAYMENTS_PATH: Final = "/api/v1/payments"
-READY_TIMEOUT_SECONDS: Final = 1.0
 _UUID_RE: Final = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -139,10 +137,10 @@ async def health_live() -> dict[str, Any]:
     summary="БД доступна, ревизия схемы ожидаемая",
 )
 async def health_ready(request: Request) -> dict[str, Any]:
+    # The repository bounds the check (1 s, spec §3.5); a second timer here would only race it.
     try:
-        async with asyncio.timeout(READY_TIMEOUT_SECONDS):
-            ready = await _deps(request).repo.ready()
-    except TimeoutError, StorageUnavailable:
+        ready = await _deps(request).repo.ready()
+    except StorageUnavailable:
         ready = False
     if not ready:
         log.warning("health.not_ready")
