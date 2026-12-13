@@ -306,12 +306,12 @@ def test_broker_url_has_no_credentials() -> None:
 
 
 def _announced_name(url: object, client_properties: dict[str, Any] | None = None) -> object:
-    """The ``connection_name`` aiormq sends in Connection.StartOk for these arguments."""
+    """The ``connection_name`` aiormq sends in Connection.StartOk; needs a running loop."""
     connection = aiormq.Connection(URL(str(url)), client_properties=client_properties)
     return connection._client_properties(**(client_properties or {})).get("connection_name")
 
 
-def test_broker_connection_is_named_and_bounded() -> None:
+async def test_broker_connection_is_named_and_bounded() -> None:
     settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
     broker: Any = rabbit.create_broker(settings, SecretStr("e" * 64), connect_timeout=3.5)
     connection = broker._connection_kwargs
