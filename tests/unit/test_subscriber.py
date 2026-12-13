@@ -545,6 +545,27 @@ async def test_storage_retries_of_one_message_signal_the_operator(
     assert rig.events.count("release") == rounds
 
 
+async def test_retry_bookkeeping_failure_never_counts_toward_quarantine(
+    rig: Rig, stream: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A RETRY is never quarantined (MQ-08), not even when counting it breaks.
+    def broken_record(_key: str) -> int:
+        raise RuntimeError("counter bug")
+
+    monkeypatch.setattr(rig.subscriber._retries, "record", broken_record)
+    rig.handler = scripted(TaskOutcome.retry(uuid7()))
+    rounds = QUARANTINE_THRESHOLD + 1
+    async with rig.supervised():
+        for _ in range(rounds):
+            await rig.deliver(raw(b"body"))
+            await rig.resumed()
+    assert rig.quarantine.attempts == 0
+    assert len(rig.counter) == 0
+    assert rig.events.count("release") == rounds
+    assert actions(stream).count("subscriber.retry_uncounted") == rounds
+    assert "subscriber.dispatch_failed" not in actions(stream)
+
+
 async def test_ack_ends_a_retry_streak(rig: Rig, stream: io.StringIO) -> None:
     message_id = uuid7()
     retry = TaskOutcome.retry(message_id)

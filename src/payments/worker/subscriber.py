@@ -313,16 +313,21 @@ class Subscriber:
         await self._poison_rule(settlement, outcome, digest, count)
 
     def _retry(self, settlement: Settlement, outcome: TaskOutcome, digest: str) -> None:
-        count = self._retries.record(_counter_key(outcome, digest))
-        if count >= self._threshold:
-            # The probe passed, yet this message keeps failing on storage: an operator signal.
-            log.error(
-                "subscriber.retry_stuck",
-                message_id=_log_id(outcome, digest),
-                count=count,
-                reason=outcome.reason,
-            )
+        # The pause comes first: a fault in the bookkeeping below must not send a RETRY
+        # down the handler-error path, where it would be counted toward quarantine (MQ-08).
         self._request_pause(settlement, _Pause(outcome.reason, probe=True))
+        try:
+            count = self._retries.record(_counter_key(outcome, digest))
+            if count >= self._threshold:
+                # The probe passed, yet this message keeps failing on storage: a signal.
+                log.error(
+                    "subscriber.retry_stuck",
+                    message_id=_log_id(outcome, digest),
+                    count=count,
+                    reason=outcome.reason,
+                )
+        except Exception:  # noqa: BLE001
+            log.error("subscriber.retry_uncounted", exc=True)  # noqa: TRY400
 
     async def _outcome(self, message: IncomingMessage, digest: str) -> TaskOutcome:
         try:
