@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+# The webhook mock is a separate top-level package (mock/webhook_mock), not part of payments.
+_MOCK_ROOT = str(Path(__file__).resolve().parent.parent / "mock")
+if _MOCK_ROOT not in sys.path:
+    sys.path.append(_MOCK_ROOT)
 
 _ARTIFACTS = Path(os.environ.get("ARTIFACTS_DIR", "artifacts"))
 os.environ.setdefault("HYPOTHESIS_STORAGE_DIRECTORY", str(_ARTIFACTS / "hypothesis"))
