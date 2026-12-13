@@ -214,9 +214,9 @@ def _add_secret(name: str, secret: str) -> Mutation:
     return mutate
 
 
-def _network(name: str, **changes: Any) -> Mutation:
+def _network(network: str, /, **changes: Any) -> Mutation:
     def mutate(model: dict[str, Any]) -> None:
-        model["networks"].setdefault(name, {}).update(changes)
+        model["networks"].setdefault(network, {}).update(changes)
 
     return mutate
 
@@ -249,6 +249,13 @@ def _drop_service(name: str) -> Mutation:
 def _drop_network(name: str) -> Mutation:
     def mutate(model: dict[str, Any]) -> None:
         del model["networks"][name]
+
+    return mutate
+
+
+def _top(kind: str, key: str, spec: Any) -> Mutation:
+    def mutate(model: dict[str, Any]) -> None:
+        model.setdefault(kind, {})[key] = spec
 
     return mutate
 
@@ -294,6 +301,57 @@ LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "edge missing": (_drop_network("edge"), "network edge: must exist"),
     "ingress open": (_network("ingress", internal=False), "network ingress: must be internal"),
     "mock port": (_set("webhook-mock", "ports", ["127.0.0.1:8080:8080"]), "webhook-mock"),
+    "ingress is an outside network": (
+        _network("ingress", external=True, name="bridge"),
+        "network ingress: external networks",
+    ),
+    "ingress renamed": (
+        _network("ingress", name="open-net"),
+        "network ingress: name must be unset",
+    ),
+    "network driver_opts": (
+        _network("data", driver_opts={"com.docker.network.bridge.enable_icc": "true"}),
+        "network data: external networks and driver_opts",
+    ),
+    "network driver": (_network("edge", driver="macvlan"), "network edge: driver must be bridge"),
+    "top-level configs": (
+        _top("configs", "sock", {"file": "/var/run/docker.sock"}),
+        "configs: not allowed",
+    ),
+    "service configs": (_set("api", "configs", ["sock"]), "api: must not set configs"),
+    "secret from home": (
+        _top("secrets", "api_key", {"file": "~/.ssh/id_ed25519"}),
+        "secret api_key: file must be ./.secrets/api_key",
+    ),
+    "secret from the test directory": (
+        _top("secrets", "api_key", {"file": "./.secrets-test/api_key"}),
+        "secret api_key: file must be ./.secrets/api_key",
+    ),
+    "secret from another file": (
+        _top("secrets", "api_key", {"file": "./.secrets/webhook_key"}),
+        "secret api_key: file must be",
+    ),
+    "secret from the environment": (
+        _top("secrets", "api_key", {"environment": "API_KEY"}),
+        "secret api_key: only a file",
+    ),
+    "external secret": (_top("secrets", "api_key", {"external": True}), "secret api_key: only"),
+    "secret renamed": (
+        _top("secrets", "api_key", {"file": "./.secrets/api_key", "name": "shared_api_key"}),
+        "secret api_key: name must be unset",
+    ),
+    "volume renamed": (_top("volumes", "pgdata", {"name": "other_pgdata"}), "volume pgdata: name"),
+    "env_file": (_set("api", "env_file", ["~/.aws/credentials"]), "api: must not set env_file"),
+    "sysctls": (_set("api", "sysctls", {"net.ipv4.ip_forward": 1}), "api: must not set sysctls"),
+    "external_links": (_set("api", "external_links", ["db"]), "api: must not set external_links"),
+    "build ssh": (
+        _set("migrate", "build", {"context": ".", "target": "runtime", "ssh": ["default"]}),
+        "migrate: build must not set ssh",
+    ),
+    "build network": (
+        _set("qa", "build", {"context": ".", "target": "qa", "network": "host"}),
+        "qa: build must not set network",
+    ),
     "root user": (_set("api", "user", "0:0"), "api: must run as"),
     "no user": (_drop("consumer", "user"), "consumer: must run as"),
     "writable root": (_set("migrate", "read_only", False), "migrate: root filesystem"),
@@ -430,6 +488,10 @@ def test_local_policy_catches(case: str, local: dict[str, Any]) -> None:
 TEST_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
     "egress present": (_network("egress", internal=True), "egress: must not exist"),
     "edge present": (_network("edge"), "network edge: must not exist"),
+    "local secrets": (
+        _top("secrets", "db_test_password", {"file": "./.secrets/db_test_password"}),
+        "secret db_test_password: file must be ./.secrets-test/db_test_password",
+    ),
     "forwarder": (
         lambda model: model["services"].update(api_proxy=copy.deepcopy(_svc(model, "api"))),
         "api_proxy: unexpected service",
@@ -528,6 +590,15 @@ BOOTSTRAP_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         "bootstrap-test: the only mount must be the bind of ./.secrets-test",
     ),
     "no mount": (_drop("bootstrap", "volumes"), "bootstrap: the only mount must be"),
+    "joins a network": (_set("bootstrap", "networks", ["default"]), "must not join networks"),
+    "service configs": (_set("bootstrap-test", "configs", ["k"]), "must not set configs"),
+    "top-level configs": (_top("configs", "k", {"file": "/etc/shadow"}), "configs: not allowed"),
+    "top-level network": (_top("networks", "open", {}), "bootstrap: no top-level networks"),
+    "top-level secrets": (
+        _top("secrets", "k", {"file": "./.secrets/api_key"}),
+        "bootstrap: no top-level secrets",
+    ),
+    "env_file": (_set("bootstrap", "env_file", [".env"]), "bootstrap: must not set env_file"),
 }
 
 
@@ -563,20 +634,54 @@ def test_main_checks_the_bootstrap_file(monkeypatch: pytest.MonkeyPatch) -> None
     assert compose_policy.main(["bootstrap"]) == 0
 
 
-def test_resolved_binds_are_checked_against_the_project_directory(local: dict[str, Any]) -> None:
-    root = "/srv/payments"
-    model = copy.deepcopy(local)
-    for service in model["services"].values():
+def _resolve(model: dict[str, Any], root: str, project: str) -> dict[str, Any]:
+    """What `docker compose config` makes of the raw file: absolute bind and secret sources,
+    project-scoped names of networks, volumes and secrets."""
+    resolved = copy.deepcopy(model)
+    resolved["name"] = project
+    for service in resolved["services"].values():
         service["volumes"] = [
             f"{root}/{v[2:]}" if isinstance(v, str) and v.startswith("./") else v
             for v in service.get("volumes", [])
         ]
+    for kind in ("networks", "volumes", "secrets"):
+        for key in resolved.get(kind) or {}:
+            spec = resolved[kind][key] or {}
+            spec["name"] = f"{project}_{key}"
+            if "file" in spec:
+                spec["file"] = f"{root}/{spec['file'][2:]}"
+            resolved[kind][key] = spec
+    return resolved
+
+
+def test_resolved_model_is_checked_against_the_project(local: dict[str, Any]) -> None:
+    root = "/srv/payments"
+    model = _resolve(local, root, "stackcheck")
     assert check_stack(model, "local", root) == []
     assert any("bind mount of '/srv/payments/tools" in p for p in check_stack(model, "local"))
     assert any("not allowed" in p for p in check_stack(model, "local", "/srv/other"))
     sneaky = copy.deepcopy(model)
     _svc(sneaky, "api")["volumes"] = [f"{root}/tools/../.secrets:/s:ro"]
     assert any("api: bind mount" in p for p in check_stack(sneaky, "local", root))
+
+
+@pytest.mark.parametrize(
+    ("kind", "key", "change", "expected"),
+    [
+        ("networks", "ingress", {"name": "bridge"}, "network ingress: name must be stackcheck_"),
+        ("networks", "edge", {"name": "payments_edge"}, "network edge: name must be stackcheck_"),
+        ("volumes", "pgdata", {"name": "payments_pgdata"}, "volume pgdata: name must be"),
+        ("secrets", "api_key", {"file": "/home/u/.ssh/id_rsa"}, "secret api_key: file must be"),
+        ("secrets", "api_key", {"file": "/srv/payments/.secrets/../x"}, "secret api_key: file"),
+    ],
+)
+def test_resolved_model_keeps_resources_inside_the_project(
+    kind: str, key: str, change: dict[str, Any], expected: str, local: dict[str, Any]
+) -> None:
+    model = _resolve(local, "/srv/payments", "stackcheck")
+    model[kind][key].update(change)
+    problems = check_stack(model, "local", "/srv/payments")
+    assert any(expected in problem for problem in problems), problems
 
 
 def test_main_takes_the_project_directory(monkeypatch: pytest.MonkeyPatch) -> None:

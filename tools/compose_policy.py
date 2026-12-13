@@ -39,6 +39,7 @@ BOOTSTRAP_DIRS: Final[Mapping[str, str]] = {
     "bootstrap-test": ".secrets-test",
 }
 PUBLISHER: Final = "api-proxy"
+SECRETS_DIRS: Final[Mapping[str, str]] = {"local": ".secrets", "test": ".secrets-test"}
 
 LONG_RUNNING: Final = frozenset(
     {"postgres", "rabbitmq", "api", "api-proxy", "consumer", "webhook-mock"}
@@ -150,7 +151,13 @@ _FORBIDDEN_KEYS: Final = (
     "userns_mode",
     "volumes_from",
     "runtime",
+    "configs",
+    "env_file",
+    "sysctls",
+    "external_links",
 )
+# Build options that reach the host or its credentials while building.
+_FORBIDDEN_BUILD_KEYS: Final = ("ssh", "network", "secrets", "entitlements")
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +279,61 @@ def _isolation(name: str, service: Mapping[str, Any]) -> list[str]:
         problems.append(f"{name}: needs pids_limit")
     if any("docker.sock" in mount.source for mount in mounts(service)):
         problems.append(f"{name}: must not mount the Docker socket")
+    build = service.get("build")
+    if isinstance(build, Mapping):
+        problems.extend(
+            f"{name}: build must not set {key}"
+            for key in _FORBIDDEN_BUILD_KEYS
+            if _set(build.get(key))
+        )
+    return problems
+
+
+def _resource_name(kind: str, key: str, spec: Mapping[str, Any], project: str | None) -> list[str]:
+    """A declared network, volume or secret keeps the project-scoped name Compose gives it.
+
+    In raw YAML ``name`` must be absent; in a resolved model (``project`` known) it must be
+    ``<project>_<key>``: anything else points at a resource outside the project.
+    """
+    name = spec.get("name")
+    expected = None if project is None else f"{project}_{key}"
+    if name != expected:
+        return [f"{kind} {key}: name must be {expected or 'unset'}, got {name!r}"]
+    return []
+
+
+def _declared(model: Mapping[str, Any], kind: str) -> list[tuple[str, Mapping[str, Any]]]:
+    return [(str(key), spec or {}) for key, spec in sorted((model.get(kind) or {}).items())]
+
+
+def _top_level(model: Mapping[str, Any], root: str | None, secrets_dir: str | None) -> list[str]:
+    """Top-level networks, volumes, secrets and configs: plain, project-scoped, local."""
+    project = str(model.get("name")) if root is not None else None
+    problems: list[str] = []
+    if _set(model.get("configs")):
+        problems.append("configs: not allowed (secrets come only from the secrets directory)")
+    for key, spec in _declared(model, "networks"):
+        problems += _resource_name("network", key, spec, project)
+        if _set(spec.get("external")) or _set(spec.get("driver_opts")):
+            problems.append(f"network {key}: external networks and driver_opts are not allowed")
+        if spec.get("driver", "bridge") != "bridge":
+            problems.append(f"network {key}: driver must be bridge, got {spec.get('driver')!r}")
+    for key, spec in _declared(model, "volumes"):
+        problems += _resource_name("volume", key, spec, project)
+        # A named volume with driver options can be a bind of any host path in disguise.
+        if (
+            _set(spec.get("driver_opts"))
+            or spec.get("driver", "local") != "local"
+            or _set(spec.get("external"))
+        ):
+            problems.append(f"volume {key}: only plain local volumes are allowed")
+    for key, spec in _declared(model, "secrets"):
+        problems += _resource_name("secret", key, spec, project)
+        source = str(spec.get("file") or "")
+        if secrets_dir is None or set(spec) - {"file", "name"}:
+            problems.append(f"secret {key}: only a file from the secrets directory is allowed")
+        elif _relative(source, root) != f"{secrets_dir}/{key}":
+            problems.append(f"secret {key}: file must be ./{secrets_dir}/{key}, got {source!r}")
     return problems
 
 
@@ -403,17 +465,7 @@ def check_stack(model: Mapping[str, Any], stack: Stack, root: str | None = None)
     services: Mapping[str, Mapping[str, Any]] = model.get("services") or {}
     networks: Mapping[str, Any] = model.get("networks") or {}
     declared: Mapping[str, Any] = model.get("volumes") or {}
-    # A named volume with driver options can be a bind of any host path in disguise.
-    problems = [
-        f"volume {volume}: only plain local volumes are allowed"
-        for volume, spec in sorted(declared.items())
-        if spec
-        and (
-            _set(spec.get("driver_opts"))
-            or spec.get("driver", "local") != "local"
-            or _set(spec.get("external"))
-        )
-    ]
+    problems = _top_level(model, root, SECRETS_DIRS[stack])
     for name in sorted(services):
         problems += _hardening(name, services[name])
         problems += _mounts(stack, name, services[name], set(declared), root)
@@ -428,8 +480,13 @@ def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[s
     """Violations in ``compose.bootstrap.yaml``: no network, only the three capabilities, the
     secrets directory as the one and only mount, no user override (the entrypoint drops
     privileges itself)."""
-    problems: list[str] = []
     services: Mapping[str, Mapping[str, Any]] = model.get("services") or {}
+    problems = _top_level(model, root, None)
+    problems.extend(
+        f"bootstrap: no top-level {key} allowed"
+        for key in ("networks", "volumes", "secrets")
+        if _set(model.get(key))
+    )
     if set(services) != set(BOOTSTRAP_DIRS):
         problems.append(f"bootstrap: unexpected services {sorted(services)}")
     for name, service in sorted(services.items()):
@@ -442,6 +499,8 @@ def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[s
             problems.append(f"{name}: must not override the user")
         if service.get("secrets") or service.get("ports"):
             problems.append(f"{name}: must have no secrets and no ports")
+        if _set(service.get("networks")):
+            problems.append(f"{name}: must not join networks")
         binds = mounts(service)
         expected = BOOTSTRAP_DIRS.get(name)
         if (
