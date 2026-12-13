@@ -12,15 +12,22 @@ import os
 import signal
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
+from payments.settings import WorkerSettings
+from payments.worker import shutdown
 from payments.worker.shutdown import (
     CANCEL_SECONDS,
-    CLOSE_SECONDS,
+    CLOSE_BUDGET_SECONDS,
+    MAX_SHUTDOWN_SECONDS,
+    STOP_BUDGET_SECONDS,
+    TEARDOWN_SECONDS,
     ExitCode,
     Supervisor,
+    run_supervised,
+    run_worker,
 )
 
 pytestmark = pytest.mark.unit
@@ -119,8 +126,12 @@ def test_component_names_are_unique() -> None:
 
 
 def test_worst_case_fits_the_compose_grace_period() -> None:
-    # SHUTDOWN_SECONDS is at most 25 (settings); stop_grace_period is 30 s (spec §8.2).
-    assert 25 + CANCEL_SECONDS + CLOSE_SECONDS < 30
+    # stop_grace_period is 30 s (spec §8.2); the whole stop must end before Docker's SIGKILL.
+    worst = MAX_SHUTDOWN_SECONDS + CANCEL_SECONDS + CLOSE_BUDGET_SECONDS + TEARDOWN_SECONDS
+    assert worst <= STOP_BUDGET_SECONDS < 30
+    WorkerSettings(shutdown_seconds=MAX_SHUTDOWN_SECONDS)
+    with pytest.raises(ValueError, match="shutdown_seconds"):
+        WorkerSettings(shutdown_seconds=MAX_SHUTDOWN_SECONDS + 0.1)
 
 
 # --- graceful stop --------------------------------------------------------------------------
@@ -476,7 +487,9 @@ async def test_failed_closer_does_not_skip_the_next(caplog: pytest.LogCaptureFix
     assert "secret" not in caplog.text
 
 
-async def test_closing_is_bounded(caplog: pytest.LogCaptureFixture) -> None:
+async def test_each_closer_is_bounded_and_the_next_still_runs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     journal: list[str] = []
     supervisor = Supervisor(1, close_seconds=0.05)
     supervisor.on_close("db", closer(journal, "db"))
@@ -485,8 +498,39 @@ async def test_closing_is_bounded(caplog: pytest.LogCaptureFixture) -> None:
     began = time.monotonic()
     assert await supervisor.run() is ExitCode.OK
     assert time.monotonic() - began < 1
-    assert journal == []
+    assert journal == ["close.db"]
     assert ("worker.close_timeout", {"component": "broker"}) in actions(caplog)
+
+
+async def test_closing_has_a_total_budget(caplog: pytest.LogCaptureFixture) -> None:
+    journal: list[str] = []
+    supervisor = Supervisor(1, close_seconds=0.05, close_budget_seconds=0.08)
+    supervisor.on_close("db", closer(journal, "db", delay=60))
+    supervisor.on_close("http", closer(journal, "http", delay=60))
+    supervisor.on_close("broker", closer(journal, "broker", delay=60))
+    supervisor.request_stop()
+    began = time.monotonic()
+    assert await supervisor.run() is ExitCode.OK
+    assert time.monotonic() - began < 0.5
+    logged = actions(caplog)
+    assert ("worker.close_timeout", {"component": "broker"}) in logged
+    assert ("worker.close_timeout", {"component": "http"}) in logged
+    assert ("worker.close_skipped", {"component": "db"}) in logged
+    await asyncio.sleep(0)  # let the cancelled closers end
+
+
+async def test_closer_cancelled_from_inside(caplog: pytest.LogCaptureFixture) -> None:
+    async def close() -> None:
+        raise asyncio.CancelledError
+
+    supervisor = Supervisor(1)
+    supervisor.on_close("broker", close)
+    supervisor.request_stop()
+    assert await supervisor.run() is ExitCode.OK
+    assert (
+        "worker.close_failed",
+        {"component": "broker", "error_code": "CancelledError"},
+    ) in actions(caplog)
 
 
 # --- signals --------------------------------------------------------------------------------
@@ -616,3 +660,180 @@ async def test_failing_synchronous_stop(caplog: pytest.LogCaptureFixture) -> Non
         "worker.component_stop_failed",
         {"component": "subscriber", "error_code": "RuntimeError"},
     ) in actions(caplog)
+
+
+# --- process entry point --------------------------------------------------------------------
+
+
+def later(delay: float, callback: Any, *args: Any) -> None:
+    asyncio.get_running_loop().call_later(delay, callback, *args)
+
+
+def test_run_supervised_builds_runs_and_stops_on_sigterm(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    journal: list[str] = []
+
+    async def build(supervisor: Supervisor) -> None:
+        fake = Fake("subscriber", journal)
+        supervisor.add("subscriber", fake.run, stop=fake.stop)
+        supervisor.on_close("broker", closer(journal, "broker"))
+        later(0.05, os.kill, os.getpid(), signal.SIGTERM)
+
+    supervisor = Supervisor(5)
+    assert run_supervised(supervisor, build) == 0
+    assert journal == ["subscriber.stop", "subscriber.ack", "close.broker"]
+    assert not supervisor.abandoned
+    assert ("worker.shutdown_requested", {"reason": "SIGTERM"}) in actions(caplog)
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
+def test_signal_during_start_is_a_clean_stop(caplog: pytest.LogCaptureFixture) -> None:
+    journal: list[str] = []
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.on_close("broker", closer(journal, "broker"))
+        later(0.05, os.kill, os.getpid(), signal.SIGINT)
+        await asyncio.Event().wait()  # e.g. a broker that is not up yet
+
+    assert run_supervised(Supervisor(5), build) == 0
+    assert journal == ["close.broker"]
+    assert ("worker.stopped", {"exit_code": 0, "reason": "during_start"}) in actions(caplog)
+
+
+def test_failed_start(caplog: pytest.LogCaptureFixture) -> None:
+    journal: list[str] = []
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.on_close("broker", closer(journal, "broker"))
+        raise OSError("amqp://u:secret@h refused")
+
+    assert run_supervised(Supervisor(5), build) == 1
+    assert journal == ["close.broker"]
+    assert (
+        "worker.start_failed",
+        {"component": "build", "error_code": "OSError"},
+    ) in actions(caplog)
+    assert "secret" not in caplog.text
+
+
+def test_start_cancelled_from_inside(caplog: pytest.LogCaptureFixture) -> None:
+    async def build(supervisor: Supervisor) -> None:
+        raise asyncio.CancelledError
+
+    assert run_supervised(Supervisor(5), build) == 1
+    assert (
+        "worker.start_failed",
+        {"component": "build", "error_code": "CancelledError"},
+    ) in actions(caplog)
+
+
+def test_start_ignoring_cancellation(caplog: pytest.LogCaptureFixture) -> None:
+    async def build(supervisor: Supervisor) -> None:
+        later(0.02, supervisor.request_stop)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.5)  # ignores the first cancel; the teardown's ends it
+
+    supervisor = Supervisor(5, cancel_seconds=0.05)
+    assert run_supervised(supervisor, build) == 1
+    assert supervisor.abandoned
+    assert ("worker.start_abandoned", {"component": "build"}) in actions(caplog)
+
+
+def test_teardown_is_bounded_and_reports_stragglers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    loops: list[asyncio.AbstractEventLoop] = []
+    new_event_loop = asyncio.new_event_loop
+
+    def capture() -> asyncio.AbstractEventLoop:
+        loops.append(new_event_loop())
+        return loops[-1]
+
+    monkeypatch.setattr(asyncio, "new_event_loop", capture)
+    released = False
+
+    async def stubborn() -> None:
+        while not released:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                continue
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.add("listen", stubborn)
+        later(0.02, supervisor.request_stop)
+
+    supervisor = Supervisor(0.05, cancel_seconds=0.05)
+    began = time.monotonic()
+    assert run_supervised(supervisor, build, teardown_seconds=0.05) == 1
+    assert time.monotonic() - began < 1
+    assert supervisor.abandoned
+    logged = actions(caplog)
+    assert ("worker.component_abandoned", {"component": "listen"}) in logged
+    assert ("worker.teardown_abandoned", {"count": 1}) in logged
+
+    # The loop was left open for os._exit; finish the straggler here and close it.
+    (loop,) = loops
+    assert not loop.is_closed()
+    released = True
+    (task,) = asyncio.all_tasks(loop)
+    task.cancel()
+    loop.run_until_complete(asyncio.wait({task}))
+    loop.close()
+
+
+class Exited(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@pytest.fixture
+def exits(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+
+    def fake_exit(code: int) -> NoReturn:
+        calls.append(f"exit {code}")
+        raise Exited(code)
+
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    monkeypatch.setattr(logging, "shutdown", lambda: calls.append("flush"))
+    return calls
+
+
+def test_run_worker_flushes_and_exits_with_the_code(exits: list[str]) -> None:
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.request_stop()
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 0
+    assert exits == ["flush", "exit 0"]
+
+
+def test_run_worker_failure_code(exits: list[str]) -> None:
+    async def build(supervisor: Supervisor) -> None:
+        raise RuntimeError("boom")
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 1
+
+
+def test_sigint_before_the_handlers_is_a_quiet_stop(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*_: object, **__: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shutdown, "run_supervised", interrupted)
+
+    async def build(supervisor: Supervisor) -> None:  # never runs
+        raise AssertionError
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 0

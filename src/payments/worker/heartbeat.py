@@ -8,6 +8,13 @@ every ``HEARTBEAT_INTERVAL_SECONDS``; the beat in it advances only while *every*
 component is within its silence limit. A stuck Publisher loop or a lost subscription
 therefore makes the file stale, and ``python -m payments.tools.health worker`` fails.
 
+``max_silence`` must exceed the longest step a component may legitimately take without a
+tick. For the Publisher one step is a claim, a publish and a closing UPDATE, or a pause on
+storage errors: register it with more than ``PUBLISH_TIMEOUT_SECONDS`` + 1 s of publish
+grace + three statements of the worker role's ``statement_timeout`` (10 s each, spec §2.2)
++ ``STORAGE_BACKOFF_CAP_SECONDS`` (5 s), i.e. about 45 s with the defaults; the subscriber
+with a probe on its consumption state and a few heartbeat intervals.
+
 The file lives on the tmpfs ``/tmp`` of the container (``HEARTBEAT_PATH``, default
 ``/tmp/worker-heartbeat.json``) and is replaced atomically (temporary file + ``rename``), so
 the reader never sees a half-written document. Its content::
@@ -271,7 +278,13 @@ class Heartbeat:
             self.path.unlink(missing_ok=True)
 
     async def run(self) -> None:
-        """Beat every ``interval`` until :meth:`stop`; a file of an earlier process goes first."""
+        """Beat every ``interval`` until :meth:`stop`; a file of an earlier process goes first.
+
+        Refuses to start without registered components: such a heartbeat would report a
+        worker healthy whatever its loops do.
+        """
+        if not self._components:
+            raise RuntimeError("no component is registered with the heartbeat")
         self._remove()
         try:
             while not self._stopping.is_set():
