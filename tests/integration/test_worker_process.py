@@ -305,14 +305,16 @@ async def webhook_mock(stack: Stack, tmp_path: Path) -> AsyncIterator[WebhookMoc
 
 
 def gateway_worker(
-    stack: Stack, mock: WebhookMock, mode: GatewayFailureMode
+    stack: Stack, mock: WebhookMock, mode: GatewayFailureMode, *, pause: bool = True
 ) -> contextlib.AbstractAsyncContextManager[WorkerProcess]:
-    """The entry point with the mock reachable and the emulator in ``mode``, 2 s per call."""
+    """The entry point with the mock reachable and the emulator in ``mode``: 2 s per call, or
+    no pause at all with ``pause=False``."""
     return worker(
         stack,
         "tests.worker_gateway_child",
         IT_WEBHOOK_MOCK_PORT=str(mock.port),
         IT_GATEWAY_MODE=mode.value,
+        IT_GATEWAY_PAUSE="min" if pause else "0",
     )
 
 
@@ -606,10 +608,14 @@ async def test_transient_mode_exhausts_the_stage_dead_letters_and_notifies(
 async def test_payment_ready_during_a_webhook_retry_delay_is_not_held_back(
     stack: Stack, tmp_path: Path
 ) -> None:
-    """A delayed retry waits in the outbox, not in the queue or the handler (spec §6.3)."""
+    """A delayed retry waits in the outbox, not in the queue or the handler (spec §6.3).
+
+    The emulator runs without its pause: the test is about the 4 s retry window, and a 2 s
+    emulator call inside it would leave a loaded machine little room.
+    """
     async with (
         webhook_mock(stack, tmp_path) as mock,
-        gateway_worker(stack, mock, GatewayFailureMode.DECLINED) as child,
+        gateway_worker(stack, mock, GatewayFailureMode.DECLINED, pause=False) as child,
     ):
         await child.until("worker.started")
         await wait_healthy(stack)
@@ -647,7 +653,7 @@ async def test_payment_ready_during_a_webhook_retry_delay_is_not_held_back(
     # T2, delivery) before the retry was even due.
     [process] = await stack.tasks(ready, TaskKind.PAYMENT_PROCESS)
     assert failed["handled_at"] < process["created_at"] < retry["available_at"]
-    assert process["handled_at"] - process["created_at"] >= EMULATOR_PAUSE
+    assert process["handled_at"] < retry["available_at"]
     assert second["delivered_at"] < retry["available_at"]
     assert second["delivered_at"] < first["delivered_at"]
     delivered = [entry for entry in child.logs if entry["action"] == "webhook.delivered"]
