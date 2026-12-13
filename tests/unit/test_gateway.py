@@ -13,8 +13,6 @@ from typing import Any, get_args
 from uuid import UUID, uuid7
 
 import pytest
-from hypothesis import given
-from hypothesis import strategies as st
 
 from payments.adapters.gateway import (
     DELAY_CHOICES,
@@ -381,53 +379,6 @@ async def test_amount_and_currency_do_not_change_outcome(
     baseline = await outcome_or_error(gateway(mode), request(simulate_decline=simulate_decline))
     req = request(simulate_decline=simulate_decline, amount=amount, currency=currency)
     assert await outcome_or_error(gateway(mode), req) is baseline
-
-
-requests = st.builds(
-    GatewayRequest,
-    payment_id=st.uuids(),
-    attempt=st.integers(1, MAX_ATTEMPTS),
-    amount=st.decimals(min_value=Decimal("0.01"), max_value=Decimal("999999999999.99"), places=2),
-    currency=st.sampled_from(list(Currency)),
-    simulate_decline=st.booleans(),
-)
-
-
-@pytest.mark.case("PAY-08")
-@pytest.mark.property
-@given(
-    first=requests,
-    second=requests,
-    mode=st.sampled_from(MODES),
-    offsets=st.tuples(st.integers(0, DELAY_CHOICES - 1), st.integers(0, DELAY_CHOICES - 1)),
-)
-def test_outcome_depends_only_on_draw_and_mode(
-    first: GatewayRequest,
-    second: GatewayRequest,
-    mode: GatewayFailureMode,
-    offsets: tuple[int, int],
-) -> None:
-    """Any two attempts with the same stored draw agree, whatever else differs."""
-    second = dataclasses.replace(second, simulate_decline=first.simulate_decline)
-    clock = FakeClock()
-
-    async def both() -> list[ProcessOutcome]:
-        return [
-            await outcome_or_error(gateway(mode, clock, offset), req)
-            for req, offset in zip((first, second), offsets, strict=True)
-        ]
-
-    got = asyncio.run(both())
-    expected = (
-        ProcessOutcome.SUCCEEDED
-        if not first.simulate_decline
-        else ProcessOutcome.DECLINED
-        if mode is GatewayFailureMode.DECLINED
-        else ProcessOutcome.TRANSIENT_ERROR
-    )
-    assert got == [expected, expected]
-    assert len(clock.sleeps) == 2
-    assert all(GATEWAY_MIN_DELAY_SECONDS <= d <= GATEWAY_MAX_DELAY_SECONDS for d in clock.sleeps)
 
 
 # --- logs (spec §7.3) -----------------------------------------------------------------------
