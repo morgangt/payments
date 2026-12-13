@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://payments.local/contracts/messages/payment.process.json",
+  "title": "payment.process",
+  "description": "Work task: emulate the gateway for a pending payment. Routed to payments.commands / payments.new.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "message_id",
+    "payment_id",
+    "kind",
+    "attempt"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "message_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "description": "outbox.id"
+    },
+    "payment_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "kind": {
+      "const": "payment.process"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3
+    }
+  },
+  "examples": [
+    {
+      "version": 1,
+      "message_id": "019b1a2c-3d50-7a1b-8c2d-3e4f5a6b7c8d",
+      "payment_id": "019b1a2c-3d4e-7f60-8a9b-0c1d2e3f4a5b",
+      "kind": "payment.process",
+      "attempt": 1
+    }
+  ]
+}

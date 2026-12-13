@@ -1,0 +1,30 @@
+{
+  "b1": {
+    "request": {
+      "amount": "1500.00",
+      "currency": "RUB",
+      "description": "Заказ 1042",
+      "metadata": {"order_id": "1042"},
+      "webhook_url": "http://webhook-mock:8080/hooks/payments"
+    },
+    "canonical": "{\"amount\":\"1500.00\",\"currency\":\"RUB\",\"description\":\"Заказ 1042\",\"metadata\":{\"order_id\":\"1042\"},\"webhook_url\":\"http://webhook-mock:8080/hooks/payments\"}",
+    "sha256": "465a1f08657a8b153555d7a4f41b87e20644bee270f1653177651d8957ad440d"
+  },
+  "b2": {
+    "secret": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "event": {
+      "event_id": "9ed0379a-c6e1-484d-b54d-44c5bf79c210",
+      "payment_id": "3689ca50-7e13-44c9-85d8-42779f371ac0",
+      "amount": "1500.00",
+      "currency": "RUB",
+      "status": "succeeded",
+      "failure_code": null,
+      "processed_at": "2026-12-11T12:00:03.200000Z"
+    },
+    "body": "{\"api_version\":\"v1\",\"created_at\":\"2026-12-11T12:00:03.200000Z\",\"data\":{\"amount\":\"1500.00\",\"currency\":\"RUB\",\"failure_code\":null,\"payment_id\":\"3689ca50-7e13-44c9-85d8-42779f371ac0\",\"processed_at\":\"2026-12-11T12:00:03.200000Z\",\"status\":\"succeeded\"},\"event_id\":\"9ed0379a-c6e1-484d-b54d-44c5bf79c210\",\"event_type\":\"payment.succeeded\"}",
+    "body_length": 329,
+    "body_sha256": "bf82ebc2753ebe78bfce58e641dc416c7e8ba347641dbad9cea3f5c4d88237c9",
+    "timestamp": 1796990403,
+    "signature": "v1=0cf225a838637926b8d8e78d91ec8caef1b6889a8746906c630444c51fe4e48d"
+  }
+}
