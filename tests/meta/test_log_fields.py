@@ -285,11 +285,38 @@ def _forwarded_fields(call: ast.Call, kwarg: str | None) -> list[str]:
     return problems
 
 
+# What a forwarder may do with its own ``**fields`` besides passing them on: read them.
+_READING: Final = frozenset({"items", "keys", "values", "get"})
+
+
+def _changes(function: _Function, name: str) -> list[int]:
+    """Lines where a function rebinds or changes the mapping ``name`` (its ``**fields``)."""
+    lines: set[int] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.Name):
+            changed = node.id == name and isinstance(node.ctx, ast.Store | ast.Del)
+        elif isinstance(node, ast.Subscript | ast.Attribute):
+            changed = (
+                isinstance(node.value, ast.Name)
+                and node.value.id == name
+                and (
+                    isinstance(node.ctx, ast.Store | ast.Del)
+                    or (isinstance(node, ast.Attribute) and node.attr not in _READING)
+                )
+            )
+        else:
+            continue
+        if changed:
+            lines.add(node.lineno)
+    return sorted(lines)
+
+
 def forwarder_problems(tree: ast.AST, receivers: set[str]) -> list[tuple[int, str]]:
     """Inside every function that receives a logger method: what it does with it.
 
     The method parameter may only be called; such a call may add fields from the allowlist and
-    pass on the function's own ``**fields``. Anything else — storing the method, handing it on,
+    pass on the function's own ``**fields``, unchanged. Anything else — taking the method
+    through ``*args``, storing it, handing it on, adding to ``fields`` before passing them on,
     unpacking an unknown mapping — would log fields this scan never sees.
     """
     functions = _functions(tree)
@@ -300,9 +327,22 @@ def forwarder_problems(tree: ast.AST, receivers: set[str]) -> list[tuple[int, st
         for function in _callee(call, functions):
             parameters = _parameters(function, bound="." in (dotted(call.func) or ""))
             if not parameters:
+                if function.args.vararg is not None:
+                    found.add(
+                        (
+                            function.lineno,
+                            f"{function.name}() takes the logger method through "
+                            f"*{function.args.vararg.arg}",
+                        )
+                    )
                 continue
             method = parameters[0].arg
             kwarg = function.args.kwarg.arg if function.args.kwarg else None
+            if kwarg is not None:
+                found.update(
+                    (line, f"{function.name}() changes its **{kwarg} before passing them on")
+                    for line in _changes(function, kwarg)
+                )
             used = {
                 id(node.func)
                 for node in calls(function)
@@ -730,6 +770,32 @@ def test_logger_receivers() -> None:
                 "line 20: get_logger('b') goes to none(?), which is not annotated Logger",
             ],
         ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(*args, **fields):\n"
+            "    args[0](args[1], body=b)\n"
+            "_emit(log.info, 'y')\n",
+            ["line 2: _emit() takes the logger method through *args"],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(method, action, **fields):\n"
+            "    fields['body'] = b\n"
+            "    fields.update(headers=h)\n"
+            "    fields.setdefault('token', t)\n"
+            "    fields |= {'secret': s}\n"
+            "    del fields['count']\n"
+            "    if fields.get('count') and fields.items():\n"
+            "        method(action, **fields)\n"
+            "_emit(log.info, 'y', count=2)\n",
+            [
+                "line 3: _emit() changes its **fields before passing them on",
+                "line 4: _emit() changes its **fields before passing them on",
+                "line 5: _emit() changes its **fields before passing them on",
+                "line 6: _emit() changes its **fields before passing them on",
+                "line 7: _emit() changes its **fields before passing them on",
+            ],
+        ),
     ],
     ids=[
         "clean",
@@ -750,6 +816,8 @@ def test_logger_receivers() -> None:
         "unannotated-helper",
         "annotated-helper",
         "unannotated-parameters",
+        "forwarder-takes-varargs",
+        "forwarder-changes-fields",
     ],
 )
 def test_scan_blind_spots(source: str, expected: list[str]) -> None:
