@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
 import socket
 import ssl
@@ -18,10 +19,12 @@ import struct
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpcore
 import pytest
 import trustme
+from cryptography import x509
 
 from payments.adapters.http_transport import RESPONSE_READ_LIMIT, WebhookTransport
 from payments.adapters.urlpolicy import Destination, IPAddress, UrlPolicy
@@ -462,7 +465,7 @@ async def test_plain_http_answer_to_tls_is_a_protocol_error(client_tls: ssl.SSLC
 
 
 @pytest.mark.case("SEC-05")
-async def test_proxy_and_tls_environment_is_ignored(
+async def test_proxy_environment_is_ignored(
     ca: trustme.CA, client_tls: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     h = harness(client_tls)
@@ -470,8 +473,6 @@ async def test_proxy_and_tls_environment_is_ignored(
         proxy_url = f"http://127.0.0.1:{proxy.port}"
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
             monkeypatch.setenv(name, proxy_url)
-        monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/ca.pem")
-        monkeypatch.setenv("SSL_CERT_DIR", "/nonexistent")
         monkeypatch.delenv("NO_PROXY", raising=False)
         monkeypatch.delenv("no_proxy", raising=False)
         async with (
@@ -483,6 +484,79 @@ async def test_proxy_and_tls_environment_is_ignored(
     assert (first.status_code, second.status_code) == (200, 201)
     assert proxy.connections == 0
     assert h.backend.connects == [("127.0.0.1", plain.port), ("127.0.0.1", tls.port)]
+
+
+def _der(tag: int, content: bytes) -> bytes:
+    size = len(content)
+    if size < 0x80:
+        return bytes([tag, size]) + content
+    raw = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(raw)]) + raw + content
+
+
+def _der_oid(dotted: str) -> bytes:
+    first, second, *rest = (int(arc) for arc in dotted.split("."))
+    body = bytearray([40 * first + second])
+    for arc in rest:
+        septets = [arc & 0x7F]
+        remaining = arc >> 7
+        while remaining:
+            septets.append(0x80 | (remaining & 0x7F))
+            remaining >>= 7
+        body.extend(reversed(septets))
+    return _der(0x06, bytes(body))
+
+
+def openssl_subject_hash(cert_pem: bytes) -> str:
+    """``X509_NAME_hash``: the file name OpenSSL looks up in a ``SSL_CERT_DIR`` directory.
+
+    SHA-1 over the canonical subject: every value as a lower-cased, whitespace-collapsed
+    UTF8String, the RDN sets concatenated without the outer SEQUENCE.
+    """
+    subject = x509.load_pem_x509_certificate(cert_pem).subject
+    canonical = b""
+    for rdn in subject.rdns:
+        avas = []
+        for attribute in rdn:
+            value = " ".join(str(attribute.value).split()).lower().encode("utf-8")
+            avas.append(_der(0x30, _der_oid(attribute.oid.dotted_string) + _der(0x0C, value)))
+        canonical += _der(0x31, b"".join(sorted(avas)))
+    digest = hashlib.sha1(canonical, usedforsecurity=False).digest()
+    return f"{int.from_bytes(digest[:4], 'little'):08x}"
+
+
+@pytest.mark.case("SEC-05")
+@pytest.mark.parametrize("variable", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+async def test_default_context_ignores_ca_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    env_ca = trustme.CA()
+    pem = env_ca.cert_pem.bytes()
+    if variable == "SSL_CERT_FILE":
+        target = tmp_path / "ca.pem"
+        target.write_bytes(pem)
+    else:
+        target = tmp_path / "certs"
+        target.mkdir()
+        (target / f"{openssl_subject_hash(pem)}.0").write_bytes(pem)
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, str(target))
+    resolver = Resolver({HOST: ["127.0.0.1"]})
+    # Control: a context that does read the environment trusts this CA, so the setup is live.
+    control = WebhookTransport(
+        POLICY, resolver=resolver, deadline_seconds=3.0, ssl_context=ssl.create_default_context()
+    )
+    transport = WebhookTransport(POLICY, resolver=resolver, deadline_seconds=3.0)
+    async with (
+        serve(respond(200), server_tls(env_ca, HOST)) as control_server,
+        serve(respond(200), server_tls(env_ca, HOST)) as server,
+    ):
+        trusted = await control.deliver(url(control_server), BODY, HEADERS)
+        result = await transport.deliver(url(server), BODY, HEADERS)
+    assert (trusted.status_code, trusted.error) == (200, None)
+    assert (result.status_code, result.error) == (None, DeliveryError.PROTOCOL_ERROR)
+    assert server.requests == []
 
 
 # --- SEC-04: the connection goes only to validated addresses -------------------------------
