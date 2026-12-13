@@ -19,6 +19,8 @@ from typing import Any
 import pytest
 import yaml
 
+from payments.settings import DiagSettings
+
 pytestmark = pytest.mark.unit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -163,6 +165,41 @@ def test_role_session_settings_follow_spec_2_3() -> None:
         "statement_timeout": "5s",
         "idle_in_transaction_session_timeout": "30s",
     }
+
+
+def test_only_the_diagnostics_role_has_a_connection_limit() -> None:
+    limits = {
+        role.split()[2]: match.group(1)
+        for role in _sql_statements(_init_sh_sql())
+        if role.startswith("CREATE ROLE")
+        and (match := re.search(r"\bCONNECTION LIMIT (\d+)\b", role)) is not None
+    }
+    # One CLI run holds one connection; a leaked password cannot take the services' slots.
+    assert limits == {"payments_diag": "3"}
+
+
+def test_diagnostics_run_as_the_read_only_role_in_the_local_stack_only() -> None:
+    def diag_env(name: str) -> dict[str, dict[str, str]]:
+        services = yaml.safe_load(_text(name))["services"]
+        found = {
+            service: {
+                key: value
+                for key, value in (spec.get("environment") or {}).items()
+                if key.startswith("DIAG_")
+            }
+            for service, spec in services.items()
+        }
+        return {service: env for service, env in found.items() if env}
+
+    expected = {"DIAG_DB_USER": "payments_diag", "DIAG_DB_PASSWORD_SECRET": "db_diag_password"}
+    assert diag_env("compose.yaml") == {"consumer": expected}
+    assert diag_env("compose.test.yaml") == {}  # no such role there
+    # The CLI's own defaults say the same, so a missing variable cannot fall back to the worker.
+    defaults = DiagSettings.model_fields
+    assert {
+        "DIAG_DB_USER": defaults["diag_db_user"].default,
+        "DIAG_DB_PASSWORD_SECRET": defaults["diag_db_password_secret"].default,
+    } == expected
 
 
 def test_init_script_passes_passwords_through_the_environment() -> None:

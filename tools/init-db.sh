@@ -114,8 +114,10 @@ REVOKE ALL ON DATABASE template1 FROM PUBLIC;
 \getenv pw_diag PW_DIAG
 -- Diagnostics only read (payments.tools.diag): SELECT through init-db.sql, and every
 -- transaction is read-only unless a session asks otherwise, which it has no privilege to use.
+-- A run of the CLI holds one connection; the limit leaves room for a second run and a psql,
+-- but a leaked password cannot take the slots of the services.
 CREATE ROLE payments_diag LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-    PASSWORD :'pw_diag';
+    CONNECTION LIMIT 3 PASSWORD :'pw_diag';
 ALTER ROLE payments_diag SET search_path = app;
 ALTER ROLE payments_diag SET timezone = 'UTC';
 ALTER ROLE payments_diag SET default_transaction_read_only = 'on';

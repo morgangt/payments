@@ -491,22 +491,33 @@ local_psql_as() {
 }
 local_admin() { local_psql_as payments_admin db_admin_password 127.0.0.1 "$1"; }
 diag_sql() { local_psql_as payments_diag db_diag_password postgres "$1"; }
-expect "payments_diag: login only, no superuser, createdb, createrole, replication or bypassrls" \
-    "t|f|f|f|f|f" local_admin "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname = 'payments_diag'"
-expect "payments_diag: SELECT on payments and outbox, nothing else" \
+expect "payments_diag: login only, no superuser, createdb, createrole, replication or bypassrls; at most 3 connections" \
+    "t|f|f|f|f|f|3" local_admin "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolconnlimit FROM pg_roles WHERE rolname = 'payments_diag'"
+# Every relation of schema app, not a fixed list: the role's SELECT comes from default
+# privileges on whole tables (no column grants), so a table of a later migration would be
+# readable at once; it fails here until its exposure to diagnostics is decided.
+expect "payments_diag: SELECT on payments and outbox, nothing else on any relation of schema app" \
     "$(printf '%s\n' 'outbox|SELECT' 'payments|SELECT')" \
-    local_admin "SELECT t, string_agg(p, ',' ORDER BY p) FROM (VALUES ('payments'), ('outbox'), ('alembic_version')) tt(t) CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) pp(p) WHERE has_table_privilege('payments_diag', 'app.' || t, p) GROUP BY 1 ORDER BY 1"
+    local_admin "SELECT c.relname, string_agg(p, ',' ORDER BY p) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) pp(p) WHERE n.nspname = 'app' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_table_privilege('payments_diag', c.oid, p) GROUP BY 1 ORDER BY 1"
+expect "payments_diag: no column grants, no sequences in schema app" "0|0" \
+    local_admin "SELECT (SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(a.attacl) x WHERE n.nspname = 'app' AND x.grantee = 'payments_diag'::regrole), (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'app' AND c.relkind = 'S' AND (has_sequence_privilege('payments_diag', c.oid, 'USAGE') OR has_sequence_privilege('payments_diag', c.oid, 'SELECT') OR has_sequence_privilege('payments_diag', c.oid, 'UPDATE')))"
+expect "payments_diag: CONNECT only on payments (no CREATE, no TEMP), USAGE only on app (no CREATE), nothing on public, postgres or template1" \
+    "t|f|f|t|f|f|f|f|f" local_admin "SELECT has_database_privilege('payments_diag', 'payments', 'CONNECT'), has_database_privilege('payments_diag', 'payments', 'CREATE'), has_database_privilege('payments_diag', 'payments', 'TEMP'), has_schema_privilege('payments_diag', 'app', 'USAGE'), has_schema_privilege('payments_diag', 'app', 'CREATE'), has_schema_privilege('payments_diag', 'public', 'USAGE'), has_schema_privilege('payments_diag', 'public', 'CREATE'), has_database_privilege('payments_diag', 'postgres', 'CONNECT'), has_database_privilege('payments_diag', 'template1', 'CONNECT')"
 expect "payments_diag session: read-only by default, 5s statement and lock timeouts, UTC, search_path app" \
     "on|5s|5s|UTC|app" diag_sql "SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('TimeZone'), current_setting('search_path')"
 refused "payments_diag: cannot write, not even in a read-write transaction" "$DENIED" \
     diag_sql "BEGIN READ WRITE; UPDATE payments SET updated_at = now(); COMMIT"
+refused "payments_diag: no temporary tables, not even in a read-write transaction" "$DENIED" \
+    diag_sql "BEGIN READ WRITE; CREATE TEMP TABLE stack_check (i int); COMMIT"
 check "local: up -d --wait consumer (rabbitmq healthy -> consumer healthy)" \
     "${LOCAL[@]}" up -d --wait --wait-timeout 180 consumer
-# diag_as_role: the CLI in the consumer container as payments_diag, until it sees the
-# Publisher's LISTEN session (at most 30 s); prints its exit code and the LISTEN count.
+expect "consumer: diagnostics default to payments_diag, apart from the worker's DB_USER" \
+    "payments_diag db_diag_password" \
+    "${LOCAL[@]}" exec -T consumer sh -c 'printf "%s %s" "$DIAG_DB_USER" "$DIAG_DB_PASSWORD_SECRET"'
+# diag_as_role: the CLI in the consumer container with its defaults (payments_diag), until it
+# sees the Publisher's LISTEN session (at most 30 s); prints its exit code and the LISTEN count.
 diag_as_role() {
-    "${LOCAL[@]}" exec -T -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password \
-        consumer python -c '
+    "${LOCAL[@]}" exec -T consumer python -c '
 import json, subprocess, sys, time
 for _ in range(30):
     done = subprocess.run([sys.executable, "-m", "payments.tools.diag", "--json"],

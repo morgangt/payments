@@ -47,6 +47,10 @@ GRANT SELECT ON TABLE app.alembic_version TO payments_api, payments_worker;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 \if :with_diag
+-- Whole tables: default privileges cannot name columns, and the tables do not exist yet. What
+-- the role can read is pinned instead (tools/stack_check.sh and
+-- tests/integration/test_init_db_diag.py): SELECT on payments and outbox and nothing else in
+-- `app`, so a table of a later migration fails both until its exposure is decided.
 ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app
     GRANT SELECT ON TABLES TO payments_diag;
 \endif
