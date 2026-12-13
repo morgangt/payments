@@ -81,13 +81,22 @@ class Publisher:
     wakeup: Wakeup
     published: dict[UUID, float] = field(default_factory=dict)
     reasons: list[WakeReason] = field(default_factory=list)
+    sleeping: bool = False
 
     def has(self, task_id: UUID) -> Callable[[], bool]:
         return lambda: task_id in self.published
 
+    @property
+    def idle(self) -> bool:
+        """Drained and asleep with no wake-up queued: the next wake has a new reason."""
+        return self.sleeping and not self.wakeup.pending
+
     async def run(self) -> None:
         while True:
-            self.reasons.append(await self.wakeup.wait())
+            self.sleeping = True
+            reason = await self.wakeup.wait()
+            self.sleeping = False
+            self.reasons.append(reason)
             while (task := await self.store.claim_next()) is not None:
                 assert await self.store.mark_published(task.lease)
                 self.published[task.outbox_id] = time.monotonic()
@@ -217,17 +226,24 @@ async def test_polling_publishes_while_listen_is_down_then_listen_returns(
     try:
         async with running(listener.run(), publisher.run()):
             await until(lambda: listener.connected, "LISTEN")
+            # The catch-up drain after connecting may still run (its first claim opens a pool
+            # connection); rows inserted meanwhile would be published by it, not by polling.
+            await until(lambda: publisher.idle, "the catch-up drain")
 
             reconnect_allowed.clear()
             assert await terminate(admin, APPLICATION_NAME) == 1
             await until(lambda: not listener.connected, "the loss to be noticed")
             assert await listen_backends(admin) == 0
+            woken_before = len(publisher.reasons)
 
             # Rows written without anyone listening (and without NOTIFY at all).
             rows = [await insert_task(admin) for _ in range(3)]
             await notify(admin)  # lost: nobody listens
             await until(lambda: all(r in publisher.published for r in rows), "polling")
-            assert WakeReason.POLL in publisher.reasons
+            # Nothing but the poll timer could have woken the loop since LISTEN was lost.
+            woken_since = publisher.reasons[woken_before:]
+            assert woken_since
+            assert set(woken_since) == {WakeReason.POLL}
             assert not listener.connected
 
             reconnect_allowed.set()
@@ -240,21 +256,34 @@ async def test_polling_publishes_while_listen_is_down_then_listen_returns(
 async def test_reconnected_listen_wakes_at_once_again(
     database: OutboxDatabase, admin: asyncpg.Connection, connect: Connect
 ) -> None:
+    reconnect_allowed = asyncio.Event()
+    reconnect_allowed.set()
+
+    async def gated_connect() -> ListenConnection:
+        if not reconnect_allowed.is_set():
+            raise ConnectionRefusedError("listen is kept down by the test")
+        return await connect()
+
     async def quick_sleep(delay: float) -> None:
         await asyncio.sleep(delay / 10)
 
     engine = database.worker_engine()
     wakeup = Wakeup(NO_POLL)
-    listener = OutboxListener(connect, wakeup, sleep=quick_sleep)
+    listener = OutboxListener(gated_connect, wakeup, sleep=quick_sleep)
     publisher = Publisher(OutboxStore(engine, lease_seconds=30), wakeup)
     try:
         async with running(listener.run(), publisher.run()):
             await until(lambda: listener.connected, "LISTEN")
             for _ in range(2):
+                await until(lambda: publisher.idle, "the previous drain")
+                reconnect_allowed.clear()
                 assert await terminate(admin, APPLICATION_NAME) == 1
                 await until(lambda: not listener.connected, "the loss")
                 # A row committed while nobody listened: the reconnect itself wakes the loop.
+                # Held down until the row is committed; otherwise a fast reconnect could wake
+                # the loop before the row exists and, without polling, it would never be seen.
                 missed = await insert_task(admin)
+                reconnect_allowed.set()
                 await until(lambda: listener.connected, "the reconnect")
                 await until(publisher.has(missed), "the catch-up")
 

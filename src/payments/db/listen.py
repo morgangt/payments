@@ -10,8 +10,10 @@ notifications and a broken LISTEN connection are still covered by polling, and a
 Publisher sleeps instead of spinning.
 
 A lost connection (termination callback or a failed liveness probe) is reopened with a delay
-of 1, 2, 4… up to 30 s. After every (re)connect the Publisher is woken once, because
-notifications sent while nobody listened are gone.
+of 1, 2, 4… up to 30 s. The count starts over only after a connection answered a liveness
+probe: a server that accepts and drops at once, or refuses ``LISTEN``, is not retried every
+second. After every (re)connect the Publisher is woken once, because notifications sent while
+nobody listened are gone.
 """
 
 from __future__ import annotations
@@ -182,40 +184,45 @@ class OutboxListener:
                 )
             else:
                 try:
-                    await self._listen(connection)
+                    proven = await self._listen(connection)
                 finally:
                     self._connected = False
                     await self._dispose(connection)
-                failures = 1
+                failures = 1 if proven else failures + 1
             delay = reconnect_delay(failures)
             self._log.info(
                 "outbox.listen_reconnect", component="listen", delay_seconds=delay, count=failures
             )
             await self._sleep(delay)
 
-    async def _listen(self, connection: ListenConnection) -> None:
-        """Serve one connection until it is lost; returns normally on loss."""
+    async def _listen(self, connection: ListenConnection) -> bool:
+        """Serve one connection until it is lost; returns normally on loss.
+
+        Returns whether the connection answered at least one liveness probe.
+        """
         lost = asyncio.Event()
         connection.add_termination_listener(lambda *_: lost.set())
         try:
             await connection.add_listener(CHANNEL, self._on_notify)
         except _CONNECTION_ERRORS as exc:
             self._lost(exc)
-            return
+            return False
         self._connected = True
         self._log.info("outbox.listen_connected", component="listen", state="connected")
         # Anything committed while nobody listened is picked up now, not at the next poll.
         self._wakeup.notify()
+        proven = False
         while True:
             if await _wait(lost, self._probe_interval):
                 self._lost(None)
-                return
+                return proven
             try:
                 async with asyncio.timeout(self._probe_timeout):
                     await connection.fetchval("SELECT 1")
             except (*_CONNECTION_ERRORS, TimeoutError) as exc:
                 self._lost(exc)
-                return
+                return proven
+            proven = True
 
     def _lost(self, exc: BaseException | None) -> None:
         self._connected = False

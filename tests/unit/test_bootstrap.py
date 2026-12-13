@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -79,7 +80,10 @@ def test_profiles_match_spec() -> None:
         "db_api_password",
         "db_worker_password",
         "amqp_password",
+        "db_diag_password",
     )
+    # the diagnostics role exists in the local stack only, the test accounts in the test one
+    assert set(LOCAL_SECRETS) - set(TEST_SECRETS) == {"db_diag_password"}
     assert set(TEST_SECRETS) - set(LOCAL_SECRETS) == {"db_test_password", "amqp_test_password"}
     assert len(set(TEST_SECRETS)) == len(TEST_SECRETS)
 
@@ -430,7 +434,7 @@ def test_generated_value_equal_to_existing_fails(
 def test_every_equal_pair_is_named(
     secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fresh = iter([_hex(1), _hex(2), _hex(1), _hex(3), _hex(2), _hex(4), _hex(5)])
+    fresh = iter([_hex(1), _hex(2), _hex(1), _hex(3), _hex(2), _hex(4), _hex(5), _hex(6)])
     monkeypatch.setattr(bootstrap, "generate_secret", lambda: next(fresh))
     code, output = _run(secrets_dir, capsys)
     assert code == 1
@@ -463,6 +467,76 @@ def test_failed_write_leaves_no_partial_file(
     code, output = _run(secrets_dir, capsys)
     assert code == 0
     assert "2 kept" in output
+
+
+def test_secret_is_never_visible_under_its_name_while_being_written(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run killed between creating the file and writing it must not leave an empty or partial
+    # file under the final name: the next run would refuse it as malformed.
+    visible_while_writing: list[set[str]] = []
+    real_write = bootstrap._write_all
+
+    def watching_write(fd: int, data: bytes) -> None:
+        visible_while_writing.append({p.name for p in secrets_dir.iterdir()} & set(LOCAL_SECRETS))
+        real_write(fd, data)
+
+    monkeypatch.setattr(bootstrap, "_write_all", watching_write)
+    code, _ = _run(secrets_dir, capsys)
+    assert code == 0
+    # The n-th value is written while exactly the n−1 finished secrets are visible.
+    assert [len(names) for names in visible_while_writing] == list(range(len(LOCAL_SECRETS)))
+    assert sorted(p.name for p in secrets_dir.iterdir()) == sorted(LOCAL_SECRETS)
+
+
+def test_entry_appearing_meanwhile_is_neither_replaced_nor_left_with_debris(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    planted = secrets_dir / LOCAL_SECRETS[0]
+    real_write = bootstrap._write_all
+
+    def racing_write(fd: int, data: bytes) -> None:
+        if not planted.exists():
+            _put(planted, VALID)  # another writer wins the name after the check
+        real_write(fd, data)
+
+    monkeypatch.setattr(bootstrap, "_write_all", racing_write)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert "File exists" in output
+    assert planted.read_text() == VALID
+    assert [p.name for p in secrets_dir.iterdir()] == [planted.name]
+
+
+@pytest.mark.parametrize("error", [errno.EPERM, errno.EOPNOTSUPP])
+def test_filesystem_without_hard_links_falls_back_to_writing_in_place(
+    secrets_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: int,
+) -> None:
+    def no_links(*args: object, **kwargs: object) -> None:
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(os, "link", no_links)
+    code, _ = _run(secrets_dir, capsys)
+    assert code == 0
+    contents = _contents(secrets_dir)
+    assert sorted(contents) == sorted(LOCAL_SECRETS)
+    assert all(HEX64.fullmatch(raw.decode()) for raw in contents.values())
+
+
+def test_other_link_errors_are_reported_without_debris(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_link(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "link", broken_link)
+    code, output = _run(secrets_dir, capsys)
+    assert code == 1
+    assert "Input/output error" in output
+    assert list(secrets_dir.iterdir()) == []
 
 
 def test_short_writes_are_completed(
@@ -643,8 +717,8 @@ def test_runs_as_standalone_script(tmp_path: Path) -> None:
     command = [sys.executable, "-I", str(script), "--dir", str(tmp_path / "secrets")]
     first = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
     assert first.returncode == 0, first.stderr
-    assert "7 created, 0 kept" in first.stdout
+    assert "8 created, 0 kept" in first.stdout
     second = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
     assert second.returncode == 0, second.stderr
-    assert "0 created, 7 kept" in second.stdout
+    assert "0 created, 8 kept" in second.stdout
     assert first.stderr == second.stderr == ""

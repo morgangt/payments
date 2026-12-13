@@ -59,7 +59,7 @@ _TOKEN_FIELDS: Final = frozenset(
         "revision",
     }
 )
-_MAP_FIELDS: Final = frozenset({"by_status"})
+_MAP_FIELDS: Final = frozenset({"by_status", "by_kind"})
 ALLOWED_FIELDS: Final = (
     _ID_FIELDS | _INT_FIELDS | _NUMBER_FIELDS | _TOKEN_FIELDS | _MAP_FIELDS | {"route"}
 )
@@ -195,6 +195,7 @@ _NOISY: Final = (
     "faststream.access",
     "faststream.access.rabbit",
     "watchfiles",
+    "alembic",
 )
 
 
@@ -207,11 +208,14 @@ def broker_logger() -> logging.Logger:
     Without it FastStream creates ``faststream.access.rabbit`` when the broker starts, with
     its own plain-text stdout handler and ``propagate=False``, and its middleware logs
     ``"<Type>: <exception text>"``. This logger has no handler of its own and propagates to
-    the root JSON handler, where library records are reduced to ``thirdparty.log``.
+    the root JSON handler, where library records are reduced to ``thirdparty.log``. Like the
+    other library loggers it is held at WARNING: FastStream writes two INFO lines for every
+    message it consumes, which say nothing the worker's own records do not.
     """
     logger = logging.getLogger(BROKER_LOGGER_NAME)
     logger.handlers.clear()
     logger.propagate = True
+    logger.setLevel(logging.WARNING)
     return logger
 
 
