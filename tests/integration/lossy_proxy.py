@@ -62,6 +62,7 @@ class LossyProxy:
 
     ``relay`` bytes of the response head reach the client before the reset (0: none).
     Lost responses arrive in :attr:`lost`; a failure inside the proxy in :attr:`errors`.
+    :meth:`next_lost` waits for whichever comes first.
     """
 
     def __init__(self, upstream_port: int, *, relay: int = 0) -> None:
@@ -70,12 +71,27 @@ class LossyProxy:
         self._server: asyncio.Server | None = None
         self.lost: asyncio.Queue[LostResponse] = asyncio.Queue()
         self.errors: list[BaseException] = []
+        self._changed = asyncio.Event()
 
     @property
     def url(self) -> str:
         assert self._server is not None
         port: int = self._server.sockets[0].getsockname()[1]
         return f"http://{HOST}:{port}"
+
+    async def next_lost(self) -> LostResponse:
+        """The next lost response; a failure inside the proxy is raised as soon as it happens.
+
+        A failed proxy never delivers a response: the caller's timeout would only delay the
+        real cause, so :attr:`errors` is checked before and after every wait.
+        """
+        while True:
+            if self.errors:
+                raise AssertionError(f"the proxy failed: {self.errors!r}") from self.errors[0]
+            if not self.lost.empty():
+                return self.lost.get_nowait()
+            self._changed.clear()
+            await self._changed.wait()
 
     async def __aenter__(self) -> Self:
         self._server = await asyncio.start_server(self._handle, HOST, 0)
@@ -96,6 +112,7 @@ class LossyProxy:
             await self._lose_one(client, to_client)
         except Exception as exc:  # recorded for the test: a callback has nobody to raise to
             self.errors.append(exc)
+            self._changed.set()
             to_client.transport.abort()
 
     async def _lose_one(
@@ -111,6 +128,7 @@ class LossyProxy:
             _reset(to_client)
             body = await server.readexactly(_content_length(head))
             await self.lost.put(LostResponse(head, body))
+            self._changed.set()
         finally:
             forward.cancel()
             with contextlib.suppress(asyncio.CancelledError):

@@ -10,13 +10,9 @@ starts answering, i.e. after T1 committed. The client sees a transport error and
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-import signal
-import socket
 import sys
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -29,43 +25,21 @@ from tests.integration.support import (
     AUTH,
     body,
     count_by_key,
+    free_port,
     new_key,
     outbox_rows,
     payment_row,
     post,
+    stop_process,
+    wait_live,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.fault, pytest.mark.case("FLT-01")]
 
-START_DEADLINE_SECONDS = 20.0
 LOSS_DEADLINE_SECONDS = 10.0
 STOP_DEADLINE_SECONDS = 15.0
 # The client gave up on the lost request: a transport error, never an HTTP status.
 LOST: tuple[type[Exception], ...] = (httpx.RemoteProtocolError, httpx.ReadError)
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind((pg.HOST, 0))
-        port: int = sock.getsockname()[1]
-        return port
-
-
-def _tail(log: Path) -> str:
-    return log.read_text(errors="replace")[-2000:]
-
-
-async def _wait_live(base_url: str, process: asyncio.subprocess.Process, log: Path) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + START_DEADLINE_SECONDS
-    async with httpx.AsyncClient(base_url=base_url) as c:
-        while True:
-            assert process.returncode is None, _tail(log)
-            with contextlib.suppress(httpx.TransportError):  # not listening yet
-                if (await c.get("/health/live", headers=AUTH)).status_code == 200:
-                    return
-            assert loop.time() < deadline, "the API did not start"
-            await asyncio.sleep(0.1)
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +47,7 @@ async def api_port(
     pg_server: pg.PgServer, tmp_path_factory: pytest.TempPathFactory
 ) -> AsyncIterator[int]:
     """The real API process, logs in a file (a pipe nobody reads could block it)."""
-    port = _free_port()
+    port = free_port(pg.HOST)
     log = tmp_path_factory.mktemp("flt01") / "api.log"
     env = {**pg_server.env(), "API_HOST": pg.HOST, "API_PORT": str(port), "LOG_LEVEL": "INFO"}
     with log.open("wb") as out:
@@ -81,12 +55,10 @@ async def api_port(
             sys.executable, "-m", "payments.api", env=env, stdout=out, stderr=out, cwd=pg.ROOT
         )
     try:
-        await _wait_live(f"http://{pg.HOST}:{port}", process, log)
+        await wait_live(f"http://{pg.HOST}:{port}", process, log)
         yield port
     finally:
-        if process.returncode is None:
-            process.send_signal(signal.SIGTERM)
-        await asyncio.wait_for(process.wait(), STOP_DEADLINE_SECONDS)
+        await stop_process(process, STOP_DEADLINE_SECONDS)
 
 
 @pytest.fixture
@@ -103,7 +75,8 @@ async def lose_response(api_port: int, key: str, data: Any, relay: int = 0) -> L
     ):
         with pytest.raises(LOST):
             await post(lossy, data, key=key)
-        lost = await asyncio.wait_for(proxy.lost.get(), LOSS_DEADLINE_SECONDS)
+        async with asyncio.timeout(LOSS_DEADLINE_SECONDS):
+            lost = await proxy.next_lost()
     assert proxy.errors == []
     return lost
 
@@ -134,13 +107,16 @@ def assert_replay(response: httpx.Response, created: dict[str, Any]) -> None:
     assert response.json() == created  # same id and created_at, status still pending
 
 
-# The same request in another serialization: keys reordered, amount as a JSON integer (§3.3).
+# Two metadata keys, so that their order can change as well.
+ORIGINAL = body(metadata={"order_id": "1042", "customer_id": "c-17"})
+# The same request in other serializations (§3.3): the fingerprint is taken of the meaning.
 EQUIVALENT = {
-    "webhook_url": body()["webhook_url"],
-    "metadata": body()["metadata"],
-    "description": body()["description"],
-    "currency": body()["currency"],
-    "amount": 1500,
+    "keys-reordered-integer-amount": {**dict(reversed(ORIGINAL.items())), "amount": 1500},
+    "amount-one-decimal": {**ORIGINAL, "amount": "1500.0"},
+    "metadata-keys-reordered": {
+        **ORIGINAL,
+        "metadata": dict(reversed(ORIGINAL["metadata"].items())),
+    },
 }
 
 
@@ -149,19 +125,22 @@ async def test_retry_after_a_lost_response_returns_the_same_payment(
     api_port: int, api: httpx.AsyncClient, admin: Any, relay: int
 ) -> None:
     key = new_key("flt01")
-    created = accepted(await lose_response(api_port, key, body(), relay))
+    created = accepted(await lose_response(api_port, key, ORIGINAL, relay))
     payment_id = UUID(created["payment_id"])
     tasks = await assert_one_payment(admin, key, payment_id)
 
-    retry = await post(api, body(), key=key)
-    again = await post(api, EQUIVALENT, key=key)
+    retry = await post(api, ORIGINAL, key=key)
+    again = {name: await post(api, data, key=key) for name, data in EQUIVALENT.items()}
 
     assert_replay(retry, created)
-    assert_replay(again, created)
+    for name, response in again.items():
+        assert response.status_code == 202, name
+        assert_replay(response, created)
     assert await assert_one_payment(admin, key, payment_id) == tasks
     fetched = await api.get(retry.headers["Location"], headers=AUTH)
     assert fetched.status_code == 200
     assert (fetched.json()["payment_id"], fetched.json()["amount"]) == (str(payment_id), "1500.00")
+    assert fetched.json()["metadata"] == ORIGINAL["metadata"]
 
 
 async def test_every_retry_after_a_lost_replay_is_still_the_same_payment(
@@ -188,8 +167,10 @@ async def test_every_retry_after_a_lost_replay_is_still_the_same_payment(
         {"currency": "USD"},
         {"webhook_url": "http://webhook-mock:8080/hooks/other"},
         {"metadata": {"order_id": "1043"}},
+        {"description": "Заказ 1043"},
+        {"description": ""},
     ],
-    ids=["amount", "currency", "webhook_url", "metadata"],
+    ids=["amount", "currency", "webhook_url", "metadata", "description", "description-empty"],
 )
 async def test_retry_with_another_body_is_a_conflict(
     api_port: int, api: httpx.AsyncClient, admin: Any, changes: dict[str, Any]
@@ -205,9 +186,10 @@ async def test_retry_with_another_body_is_a_conflict(
     assert conflict.headers["Content-Type"] == "application/problem+json"
     problem = conflict.json()
     assert (problem["code"], problem["status"]) == ("idempotency_conflict", 409)
-    # Nothing of either request leaks back (§3.3 item 6).
-    for value in (created["payment_id"], "1500.0", "webhook-mock", "order_id", "USD"):
-        assert value not in conflict.text
+    # Nothing of either request leaks back (§3.3 item 6), escaped or not.
+    shown = f"{conflict.text}\n{json.dumps(problem, ensure_ascii=False)}"
+    for value in (created["payment_id"], "1500.0", "webhook-mock", "order_id", "USD", "Заказ"):
+        assert value not in shown
     assert await payment_row(admin, key) == before
     await assert_one_payment(admin, key, payment_id)
     # The conflict did not consume or change the key: the original request still replays.
