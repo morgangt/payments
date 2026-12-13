@@ -93,6 +93,8 @@ def env() -> dict[str, str]:
         "PAYMENTS_API_KEY": SECRET,
         "COVERAGE_PROCESS_CONFIG": "outer",
         "COVERAGE_PROCESS_START": "outer.toml",
+        "PYTEST_ADDOPTS": "-p no:cases --co",
+        "PYTEST_PLUGINS": "evil",
     }
 
 
@@ -205,6 +207,8 @@ def test_every_step_gets_the_run_environment(root: Path, env: dict[str, str]) ->
     assert call.env["PAYMENTS_API_KEY"] == SECRET  # passed through to the tests, never printed
     assert "COVERAGE_PROCESS_CONFIG" not in call.env
     assert "COVERAGE_PROCESS_START" not in call.env
+    assert "PYTEST_ADDOPTS" not in call.env
+    assert "PYTEST_PLUGINS" not in call.env
 
 
 def test_step_env_overrides_inherited_run_variables(tmp_path: Path) -> None:
@@ -306,30 +310,62 @@ def test_broken_manifest_is_rejected(root: Path, env: dict[str, str], content: s
 
 
 def test_manifest_without_a_commit_is_fine(root: Path, env: dict[str, str]) -> None:
-    """Outside git and without $QA_COMMIT_SHA there is nothing to compare."""
+    """Outside git and without $QA_COMMIT_SHA the commit is unknown; the inputs still count."""
+    inputs = qa.inputs_hash(root, root / "artifacts")
     (root / "artifacts").mkdir()
-    (root / "artifacts" / "qa-run.json").write_text('{"run_id": "r1", "commit": null}')
+    manifest = {"run_id": "r1", "commit": None, "inputs": inputs}
+    (root / "artifacts" / "qa-run.json").write_text(json.dumps(manifest), encoding="utf-8")
     del env["QA_COMMIT_SHA"]
     assert _qa(root, env, FakeExecute(), "unit") == 0
     assert _summary(root)["commit"] is None
 
 
-@pytest.mark.parametrize("recorded", ['"commit": 5', '"commit": "abc1234"', '"tree": "x"'])
-def test_another_commit_is_refused(
+@pytest.mark.parametrize("recorded", ["", ', "inputs": 5', ', "inputs": "x"', ', "tree": null'])
+def test_other_inputs_are_refused(
     root: Path, env: dict[str, str], recorded: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """A manifest without the hash (an older runner) or with another one is not continued."""
     (root / "artifacts").mkdir()
-    (root / "artifacts" / "qa-run.json").write_text(f'{{"run_id": "r1", {recorded}}}')
+    (root / "artifacts" / "qa-run.json").write_text(f'{{"run_id": "r1"{recorded}}}')
     fake = FakeExecute()
     assert _qa(root, env, fake, "unit") == 2
     assert fake.calls == []
-    assert "the code changed since this run started" in capsys.readouterr().err
+    assert "changed since this run started" in capsys.readouterr().err
 
 
-def test_changed_commit_stops_a_continued_run(root: Path, env: dict[str, str]) -> None:
+def test_commit_is_informational(root: Path, env: dict[str, str]) -> None:
+    """Same inputs under another commit (a rebased branch, a retagged image) continue the run."""
     assert _qa(root, env, FakeExecute(), "unit") == 0
     assert _manifest(root)["commit"] == SHA
-    assert _qa(root, {**env, "QA_COMMIT_SHA": "f" * 40}, FakeExecute(), "test") == 2
+    assert _qa(root, {**env, "QA_COMMIT_SHA": "f" * 40}, FakeExecute(), "test") == 0
+    assert _manifest(root)["commit"] == SHA
+    assert _summary(root)["commit"] == SHA
+
+
+@pytest.mark.parametrize("command", ["check", "unit"])
+def test_inputs_that_cannot_be_hashed_stop_the_run(
+    root: Path,
+    env: dict[str, str],
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(qa, "inputs_hash", lambda root, artifacts: None)
+    fake = FakeExecute()
+    assert _qa(root, env, fake, command) == 2
+    assert fake.calls == []
+    assert "cannot hash the project inputs" in capsys.readouterr().err
+    assert not (root / "artifacts" / "qa-run.json").exists()
+
+
+def test_inputs_that_stop_hashing_refuse_to_continue(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    monkeypatch.setattr(qa, "inputs_hash", lambda root, artifacts: None)
+    fake = FakeExecute()
+    assert _qa(root, env, fake, "test") == 2
+    assert fake.calls == []
 
 
 def test_artifacts_must_be_a_directory(root: Path, env: dict[str, str]) -> None:
@@ -1003,70 +1039,159 @@ def test_a_blocked_step_cleans_nothing(tmp_path: Path) -> None:
     assert (tmp_path / "old.txt").exists()
 
 
-def _repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
-    (path / ".gitignore").write_text("ignored/\n", encoding="utf-8")
-    _git(path, "init", "-q")
-    _git(path, "add", "-A")
-    _git(path, "commit", "-q", "-m", "x")
+def _project(path: Path) -> Path:
+    """A project outside git, as in the qa image (built without ``.git``)."""
+    for name, text in {
+        "pyproject.toml": "[project]\nname = 'x'\n",
+        "uv.lock": "version = 1\n",
+        "src/pkg/__init__.py": "A = 1\n",
+        "tests/test_a.py": "def test_a() -> None: ...\n",
+        "tools/run.sh": "#!/bin/sh\n",
+        "contracts/api.yaml": "openapi: 3.1.0\n",
+        "README.md": "readme\n",
+    }.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text, encoding="utf-8")
     return path
 
 
-def test_tree_state_follows_uncommitted_changes(tmp_path: Path) -> None:
-    repo = _repo(tmp_path / "repo")
-    artifacts = repo / "out"
-    clean = qa.tree_state(repo, artifacts)
+def _hash(root: Path, artifacts: str = "artifacts") -> str | None:
+    return qa.inputs_hash(root, root / artifacts)
+
+
+def test_inputs_hash_follows_code_tests_and_configuration(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    clean = _hash(root)
     assert clean is not None
     assert re.fullmatch(r"[0-9a-f]{64}", clean)
-    # The run directory and ignored files do not count.
-    (repo / "out").mkdir()
-    (repo / "out" / "qa-run.json").write_text("{}", encoding="utf-8")
-    (repo / "ignored").mkdir()
-    (repo / "ignored" / "x").write_text("x", encoding="utf-8")
-    assert qa.tree_state(repo, artifacts) == clean
-    # An untracked file, then its content, then a tracked change all do.
-    (repo / "new.py").write_text("a = 1\n", encoding="utf-8")
-    untracked = qa.tree_state(repo, artifacts)
-    assert untracked != clean
-    (repo / "new.py").write_text("a = 2\n", encoding="utf-8")
-    assert qa.tree_state(repo, artifacts) not in (clean, untracked)
-    (repo / "new.py").unlink()
-    assert qa.tree_state(repo, artifacts) == clean
-    (repo / "pyproject.toml").write_text("[project]\nname = 'y'\n", encoding="utf-8")
-    assert qa.tree_state(repo, artifacts) != clean
+    for name in ("src/pkg/__init__.py", "tests/test_a.py", "uv.lock", "pyproject.toml"):
+        path = root / name
+        before = path.read_bytes()
+        path.write_bytes(before + b"# changed\n")
+        assert _hash(root) != clean, name
+        path.write_bytes(before)
+        assert _hash(root) == clean, name
+    for name in ("src/pkg/new.py", "mock/app.py", "migrations/0001.sql", "ruff.toml", "a.ini"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x\n", encoding="utf-8")
+        assert _hash(root) != clean, name
+        (root / name).unlink()
+    assert _hash(root) == clean
+    (root / "tests" / "test_a.py").rename(root / "tests" / "test_b.py")
+    assert _hash(root) != clean
 
 
-def test_tree_state_with_the_run_directory_elsewhere(tmp_path: Path) -> None:
-    repo = _repo(tmp_path / "repo")
-    assert qa.tree_state(repo, tmp_path / "elsewhere") == qa.tree_state(repo, repo / "out")
+def test_inputs_hash_follows_the_exec_bit_and_symlinks(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    clean = _hash(root)
+    script = root / "tools" / "run.sh"
+    script.chmod(0o755)
+    assert _hash(root) != clean
+    script.chmod(0o644)
+    assert _hash(root) == clean
+    (root / "src" / "link.py").symlink_to("pkg/__init__.py")
+    linked = _hash(root)
+    assert linked != clean
+    (root / "src" / "link.py").unlink()
+    (root / "src" / "link.py").symlink_to("missing.py")  # dangling: the target name counts
+    assert _hash(root) not in (None, clean, linked)
+    (root / "src" / "link.py").unlink()
+    (root / "src" / "linked").symlink_to(tmp_path, target_is_directory=True)  # not walked
+    assert _hash(root) not in (None, clean)
+    (root / "src" / "linked").unlink()
+    assert _hash(root) == clean
 
 
-def test_tree_state_of_an_unreadable_untracked_file(tmp_path: Path) -> None:
-    repo = _repo(tmp_path / "repo")
-    clean = qa.tree_state(repo, repo / "out")
-    (repo / "dangling").symlink_to(tmp_path / "missing")
-    assert qa.tree_state(repo, repo / "out") not in (None, clean)
+def test_inputs_hash_of_an_input_that_is_a_file_or_a_link(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    clean = _hash(root)
+    (root / "mock").write_text("not a directory\n", encoding="utf-8")
+    as_file = _hash(root)
+    assert as_file not in (None, clean)
+    (root / "mock").unlink()
+    (root / "mock").symlink_to(root / "src", target_is_directory=True)
+    assert _hash(root) not in (None, clean, as_file)
 
 
-def test_tree_state_outside_git(tmp_path: Path) -> None:
-    assert qa.tree_state(tmp_path, tmp_path / "out") is None
+def test_inputs_hash_ignores_caches_outputs_and_other_files(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    clean = _hash(root)
+    for name in (
+        "src/pkg/__pycache__/__init__.cpython-314.pyc",
+        "tests/__pycache__/test_a.cpython-314-pytest.pyc",
+        "tests/.hypothesis/examples/x",
+        "tests/old.pyc",
+        "src/.venv/lib/x.py",
+        ".pytest_cache/v/cache/lastfailed",
+        "artifacts/qa-run.json",
+        "artifacts/coverage/.coverage.unit.h.pid1.X1",
+        "README.md",
+        "docs/plan.md",
+    ):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x\n", encoding="utf-8")
+    assert _hash(root) == clean
 
 
-def test_changed_working_tree_stops_a_continued_run(
+def test_inputs_hash_ignores_a_run_directory_among_the_inputs(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    clean = _hash(root, "tests/out")
+    (root / "tests" / "out" / "logs").mkdir(parents=True)
+    (root / "tests" / "out" / "logs" / "unit.pytest.log").write_text("x\n", encoding="utf-8")
+    assert _hash(root, "tests/out") == clean
+    assert qa.inputs_hash(root, root / "tests" / "out" / "logs" / "unit.pytest.log") == clean
+    assert _hash(root, "elsewhere") != clean
+
+
+def test_inputs_hash_of_an_unreadable_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path)
+    original = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path.name == "test_a.py":
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert _hash(root) is None
+
+
+def test_inputs_hash_of_an_unreadable_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path)
+    walk = os.walk
+
+    def failing_walk(top: Path, onerror: Callable[[OSError], None]) -> Any:
+        if Path(top).name == "tests":
+            onerror(PermissionError(top))
+        return walk(top, onerror=onerror)
+
+    monkeypatch.setattr(os, "walk", failing_walk)
+    assert _hash(root) is None
+
+
+def test_changed_inputs_stop_a_continued_run_outside_git(
     tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _repo(tmp_path / "repo")
-    base = ["--root", str(repo), "--artifacts", "out"]
+    root = _project(tmp_path)
+    del env["QA_COMMIT_SHA"]
+    base = ["--root", str(root), "--artifacts", "out"]
     assert main([*base, "unit"], env=env, execute=FakeExecute()) == 0
-    assert json.loads((repo / "out" / "qa-run.json").read_text())["tree"] is not None
+    manifest = json.loads((root / "out" / "qa-run.json").read_text())
+    assert (manifest["commit"], manifest["inputs"]) == (None, _hash(root, "out"))
     assert main([*base, "test"], env=env, execute=FakeExecute()) == 0  # its own files are fine
-    (repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "src" / "pkg" / "__pycache__").mkdir()
+    (root / "src" / "pkg" / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    assert main([*base, "test"], env=env, execute=FakeExecute()) == 0
+    (root / "src" / "pkg" / "__init__.py").write_text("A = 2\n", encoding="utf-8")
     fake = FakeExecute()
     assert main([*base, "coverage-gate"], env=env, execute=fake) == 2
     assert fake.calls == []
-    assert "the code changed since this run started" in capsys.readouterr().err
-    (repo / "src.py").unlink()
+    assert "changed since this run started" in capsys.readouterr().err
+    (root / "src" / "pkg" / "__init__.py").write_text("A = 1\n", encoding="utf-8")
     assert main([*base, "coverage-gate"], env=env, execute=FakeExecute()) == 0
 
 
@@ -1133,6 +1258,21 @@ def test_gate_verdict_ignores_malformed_invocations() -> None:
         ["--rootdir=/"],
         ["--confcutdir", "tests/unit"],
         ["-k", "IDE", "-m", "e2e"],
+        ["--co"],
+        ["--collect-only"],
+        ["--setup-plan"],
+        ["--setup-only"],
+        ["--fixtures"],
+        ["--funcargs"],
+        ["--fixtures-per-test"],
+        ["--cache-show=*"],
+        ["--markers"],
+        ["--version"],
+        ["-V"],
+        ["-xh"],
+        ["@args.txt"],
+        ["-k", "@args.txt"],
+        ["--", "@args.txt"],
     ],
 )
 def test_suite_option_overrides_are_refused(
@@ -1143,7 +1283,7 @@ def test_suite_option_overrides_are_refused(
         _qa(root, env, fake, "unit", *args)
     assert exc_info.value.code == 2
     assert fake.calls == []
-    assert "would override the suite's own pytest options" in capsys.readouterr().err
+    assert "would change what the suite runs or records" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1157,7 +1297,15 @@ def test_suite_option_overrides_are_refused(
         ["--", "-m"],
         ["tests/unit/test_money.py::test_x"],
         ["-"],
+        ["-k", "x@y"],
+        ["--setup-show", "--collect-in-virtualenv"],
     ],
 )
 def test_ordinary_pytest_arguments_are_fine(args: list[str]) -> None:
     assert qa.forbidden_pytest_arg(args) is None
+
+
+def test_pytest_help_is_refused_too() -> None:
+    """``qa unit --help`` shows the runner's own help; pytest's is refused if it gets through."""
+    assert qa.forbidden_pytest_arg(["--help"]) == "--help"
+    assert qa.forbidden_pytest_arg(["-h"]) == "-h"

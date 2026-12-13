@@ -22,21 +22,24 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
 
 Arguments after ``unit``, ``test`` and ``e2e`` go to pytest (``qa test -k IDE``); options that
 would change what the suite runs or records (``-m``, ``-p``, ``-c``, ``-o``, ``--junitxml``,
-``--noconftest``, ``--rootdir``, ...) are refused, and the suite's own options come last.
+``--noconftest``, ``--rootdir``, ``--collect-only``, ``@argsfile``, ...) are refused, the
+suite's own options come last, and ``PYTEST_ADDOPTS``/``PYTEST_PLUGINS`` are not passed on.
 
 **Run directory.** Reports and coverage data go to ``--artifacts`` (``$ARTIFACTS_DIR``,
 ``artifacts`` by default), which CI mounts and empties before ``qa check``. ``check`` and
 ``all`` start a run and refuse a directory that is not empty (§9.4). They write
 ``qa-run.json`` with a fresh run ID (``$QA_RUN_ID`` when CI sets one, otherwise UTC time plus
-random hex), the commit SHA and a hash of uncommitted changes (tracked diff plus untracked
-files outside the run directory). The other commands continue that run, or start one in an
-empty directory; they refuse to continue when the commit or the working tree differs, so
-results of code that no longer exists are never mixed in. Every pytest process gets the run
+random hex), the commit SHA when known (informational) and a content hash of the run's inputs
+(``inputs_hash``: code, tests, configuration, lock file). The hash needs no git, so it also
+works in the qa image, which is built without ``.git``. The other commands continue that run,
+or start one in an empty directory; they refuse to continue when the inputs differ (a rebuilt
+image with changed code) or cannot be hashed, so results of code that no longer exists are
+never mixed in. Every pytest process gets the run
 ID, so ``cases_report`` never merges results of another run, and every suite first deletes its
 own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``,
 ``junit/<suite>.xml``), so a re-run replaces them. Layout::
 
-    qa-run.json  qa-summary.json        run ID, commit, tree hash; every step and its status
+    qa-run.json  qa-summary.json        run ID, commit, inputs hash; every step and status
     logs/<command>.<step>.log           full output of each step (lint and mypy included)
     junit/<suite>.xml  cases/<suite>-<pid>.json   JUnit XML and per-process case results
     coverage/.coverage.<suite>.<host>.pid<pid>.<random>   one data file per measured process
@@ -74,6 +77,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -121,12 +125,36 @@ _FORBIDDEN_LONG: Final = frozenset(
         "--override-ini",
         "--rootdir",
         "--confcutdir",
+        # Options that run no tests at all but would still exit 0 or 5.
+        "--co",
+        "--collect-only",
+        "--setup-plan",
+        "--setup-only",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--cache-show",
+        "--markers",
+        "--version",
+        "--help",
     }
 )
-_FORBIDDEN_SHORT: Final = frozenset("mpco")
+_FORBIDDEN_SHORT: Final = frozenset("mpcohV")
 _VALUE_SHORT: Final = frozenset("kmpcorW")  # the rest of the cluster is the option's value
-# Variables of an outer coverage process; a suite is measured by its own ``coverage run``.
-_OUTER_COVERAGE: Final = ("COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG")
+# Inputs of a run (``inputs_hash``): what the suites import, collect or are configured by.
+INPUT_DIRS: Final = ("src", "tests", "mock", "tools", "migrations", "contracts")
+INPUT_GLOBS: Final = ("*.toml", "*.ini", "*.cfg", "*.lock", "conftest.py", ".python-version")
+_SKIP_DIRS: Final = frozenset(
+    {"__pycache__", ".venv", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".hypothesis"}
+)
+# Variables dropped from every step: an outer coverage process (a suite is measured by its own
+# ``coverage run``) and pytest options or plugins that would bypass the suite's own options.
+_DROPPED_ENV: Final = (
+    "COVERAGE_PROCESS_START",
+    "COVERAGE_PROCESS_CONFIG",
+    "PYTEST_ADDOPTS",
+    "PYTEST_PLUGINS",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +206,7 @@ class Run:
     artifacts: Path
     run_id: str
     commit: str | None
-    tree: str | None = None
+    inputs: str | None = None
     python: str = sys.executable
 
     def path(self, *parts: str) -> str:
@@ -242,8 +270,8 @@ def execute(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log: Path
 
 
 def step_env(run: Run, base: Mapping[str, str], extra: Mapping[str, str]) -> dict[str, str]:
-    """Environment of a step: ``base`` without outer coverage variables, plus the run's own."""
-    env = {key: value for key, value in base.items() if key not in _OUTER_COVERAGE}
+    """Environment of a step: ``base`` without ``_DROPPED_ENV``, plus the run's own."""
+    env = {key: value for key, value in base.items() if key not in _DROPPED_ENV}
     env.update(
         QA_RUN_ID=run.run_id,
         ARTIFACTS_DIR=str(run.artifacts),
@@ -322,7 +350,13 @@ def check_steps(run: Run) -> list[Step]:
 
 
 def forbidden_pytest_arg(args: Sequence[str]) -> str | None:
-    """The first user argument that would override a suite option, if any."""
+    """The first user argument that would override a suite option or run no tests, if any.
+
+    ``@file`` is refused anywhere, even after ``--`` or as an option's value: pytest expands
+    argument files before it parses anything, and such a file could hold any option.
+    """
+    if (argsfile := next((arg for arg in args if arg.startswith("@")), None)) is not None:
+        return argsfile
     for arg in args:
         if arg == "--":
             break
@@ -458,36 +492,70 @@ def commit_sha(root: Path, env: Mapping[str, str]) -> str | None:
     return sha if _COMMIT_RE.fullmatch(sha) else None
 
 
-def tree_state(root: Path, artifacts: Path) -> str | None:
-    """SHA-256 of uncommitted changes: the diff against HEAD plus untracked, non-ignored files.
+def _inside(path: Path, directory: Path) -> bool:
+    return path == directory or directory in path.parents
 
-    Files under ``artifacts`` are left out, since the run itself writes there. ``None`` outside a
-    git work tree (an image without ``.git``), where the commit from the environment is all
-    there is.
-    """
-    diff = _git(root, "diff", "HEAD", "--binary", "--no-color", "--no-ext-diff", "--no-textconv")
-    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    if diff is None or others is None:
-        return None
-    try:
-        skip: str | None = artifacts.relative_to(root).as_posix() + "/"
-    except ValueError:
-        skip = None
-    digest = hashlib.sha256(diff)
-    for raw in sorted(name for name in others.split(b"\0") if name):
-        name = raw.decode("utf-8", "surrogateescape")
-        if skip is not None and name.startswith(skip):
+
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _input_files(root: Path, artifacts: Path) -> list[Path]:
+    files = [path for pattern in INPUT_GLOBS for path in root.glob(pattern)]
+    for name in INPUT_DIRS:
+        top = root / name
+        if not top.is_dir() or top.is_symlink():
+            files.extend([top] if top.is_symlink() or top.exists() else [])
             continue
-        digest.update(raw + b"\0")
-        try:
-            digest.update(hashlib.sha256((root / name).read_bytes()).digest())
-        except OSError:
-            digest.update(b"unreadable")
+        for directory, dirs, names in os.walk(top, onerror=_raise):
+            here = Path(directory)
+            if _inside(here, artifacts):
+                dirs.clear()
+                continue
+            dirs[:] = [item for item in dirs if item not in _SKIP_DIRS]
+            files.extend(here / item for item in dirs if (here / item).is_symlink())  # not walked
+            files.extend(here / item for item in names if not item.endswith((".pyc", ".pyo")))
+    return [path for path in files if not _inside(path, artifacts)]
+
+
+def inputs_hash(root: Path, artifacts: Path) -> str | None:
+    """SHA-256 over everything the suites read: code, tests, configuration and the lock file.
+
+    Covers ``INPUT_DIRS`` and the top-level ``INPUT_GLOBS`` files: for each file in sorted
+    order its relative path, whether it is executable (or a symlink, then its target) and the
+    SHA-256 of its bytes. Caches (``__pycache__``, ``.venv``, ...) and the run directory are left
+    out. It needs no git, so it also works in the qa image, which is built without ``.git``.
+    ``None`` when a file or directory cannot be read.
+    """
+    digest = hashlib.sha256()
+    try:
+        files = sorted(set(_input_files(root, artifacts)))
+        for path in files:
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                kind, content = b"l", os.fsencode(path.readlink())
+            else:
+                kind = b"x" if info.st_mode & 0o111 else b"-"
+                content = path.read_bytes()
+            name = os.fsencode(path.relative_to(root).as_posix())
+            digest.update(name + b"\0" + kind + hashlib.sha256(content).digest())
+    except OSError:
+        return None
     return digest.hexdigest()
 
 
 def _is_empty(directory: Path) -> bool:
     return not directory.exists() or (directory.is_dir() and not any(directory.iterdir()))
+
+
+def _hash_or_refuse(root: Path, artifacts: Path) -> str:
+    inputs = inputs_hash(root, artifacts)
+    if inputs is None:
+        raise UsageError(
+            "cannot hash the project inputs (an unreadable file?), so a continued run could"
+            " not be told apart from changed code"
+        )
+    return inputs
 
 
 def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool) -> Run:
@@ -504,13 +572,14 @@ def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool
             run_id = validate_run_id(data.get("run_id") if isinstance(data, dict) else None)
             if wanted is not None and wanted != run_id:
                 raise UsageError(f"QA_RUN_ID {wanted!r} differs from the run in {manifest}")
-            commit, tree = commit_sha(root, env), tree_state(root, artifacts)
-            if (data.get("commit"), data.get("tree")) != (commit, tree):
+            inputs = _hash_or_refuse(root, artifacts)
+            if data.get("inputs") != inputs:
                 raise UsageError(
-                    "the code changed since this run started (commit or uncommitted changes);"
+                    "the code, tests or configuration changed since this run started;"
                     " start a new run in an empty directory"
                 )
-            return Run(root, artifacts, run_id, commit, tree)
+            commit = data.get("commit")
+            return Run(root, artifacts, run_id, commit if isinstance(commit, str) else None, inputs)
         if not _is_empty(artifacts):
             raise UsageError(
                 f"{artifacts} is not empty: every run starts with an empty directory"
@@ -521,10 +590,11 @@ def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool
         raise UsageError(f"run ID: {exc}") from None
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise UsageError(f"{manifest}: cannot read ({exc.__class__.__name__})") from None
-    run = Run(root, artifacts, run_id, commit_sha(root, env), tree_state(root, artifacts))
+    inputs = _hash_or_refuse(root, artifacts)
+    run = Run(root, artifacts, run_id, commit_sha(root, env), inputs)
     for name in ("cases", "coverage", "junit", "logs"):
         (artifacts / name).mkdir(parents=True, exist_ok=True)
-    payload = {"run_id": run_id, "started_at": _now(), "commit": run.commit, "tree": run.tree}
+    payload = {"run_id": run_id, "started_at": _now(), "commit": run.commit, "inputs": inputs}
     _write_json(manifest, payload)
     return run
 
@@ -662,7 +732,7 @@ def main(
     if extra and command not in SUITES:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if (refused := forbidden_pytest_arg(extra)) is not None:
-        parser.error(f"{refused!r} would override the suite's own pytest options")
+        parser.error(f"{refused!r} would change what the suite runs or records")
     env = os.environ if env is None else env
     root = (args.root or Path.cwd()).resolve()
     artifacts = root / (args.artifacts or Path(env.get("ARTIFACTS_DIR") or "artifacts"))
