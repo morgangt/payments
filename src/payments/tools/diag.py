@@ -14,7 +14,9 @@ payments; outbox rows older than 30 days (§4.4); delivery time p50/p95 over a r
 the Publisher's ``LISTEN`` connection; depths of ``payments.new`` and ``payments.dlq``.
 ``--payment`` accepts a ``payment_id``, a ``message_id`` (outbox ``id``, also the DLQ message
 ID), an ``event_id`` or a ``request_id``, which is how the IDs of §6.4 are correlated; an ID
-that matches several payments lists each of them.
+that matches several payments lists each of them, at most ten, and says so when there were
+more. The first three are looked up by index; ``request_id`` has none, so the outbox is
+scanned for it only when no other ID matched.
 
 Thresholds checked (the exit code reflects them):
 
@@ -247,9 +249,15 @@ class Delivery:
 class Connections:
     """Other client sessions of this database, and the Publisher's ``LISTEN`` connections.
 
-    The ``LISTEN`` connection is recognised by its ``application_name``: its last statement
-    is the periodic ``SELECT 1`` probe, and the statement of another role's session is hidden
-    without ``pg_read_all_stats``, while ``application_name`` is visible to every role.
+    The ``LISTEN`` connection is recognised by its ``application_name`` and the worker's role
+    (``usename``): its last statement is the periodic ``SELECT 1`` probe, and the statement of
+    another role's session is hidden without ``pg_read_all_stats``, while ``application_name``
+    and ``usename`` are visible to every role. The application name alone could be set by any
+    client of the database. Both numbers are shown only, no check depends on them.
+
+    ``total`` is approximate when the diagnostic role is not the session's own: the backend
+    type of another role's session is hidden as well, so a background process working in this
+    database (an autovacuum worker, a parallel worker) counts as a client.
     """
 
     total: int
@@ -472,11 +480,20 @@ def payments_exit_code(reports: Sequence[PaymentReport]) -> int:
 # --- sources -------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class Matches:
+    """Payments found for one ID, in ``payment_id`` order; may be empty."""
+
+    reports: tuple[PaymentReport, ...] = ()
+    # More than MAX_MATCHES payments matched: only the first MAX_MATCHES are in ``reports``.
+    truncated: bool = False
+
+
 class Database(Protocol):
     async def summary(self, *, stuck_limit: int, window_seconds: int) -> DbSummary: ...
 
-    async def payments(self, ident: UUID) -> tuple[PaymentReport, ...]:
-        """Payments matched by any of their IDs, at most :data:`MAX_MATCHES`; may be empty."""
+    async def payments(self, ident: UUID) -> Matches:
+        """Payments matched by any of their IDs, at most :data:`MAX_MATCHES` of them."""
         ...
 
 
@@ -534,7 +551,8 @@ _DELIVERY = text(
 )
 _CONNECTIONS = text(
     """
-    SELECT count(*), count(*) FILTER (WHERE application_name = :listen_name)
+    SELECT count(*),
+           count(*) FILTER (WHERE application_name = :listen_name AND usename = :listen_role)
       FROM pg_stat_activity
      WHERE datname = current_database()
        AND coalesce(backend_type, 'client backend') = 'client backend'
@@ -560,14 +578,24 @@ _ORPHANED = text(
        AND p.updated_at < now() - make_interval(secs => :orphaned_seconds)
     """
 )
-# request_id has no index: that branch scans the outbox, bounded by the statement timeout.
+# Lookups by an ID: first the indexed ones (payments.id, payments.event_id, outbox.id), so a
+# payment_id, event_id or message_id never scans a table. request_id has no index: only when
+# nothing matched is the outbox scanned for it, bounded by the statement timeout. Each query
+# takes one row more than is shown, to tell a full list from a cut one.
 _FIND_PAYMENTS = text(
     """
     SELECT payment_id FROM (
         SELECT id AS payment_id FROM payments WHERE id = :ident OR event_id = :ident
         UNION
-        SELECT payment_id FROM outbox WHERE id = :ident OR request_id = :ident
+        SELECT payment_id FROM outbox WHERE id = :ident
     ) AS found
+    ORDER BY payment_id
+    LIMIT :limit
+    """
+)
+_FIND_BY_REQUEST = text(
+    """
+    SELECT DISTINCT payment_id FROM outbox WHERE request_id = :ident
     ORDER BY payment_id
     LIMIT :limit
     """
@@ -628,8 +656,10 @@ async def read_only(engine: AsyncEngine) -> AsyncIterator[AsyncConnection]:
 
 
 class PostgresDatabase:
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, *, worker_role: str = "payments_worker") -> None:
+        """``worker_role``: the role of the Publisher's ``LISTEN`` session (see Connections)."""
         self.engine = engine
+        self.worker_role = worker_role
 
     async def summary(self, *, stuck_limit: int, window_seconds: int) -> DbSummary:
         stuck = {"stuck_seconds": float(STUCK_AFTER_SECONDS), "limit": stuck_limit}
@@ -651,9 +681,8 @@ class PostgresDatabase:
             delivered, p50, p95 = (
                 await db.execute(_DELIVERY, {"window_seconds": float(window_seconds)})
             ).one()
-            total, listening = (
-                await db.execute(_CONNECTIONS, {"listen_name": LISTEN_APPLICATION_NAME})
-            ).one()
+            listen = {"listen_name": LISTEN_APPLICATION_NAME, "listen_role": self.worker_role}
+            total, listening = (await db.execute(_CONNECTIONS, listen)).one()
             process, send = (
                 await db.execute(_ORPHANED, {"orphaned_seconds": float(ORPHANED_AFTER_SECONDS)})
             ).one()
@@ -671,16 +700,19 @@ class PostgresDatabase:
             orphaned={TaskKind.PAYMENT_PROCESS.value: process, TaskKind.WEBHOOK_SEND.value: send},
         )
 
-    async def payments(self, ident: UUID) -> tuple[PaymentReport, ...]:
+    async def payments(self, ident: UUID) -> Matches:
+        params = {"ident": ident, "limit": MAX_MATCHES + 1}
         async with read_only(self.engine) as db:
             now = (await db.execute(_NOW)).scalar_one()
-            found = await db.execute(_FIND_PAYMENTS, {"ident": ident, "limit": MAX_MATCHES})
+            found = (await db.execute(_FIND_PAYMENTS, params)).scalars().all()
+            if not found:
+                found = (await db.execute(_FIND_BY_REQUEST, params)).scalars().all()
             reports = []
-            for payment_id in found.scalars().all():
+            for payment_id in found[:MAX_MATCHES]:
                 info = (await db.execute(_PAYMENT, {"payment_id": payment_id})).one()
                 chain = (await db.execute(_CHAIN, {"payment_id": payment_id})).all()
                 reports.append(_report(now, info, chain))
-        return tuple(reports)
+        return Matches(tuple(reports), truncated=len(found) > MAX_MATCHES)
 
 
 def _report(now: datetime, info: Any, chain: Sequence[Any]) -> PaymentReport:
@@ -1022,12 +1054,13 @@ def _payment_json(info: PaymentInfo) -> dict[str, Any]:
     }
 
 
-def payments_json(reports: Sequence[PaymentReport]) -> str:
-    """Every payment matched by one ID; usually exactly one."""
+def payments_json(reports: Sequence[PaymentReport], *, truncated: bool = False) -> str:
+    """Every payment matched by one ID, usually exactly one; ``truncated``: more matched."""
     document = {
         "generated_at": format_timestamp(reports[0].now),
         "exit_code": payments_exit_code(reports),
         "matches": len(reports),
+        "truncated": truncated,
         "payments": [
             {
                 "payment": _payment_json(report.payment),
@@ -1084,10 +1117,13 @@ def payment_table(report: PaymentReport) -> str:
     return "\n".join(lines)
 
 
-def payments_table(reports: Sequence[PaymentReport]) -> str:
+def payments_table(reports: Sequence[PaymentReport], *, truncated: bool = False) -> str:
     tables = [payment_table(report) for report in reports]
-    if len(reports) > 1:
-        tables.insert(0, f"the ID matches {len(reports)} payments (at most {MAX_MATCHES} shown)")
+    shown = len(reports)
+    if truncated:
+        tables.insert(0, f"the ID matches more than {shown} payments: only the first {shown} shown")
+    elif len(reports) > 1:
+        tables.insert(0, f"the ID matches {len(reports)} payments")
     return "\n\n".join(tables)
 
 
@@ -1111,8 +1147,8 @@ def log_summary(
         by_status=payments.by_failure_code,
     )
     log.info("diag.payments.webhook", count=payments.total, by_status=payments.by_webhook_status)
-    log.info("diag.outbox.kind", count=outbox.total, by_status=outbox.by_kind)
-    log.info("diag.outbox.retries", count=sum(outbox.retries.values()), by_status=outbox.retries)
+    log.info("diag.outbox.kind", count=outbox.total, by_kind=outbox.by_kind)
+    log.info("diag.outbox.retries", count=sum(outbox.retries.values()), by_kind=outbox.retries)
     _emit(
         log.info,
         "diag.outbox",
@@ -1140,7 +1176,7 @@ def log_summary(
         p95_ms=_ms(summary.delivery.p95_seconds),
     )
     (log.warning if summary.orphaned_count else log.info)(
-        "diag.payments.orphaned", count=summary.orphaned_count, by_status=summary.orphaned
+        "diag.payments.orphaned", count=summary.orphaned_count, by_kind=summary.orphaned
     )
     log.info("diag.connections", count=summary.connections.total)
     log.info(
@@ -1178,9 +1214,11 @@ def log_summary(
     )
 
 
-def log_payments(log: Logger, reports: Sequence[PaymentReport]) -> None:
+def log_payments(log: Logger, reports: Sequence[PaymentReport], *, truncated: bool = False) -> None:
     for report in reports:
         log_payment(log, report)
+    if truncated:
+        log.warning("diag.payments.truncated", count=len(reports), state="truncated")
     code = payments_exit_code(reports)
     (log.info if code == EXIT_OK else log.warning)(
         "diag.summary", count=len(reports), exit_code=code
@@ -1332,7 +1370,7 @@ def _sources(options: Options, database: Database | None, broker: BrokerProbe | 
         engine = None
         if database is None:
             engine = diag_engine(loaded(), loaded().load_db_password())
-            database = PostgresDatabase(engine)
+            database = PostgresDatabase(engine, worker_role=loaded().worker_db_user)
         probe: BrokerProbe | None = None
         if options.broker:
             probe = (
@@ -1347,18 +1385,19 @@ async def _run(options: Options, sources: _Sources, out: TextIO) -> int:
     log = get_logger("payments.diag")
     if options.payment is not None:
         async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
-            reports = await _guard_db(sources.database.payments(options.payment))
+            matches = await _guard_db(sources.database.payments(options.payment))
+        reports, truncated = matches.reports, matches.truncated
         if not reports:
             print(
                 f"diag: no payment, outbox row, event or request with ID {options.payment}",
                 file=out,
             )
         elif options.output == "log":
-            log_payments(log, reports)
+            log_payments(log, reports, truncated=truncated)
         elif options.output == "json":
-            print(payments_json(reports), file=out)
+            print(payments_json(reports, truncated=truncated), file=out)
         else:
-            print(payments_table(reports), file=out)
+            print(payments_table(reports, truncated=truncated), file=out)
         return payments_exit_code(reports)
 
     async with asyncio.timeout(RUN_TIMEOUT_SECONDS):

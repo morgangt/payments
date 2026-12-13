@@ -203,7 +203,11 @@ def _wrapped(orig: BaseException, *, invalidated: bool = False) -> sa_exc.DBAPIE
         ("57P02", StorageErrorCode.CONNECTION),
         ("57P03", StorageErrorCode.CONNECTION),
         ("25P03", StorageErrorCode.CONNECTION),
-        ("53300", StorageErrorCode.CONNECTION),
+        ("53300", StorageErrorCode.RESOURCES),
+        ("53100", StorageErrorCode.RESOURCES),
+        ("53200", StorageErrorCode.RESOURCES),
+        ("28P01", StorageErrorCode.AUTH),
+        ("28000", StorageErrorCode.AUTH),
         ("23505", StorageErrorCode.INTEGRITY),
         ("23514", StorageErrorCode.INTEGRITY),
         ("42501", StorageErrorCode.ERROR),
@@ -285,8 +289,9 @@ async def test_store_maps_errors_without_leaking_sql(exc: BaseException) -> None
         with pytest.raises(OutboxStorageError) as caught:
             await operation
         error = caught.value
+        # Not even an implicit context: a full traceback would print the SQL of the original.
         assert error.__cause__ is None
-        assert error.__suppress_context__
+        assert error.__context__ is None
         assert "secret" not in str(error)
         assert "outbox" not in str(error)
         assert "10.0.0.1" not in repr(error)

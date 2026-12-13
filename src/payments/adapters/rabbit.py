@@ -284,6 +284,37 @@ def subscribe_work_queue(broker: RabbitBroker, handler: WorkHandler) -> RabbitSu
     return subscriber
 
 
+async def stop_broker(broker: RabbitBroker, graceful_seconds: float) -> None:
+    """Stop the subscription broker, waiting at most ``graceful_seconds`` for a handler.
+
+    The broker waits for handlers in flight up to its graceful timeout (``SHUTDOWN_SECONDS``),
+    which is right for the drain (``RabbitSubscriber.stop``) but not when the worker closes its
+    resources: a handler still running then has outlived the drain. With the short wait the
+    broker closes its channel and connection, and RabbitMQ requeues the unacknowledged
+    delivery with ``redelivered`` (spec §6.1 step 6).
+    """
+    broker.config.broker_config.graceful_timeout = graceful_seconds
+    await broker.stop()
+
+
+def subscription_ready(subscription: RabbitSubscriber) -> bool:
+    """A consumer of ``payments.new`` is registered on an open channel (spec §8.1).
+
+    False before the start, after ``stop`` (a pause of the subscriber) and while the robust
+    connection is down: the channel then reports closed until aio-pika restores it together
+    with the consumer. FastStream keeps the queue object and the consumer tag private; this is
+    the one place that reads them, and the integration tests pin the behaviour of the locked
+    version.
+    """
+    queue = subscription._queue_obj
+    return (
+        subscription.running
+        and queue is not None
+        and subscription._consumer_tag is not None
+        and not queue.channel.is_closed
+    )
+
+
 # --- declaration and verification ---------------------------------------------------------
 
 

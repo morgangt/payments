@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import logging.handlers
+import weakref
 from collections.abc import Iterator
 from http import HTTPStatus
 from uuid import uuid7
@@ -12,6 +14,7 @@ import pytest
 from payments.observability import (
     JsonFormatter,
     configure_logging,
+    flush_logging,
     get_logger,
     register_secret,
     request_id_var,
@@ -85,7 +88,9 @@ def test_exceptions_log_type_and_frames_only(stream: io.StringIO) -> None:
         get_logger("t").error("boom", exc=True, error_code="x")
     [entry] = _lines(stream)
     assert entry["error_type"] == "ValueError"
-    assert any("fail" in frame for frame in entry["frames"])  # type: ignore[union-attr]
+    frames = entry["frames"]
+    assert isinstance(frames, list)
+    assert any("fail" in frame for frame in frames)
     assert "client-secret-key" not in stream.getvalue()
 
 
@@ -245,6 +250,9 @@ def test_faststream_broker_logs_through_json(capsys: pytest.CaptureFixture[str])
         broker = RabbitBroker(logger=broker_logger())
         # What broker.start() does; TestRabbitBroker would replace the logger with a mock.
         broker.config.logger._setup(broker.context)
+        # The access lines FastStream writes for every consumed message stay out of the log.
+        broker.config.logger.log("Received", logging.INFO)
+        broker.config.logger.log("Processed", logging.INFO)
         # What FastStream's LoggingMiddleware writes for an unhandled handler error.
         error = ValueError("Key (idempotency_key)=(client-secret-key) already exists")
         broker.config.logger.log(f"ValueError: {error}", logging.ERROR, exc_info=error)
@@ -255,7 +263,64 @@ def test_faststream_broker_logs_through_json(capsys: pytest.CaptureFixture[str])
         assert entry["action"] == "thirdparty.log"
         assert entry["logger"] == "payments.broker"
         assert entry["error_type"] == "ValueError"
+        assert entry["level"] == "ERROR"
     finally:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
         logging.raiseExceptions = old_raise
+
+
+def test_broker_logger_is_held_at_warning_even_when_the_service_debugs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from payments.observability import BROKER_LOGGER_NAME, broker_logger
+
+    root = logging.getLogger()
+    old_handlers, old_level, old_raise = root.handlers[:], root.level, logging.raiseExceptions
+    try:
+        configure_logging("worker", "DEBUG")
+        logger = broker_logger()
+        assert logger is logging.getLogger(BROKER_LOGGER_NAME)
+        logger.info("Received")
+        logger.warning("Consumer is paused")
+        [entry] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert (entry["logger"], entry["level"]) == (BROKER_LOGGER_NAME, "WARNING")
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        logging.raiseExceptions = old_raise
+
+
+def test_flush_logging_writes_out_buffered_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = io.StringIO()
+    target = logging.StreamHandler(out)
+    target.setFormatter(JsonFormatter("worker"))
+    buffered = logging.handlers.MemoryHandler(100, flushLevel=logging.CRITICAL, target=target)
+    logger = logging.getLogger("t.flush")
+    logger.addHandler(buffered)
+    logger.propagate = False
+    real_shutdown = logging.shutdown
+    # Only this handler: the real list would also close the handlers pytest captures with.
+    monkeypatch.setattr(
+        logging, "shutdown", lambda: real_shutdown(handlerList=[weakref.ref(buffered)])
+    )
+    try:
+        get_logger("t.flush").error("worker.stopped", exit_code=1)
+        assert out.getvalue() == ""
+
+        flush_logging()
+
+        [entry] = [json.loads(line) for line in out.getvalue().splitlines()]
+        assert (entry["action"], entry["exit_code"]) == ("worker.stopped", 1)
+    finally:
+        logger.removeHandler(buffered)
+        logger.propagate = True
+
+
+def test_flush_logging_is_the_standard_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(logging, "shutdown", lambda: calls.append("shutdown"))
+
+    flush_logging()
+
+    assert calls == ["shutdown"]

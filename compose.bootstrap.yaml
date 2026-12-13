@@ -1,0 +1,49 @@
+# One-shot secret generation (spec §8.1, §8.2, §8.3):
+#
+#   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap        # .secrets/
+#   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test   # .secrets-test/
+#
+# Existing files are kept and validated, missing ones are created (64 hex characters, 0600).
+# No network, read-only root filesystem; the only writable path is the secrets directory. The
+# entrypoint starts as root just to hand a freshly created directory to uid 10001, which every
+# service of the stacks runs as, and then runs the generator as that user.
+
+name: payments-bootstrap
+
+x-bootstrap: &bootstrap
+  build:
+    context: .
+    target: bootstrap
+  network_mode: none
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [CHOWN, SETUID, SETGID]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 64m
+  pids_limit: 16
+  restart: "no"
+
+services:
+  bootstrap:
+    <<: *bootstrap
+    environment:
+      SECRETS_DIR: /secrets
+      SECRETS_PROFILE: local
+    volumes:
+      - type: bind
+        source: ./.secrets
+        target: /secrets
+        bind:
+          create_host_path: true
+
+  bootstrap-test:
+    <<: *bootstrap
+    environment:
+      SECRETS_DIR: /secrets
+      SECRETS_PROFILE: test
+    volumes:
+      - type: bind
+        source: ./.secrets-test
+        target: /secrets
+        bind:
+          create_host_path: true

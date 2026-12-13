@@ -25,9 +25,12 @@ the run. The exit code is 0 only when every step passed, 1 when a step failed, 2
 
 The API key is sent to the API only, never to the mock, and never printed; neither are
 response bodies — failures name the step, the HTTP status and the offending field. HTTP goes
-through httpx with explicit timeouts, without environment proxies and without redirects.
-Options may also come from ``SMOKE_*`` variables; an empty variable counts as unset, except
-``SMOKE_MOCK_URL`` where an empty value skips the mock step (for an external receiver).
+through httpx without environment proxies and without redirects. Every request, body
+included, must finish within ``--request-timeout``: httpx's own timeouts apply to each read,
+so without this bound a server trickling bytes could hold one request for much longer.
+Options may also come from ``SMOKE_*`` variables; an empty variable counts as unset. The mock
+step is skipped only on request: ``--no-mock`` (for an external receiver), which needs a
+``--webhook-url`` other than the mock's default.
 """
 
 from __future__ import annotations
@@ -77,7 +80,7 @@ class StepFailed(Exception):
 @dataclass(frozen=True, slots=True)
 class Config:
     api_url: str
-    mock_url: str  # empty: skip the mock step
+    mock_url: str  # empty only with --no-mock: skip the mock step
     webhook_url: str
     key_file: Path
     timeout: float = DEFAULT_TIMEOUT_SECONDS
@@ -208,16 +211,31 @@ class Smoke:
             "webhook_url": self.config.webhook_url,
         }
 
+    async def _bounded(self, request: Awaitable[httpx.Response]) -> httpx.Response:
+        """One whole request, body included, within ``request_timeout``.
+
+        httpx applies its read timeout to each read, so a server that sends a byte now and
+        then would keep the request going far longer than that.
+        """
+        limit = self.config.request_timeout
+        try:
+            async with asyncio.timeout(limit):
+                return await request
+        except TimeoutError:
+            raise StepFailed(f"request took longer than {limit:g} s") from None
+
     async def _api_get(self, path: str) -> httpx.Response:
-        response = await self.api.get(path)
+        response = await self._bounded(self.api.get(path))
         _check_api_headers(response)
         return response
 
     async def _post(self, amount: str = AMOUNT) -> httpx.Response:
-        response = await self.api.post(
-            PAYMENTS_PATH,
-            json=self._body(amount),
-            headers={"Idempotency-Key": self.payment.key},
+        response = await self._bounded(
+            self.api.post(
+                PAYMENTS_PATH,
+                json=self._body(amount),
+                headers={"Idempotency-Key": self.payment.key},
+            )
         )
         _check_api_headers(response)
         return response
@@ -319,7 +337,7 @@ class Smoke:
     async def mock_event(self) -> str:
         if self.mock is None:
             raise StepFailed("no mock URL configured")
-        response = await self.mock.get(f"/internal/events/{self.payment.event_id}")
+        response = await self._bounded(self.mock.get(f"/internal/events/{self.payment.event_id}"))
         if response.status_code == 404:
             raise StepFailed(f"mock has no event {self.payment.event_id}")
         _expect_status(response, 200)
@@ -417,7 +435,7 @@ async def run(
             if not await reporter.step(name, action):
                 return name
     if not config.mock_url:
-        print("smoke: skip mock     (SMOKE_MOCK_URL is empty)", file=reporter.out)
+        print("smoke: skip mock     (--no-mock)", file=reporter.out)
     return None
 
 
@@ -449,11 +467,16 @@ def _parser() -> argparse.ArgumentParser:
         default=_env("SMOKE_API_URL", DEFAULT_API_URL),
         help=f"API base URL (env SMOKE_API_URL, default {DEFAULT_API_URL})",
     )
-    parser.add_argument(
+    mock = parser.add_mutually_exclusive_group()
+    mock.add_argument(
         "--mock-url",
-        default=os.environ.get("SMOKE_MOCK_URL", DEFAULT_MOCK_URL),
-        help="webhook mock base URL; empty skips the mock step "
-        f"(env SMOKE_MOCK_URL, default {DEFAULT_MOCK_URL})",
+        help=f"webhook mock base URL (env SMOKE_MOCK_URL, default {DEFAULT_MOCK_URL})",
+    )
+    mock.add_argument(
+        "--no-mock",
+        action="store_true",
+        help="skip the mock step, for a receiver that is not the mock; "
+        "needs a --webhook-url other than the default",
     )
     parser.add_argument(
         "--webhook-url",
@@ -496,8 +519,15 @@ def _config(parser: argparse.ArgumentParser, argv: Sequence[str] | None) -> Conf
     # The payment's webhook_url is sent verbatim: judging it is the API's job (§7.2).
     if not args.webhook_url:
         parser.error("--webhook-url must not be empty")
+    # Skipping the mock is never the result of an empty value: an unset variable or a typo
+    # in a compose file would otherwise pass the smoke without checking the delivery at all.
     mock_url = ""
-    if args.mock_url:
+    if args.no_mock:
+        if args.webhook_url == DEFAULT_WEBHOOK_URL:
+            parser.error("--no-mock needs a --webhook-url of the external receiver")
+    else:
+        if args.mock_url is None:
+            args.mock_url = _env("SMOKE_MOCK_URL", DEFAULT_MOCK_URL)
         try:
             mock_url = _http_base(args.mock_url)
         except ValueError as exc:
