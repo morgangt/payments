@@ -14,16 +14,22 @@ Only executed results count: a ``case`` marker on a test that never ran leaves t
 ``missing``. Tiers are nested, so ``--tier P1`` blocks on any P0 or P1 ID that is not
 ``pass``.
 
+Every partial file carries the ``run_id`` of the pytest process that wrote it (``QA_RUN_ID``,
+``local`` by default). Files of another run are never merged silently: with ``--run-id`` every
+file must match it, without it all files must share one run ID; otherwise the report fails.
+
 Usage::
 
     python -m payments.tools.cases_report --matrix tests/matrix.json \\
-        --results artifacts/cases --out artifacts/cases.json --tier P0
+        --results artifacts/cases --out artifacts/cases.json --tier P0 [--run-id ID]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -33,7 +39,9 @@ from typing import Any, Final
 TIERS: Final = ("P0", "P1", "P2")
 STATUSES: Final = ("pass", "fail", "skipped", "missing")
 OUTCOMES: Final = ("passed", "skipped", "failed")  # ordered from best to worst
-REPORT_VERSION: Final = 1
+REPORT_VERSION: Final = 2
+DEFAULT_RUN_ID: Final = "local"
+_RUN_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class ReportError(Exception):
@@ -60,6 +68,13 @@ def tier_rank(tier: str) -> int:
     if tier not in TIERS:
         raise ReportError(f"unknown tier {tier!r}, expected one of {', '.join(TIERS)}")
     return TIERS.index(tier)
+
+
+def validate_run_id(value: object) -> str:
+    """A run ID is a short token that is safe in file names and logs."""
+    if not isinstance(value, str) or _RUN_ID_RE.fullmatch(value) is None:
+        raise ReportError("run ID must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+    return value
 
 
 def _read_json(path: Path) -> Any:
@@ -96,12 +111,16 @@ def parse_matrix(data: object, source: str = "matrix") -> list[MatrixCase]:
     return rows
 
 
-def parse_partial(data: object, source: str) -> list[NodeResult]:
-    """Validate one partial file: ``[{"nodeid", "cases": [...], "outcome"}, ...]``."""
-    if not isinstance(data, list):
-        raise ReportError(f"{source}: expected a list of test results")
+def parse_partial(data: object, source: str) -> tuple[str, list[NodeResult]]:
+    """Validate ``{"run_id", "results": [{"nodeid", "cases": [...], "outcome"}, ...]}``."""
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ReportError(f"{source}: expected an object with a 'results' list")
+    try:
+        run_id = validate_run_id(data.get("run_id"))
+    except ReportError as exc:
+        raise ReportError(f"{source}: {exc}") from None
     results: list[NodeResult] = []
-    for index, entry in enumerate(data):
+    for index, entry in enumerate(data["results"]):
         if not isinstance(entry, dict) or not _non_empty_str(entry.get("nodeid")):
             raise ReportError(f"{source}: entry #{index} has no valid 'nodeid'")
         nodeid: str = entry["nodeid"]
@@ -116,7 +135,7 @@ def parse_partial(data: object, source: str) -> list[NodeResult]:
         if outcome not in OUTCOMES:
             raise ReportError(f"{source}: {nodeid} has invalid outcome {outcome!r}")
         results.append(NodeResult(nodeid, frozenset(cases), outcome))
-    return results
+    return run_id, results
 
 
 def merge_results(partials: Sequence[Sequence[NodeResult]]) -> dict[str, NodeResult]:
@@ -135,14 +154,36 @@ def merge_results(partials: Sequence[Sequence[NodeResult]]) -> dict[str, NodeRes
     return merged
 
 
-def load_results(directory: Path) -> dict[str, NodeResult]:
-    """Read every ``*.json`` partial file in ``directory`` (an empty directory is fine)."""
+def load_results(
+    directory: Path, run_id: str | None = None
+) -> tuple[str | None, dict[str, NodeResult]]:
+    """Read every ``*.json`` partial file in ``directory`` (an empty directory is fine).
+
+    Returns the run ID of the files (``run_id`` itself when given) and the merged results.
+    A file from another run is an error, never silently merged or dropped.
+    """
     if not directory.is_dir():
         raise ReportError(f"{directory}: results directory does not exist")
-    partials = [
-        parse_partial(_read_json(path), str(path)) for path in sorted(directory.glob("*.json"))
-    ]
-    return merge_results(partials)
+    runs: dict[str, list[str]] = {}
+    partials: list[list[NodeResult]] = []
+    for path in sorted(directory.glob("*.json")):
+        file_run, results = parse_partial(_read_json(path), str(path))
+        runs.setdefault(file_run, []).append(path.name)
+        partials.append(results)
+    if run_id is not None:
+        foreign = sorted(name for other, names in runs.items() if other != run_id for name in names)
+        if foreign:
+            raise ReportError(
+                f"partial files from another run (expected {run_id}): {', '.join(foreign)}"
+            )
+    elif len(runs) > 1:
+        raise ReportError(
+            f"partial files from several runs ({', '.join(sorted(runs))}); "
+            "clean the results directory or pass --run-id"
+        )
+    else:
+        run_id = next(iter(runs), None)
+    return run_id, merge_results(partials)
 
 
 def case_status(outcomes: Sequence[str]) -> str:
@@ -157,7 +198,11 @@ def case_status(outcomes: Sequence[str]) -> str:
 
 
 def build_report(
-    matrix: Sequence[MatrixCase], results: Mapping[str, NodeResult], tier: str | None = None
+    matrix: Sequence[MatrixCase],
+    results: Mapping[str, NodeResult],
+    tier: str | None = None,
+    *,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Assemble ``cases.json``; result IDs that the matrix does not know are an error."""
     known = {row.id for row in matrix}
@@ -188,26 +233,50 @@ def build_report(
             }
         )
     gate = None if tier is None else {"tier": tier, "passed": not blocking, "blocking": blocking}
-    return {"version": REPORT_VERSION, "cases": cases, "summary": summary, "gate": gate}
+    return {
+        "version": REPORT_VERSION,
+        "run_id": run_id,
+        "cases": cases,
+        "summary": summary,
+        "gate": gate,
+    }
+
+
+def _passed_tests(tests: object) -> int | None:
+    """Number of ``passed`` entries in a ``tests`` list; ``None`` if the list is malformed."""
+    if not isinstance(tests, list):
+        return None
+    passed = 0
+    for test in tests:
+        if (
+            not isinstance(test, dict)
+            or not _non_empty_str(test.get("nodeid"))
+            or test.get("outcome") not in OUTCOMES
+        ):
+            return None
+        passed += test["outcome"] == "passed"
+    return passed
 
 
 def read_case_tests(path: Path) -> dict[str, int]:
-    """Number of executed tests per ID from an existing ``cases.json``."""
+    """Number of *passed* tests per ID from an existing ``cases.json``.
+
+    Skipped and failed tests are not evidence that a test group is alive.
+    """
     data = _read_json(path)
     rows = data.get("cases") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ReportError(f"{path}: expected an object with a 'cases' list")
     counts: dict[str, int] = {}
     for index, row in enumerate(rows):
-        if (
-            not isinstance(row, dict)
-            or not _non_empty_str(row.get("id"))
-            or not isinstance(row.get("tests"), list)
-        ):
-            raise ReportError(f"{path}: case #{index} needs 'id' and a 'tests' list")
+        passed = _passed_tests(row.get("tests")) if isinstance(row, dict) else None
+        if passed is None or not _non_empty_str(row.get("id")):
+            raise ReportError(
+                f"{path}: case #{index} needs 'id' and a 'tests' list of {{nodeid, outcome}}"
+            )
         if row["id"] in counts:
             raise ReportError(f"{path}: duplicate case ID {row['id']}")
-        counts[row["id"]] = len(row["tests"])
+        counts[row["id"]] = passed
     return counts
 
 
@@ -237,14 +306,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--results", type=Path, default=Path("artifacts/cases"))
     parser.add_argument("--out", type=Path, default=Path("artifacts/cases.json"))
     parser.add_argument("--tier", choices=TIERS, help="fail unless every ID up to this tier passes")
+    parser.add_argument(
+        "--run-id",
+        default=os.environ.get("QA_RUN_ID"),
+        help="every partial file must come from this run (default: $QA_RUN_ID)",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        run_id = None if args.run_id is None else validate_run_id(args.run_id)
         matrix = parse_matrix(_read_json(args.matrix), str(args.matrix))
-        report = build_report(matrix, load_results(args.results), args.tier)
+        run_id, results = load_results(args.results, run_id)
+        report = build_report(matrix, results, args.tier, run_id=run_id)
     except ReportError as exc:
         print(f"cases-report: error: {exc}", file=sys.stderr)
         return 1

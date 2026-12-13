@@ -11,6 +11,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from payments.tools.cases_report import (
+    DEFAULT_RUN_ID,
     OUTCOMES,
     MatrixCase,
     NodeResult,
@@ -25,7 +26,9 @@ from payments.tools.cases_report import (
     read_case_tests,
     render_summary,
     tier_rank,
+    validate_run_id,
 )
+from tests.plugins import cases as cases_plugin
 
 pytestmark = pytest.mark.unit
 
@@ -56,6 +59,20 @@ def _all_pass() -> dict[str, NodeResult]:
 
 def _status(report: dict[str, Any], case_id: str) -> str:
     return str(next(row["status"] for row in report["cases"] if row["id"] == case_id))
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The CLI defaults --run-id to $QA_RUN_ID; a CI value must not leak into these tests.
+    monkeypatch.delenv("QA_RUN_ID", raising=False)
+
+
+def _partial(*entries: object, run_id: str = "run-1") -> dict[str, Any]:
+    return {"run_id": run_id, "results": list(entries)}
+
+
+def _entry(nodeid: str, outcome: str, *cases: object) -> dict[str, Any]:
+    return {"nodeid": nodeid, "cases": list(cases), "outcome": outcome}
 
 
 def _write_json(path: Path, data: object) -> Path:
@@ -119,37 +136,57 @@ def test_parse_matrix_rejects_malformed(data: object, message: str) -> None:
 
 
 def test_parse_partial_reads_plugin_format() -> None:
-    data = [
-        {"nodeid": "tests/unit/test_x.py::test_a", "cases": ["A-01", "A-02"], "outcome": "passed"},
-        {"nodeid": "tests/unit/test_x.py::test_b", "cases": ["B-01"], "outcome": "skipped"},
-    ]
-    assert parse_partial(data, "f.json") == [
-        _result("tests/unit/test_x.py::test_a", "passed", "A-01", "A-02"),
-        _result("tests/unit/test_x.py::test_b", "skipped", "B-01"),
-    ]
+    data = _partial(
+        _entry("tests/unit/test_x.py::test_a", "passed", "A-01", "A-02"),
+        _entry("tests/unit/test_x.py::test_b", "skipped", "B-01"),
+        run_id="ci-42.1",
+    )
+    assert parse_partial(data, "f.json") == (
+        "ci-42.1",
+        [
+            _result("tests/unit/test_x.py::test_a", "passed", "A-01", "A-02"),
+            _result("tests/unit/test_x.py::test_b", "skipped", "B-01"),
+        ],
+    )
 
 
 @pytest.mark.case("QA-04")
 @pytest.mark.parametrize(
     ("data", "message"),
     [
-        ({"nodeid": "t"}, "list of test results"),
-        (["t"], "no valid 'nodeid'"),
-        ([{"cases": ["A-01"], "outcome": "passed"}], "no valid 'nodeid'"),
-        ([{"nodeid": "", "cases": ["A-01"], "outcome": "passed"}], "no valid 'nodeid'"),
-        ([{"nodeid": "t", "outcome": "passed"}], "non-empty list of case IDs"),
-        ([{"nodeid": "t", "cases": [], "outcome": "passed"}], "non-empty list of case IDs"),
-        ([{"nodeid": "t", "cases": "A-01", "outcome": "passed"}], "non-empty list of case IDs"),
-        ([{"nodeid": "t", "cases": ["A-01", 2], "outcome": "passed"}], "non-empty list"),
-        ([{"nodeid": "t", "cases": [""], "outcome": "passed"}], "non-empty list of case IDs"),
-        ([{"nodeid": "t", "cases": ["A-01"]}], "invalid outcome"),
-        ([{"nodeid": "t", "cases": ["A-01"], "outcome": "error"}], "invalid outcome"),
-        ([{"nodeid": "t", "cases": ["A-01"], "outcome": "xfailed"}], "invalid outcome"),
+        ([_entry("t", "passed", "A-01")], "'results' list"),
+        ({"run_id": "r", "results": {}}, "'results' list"),
+        ({"results": []}, "run ID must match"),
+        ({"run_id": "", "results": []}, "run ID must match"),
+        ({"run_id": "../x", "results": []}, "run ID must match"),
+        ({"run_id": 7, "results": []}, "run ID must match"),
+        (_partial("t"), "no valid 'nodeid'"),
+        (_partial({"cases": ["A-01"], "outcome": "passed"}), "no valid 'nodeid'"),
+        (_partial(_entry("", "passed", "A-01")), "no valid 'nodeid'"),
+        (_partial({"nodeid": "t", "outcome": "passed"}), "non-empty list of case IDs"),
+        (_partial(_entry("t", "passed")), "non-empty list of case IDs"),
+        (_partial({**_entry("t", "passed"), "cases": "A-01"}), "non-empty list of case IDs"),
+        (_partial(_entry("t", "passed", "A-01", 2)), "non-empty list"),
+        (_partial(_entry("t", "passed", "")), "non-empty list of case IDs"),
+        (_partial({"nodeid": "t", "cases": ["A-01"]}), "invalid outcome"),
+        (_partial(_entry("t", "error", "A-01")), "invalid outcome"),
+        (_partial(_entry("t", "xfailed", "A-01")), "invalid outcome"),
     ],
 )
 def test_parse_partial_rejects_malformed(data: object, message: str) -> None:
     with pytest.raises(ReportError, match=message):
         parse_partial(data, "f.json")
+
+
+@pytest.mark.parametrize("value", ["local", "1", "ci-123.4_a", "A" * 128])
+def test_valid_run_ids(value: str) -> None:
+    assert validate_run_id(value) == value
+
+
+@pytest.mark.parametrize("value", [None, 1, "", "-x", ".x", "a/b", "a b", "a\nb", "A" * 129])
+def test_invalid_run_ids(value: object) -> None:
+    with pytest.raises(ReportError, match="run ID must match"):
+        validate_run_id(value)
 
 
 @pytest.mark.parametrize(
@@ -192,23 +229,25 @@ def test_load_results_merges_several_suites(tmp_path: Path) -> None:
     results = tmp_path / "cases"
     _write_json(
         results / "unit-1.json",
-        [
-            {"nodeid": "tests/unit/t.py::a", "cases": ["A-01"], "outcome": "passed"},
-            {"nodeid": "tests/unit/t.py::b", "cases": ["B-01"], "outcome": "passed"},
-        ],
+        _partial(
+            _entry("tests/unit/t.py::a", "passed", "A-01"),
+            _entry("tests/unit/t.py::b", "passed", "B-01"),
+        ),
     )
     _write_json(
-        results / "test-2.json",
-        [{"nodeid": "tests/integration/t.py::c", "cases": ["A-01"], "outcome": "failed"}],
+        results / "test-2.json", _partial(_entry("tests/integration/t.py::c", "failed", "A-01"))
     )
     (results / "notes.txt").write_text("not a partial file", encoding="utf-8")
-    merged = load_results(results)
+    run_id, merged = load_results(results)
+    assert run_id == "run-1"
     assert sorted(merged) == [
         "tests/integration/t.py::c",
         "tests/unit/t.py::a",
         "tests/unit/t.py::b",
     ]
-    report = build_report(MATRIX, merged, "P1")
+    assert load_results(results, "run-1") == (run_id, merged)
+    report = build_report(MATRIX, merged, "P1", run_id=run_id)
+    assert report["run_id"] == "run-1"
     assert _status(report, "A-01") == "fail"
     assert _status(report, "B-01") == "pass"
     tests = next(row["tests"] for row in report["cases"] if row["id"] == "A-01")
@@ -218,8 +257,29 @@ def test_load_results_merges_several_suites(tmp_path: Path) -> None:
     ]
 
 
-def test_load_results_accepts_empty_directory(tmp_path: Path) -> None:
-    assert load_results(tmp_path) == {}
+@pytest.mark.parametrize("run_id", [None, "run-9"])
+def test_load_results_accepts_empty_directory(tmp_path: Path, run_id: str | None) -> None:
+    assert load_results(tmp_path, run_id) == (run_id, {})
+
+
+@pytest.mark.case("QA-04")
+def test_stale_files_from_another_run_are_rejected(tmp_path: Path) -> None:
+    _write_json(tmp_path / "unit-1.json", _partial(_entry("t::a", "passed", "A-01")))
+    _write_json(
+        tmp_path / "unit-0.json", _partial(_entry("t::a", "failed", "A-01"), run_id="run-0")
+    )
+    with pytest.raises(ReportError, match=r"several runs \(run-0, run-1\)"):
+        load_results(tmp_path)
+    with pytest.raises(ReportError, match=r"another run \(expected run-1\): unit-0\.json$"):
+        load_results(tmp_path, "run-1")
+
+
+@pytest.mark.case("QA-04")
+def test_files_must_match_the_requested_run(tmp_path: Path) -> None:
+    _write_json(tmp_path / "unit-1.json", _partial(_entry("t::a", "passed", "A-01")))
+    _write_json(tmp_path / "test-1.json", _partial(_entry("t::b", "passed", "A-02")))
+    with pytest.raises(ReportError, match=r"expected run-2\): test-1\.json, unit-1\.json"):
+        load_results(tmp_path, "run-2")
 
 
 @pytest.mark.case("QA-04")
@@ -269,7 +329,8 @@ def test_report_shape_and_summary() -> None:
         _result("t::c", "failed", "C-01"),
     )
     report = build_report(MATRIX, results)
-    assert report["version"] == 1
+    assert report["version"] == 2
+    assert report["run_id"] is None
     assert report["gate"] is None
     assert report["cases"][0] == {
         "id": "A-01",
@@ -343,9 +404,24 @@ def test_build_report_rejects_unknown_gate_tier() -> None:
 # --- reading cases.json back --------------------------------------------------------------
 
 
-def test_read_case_tests_counts_tests(tmp_path: Path) -> None:
+def test_read_case_tests_counts_passed_tests(tmp_path: Path) -> None:
     path = _write_json(tmp_path / "cases.json", build_report(MATRIX, _all_pass()))
     assert read_case_tests(path) == {"A-01": 1, "A-02": 1, "B-01": 1, "C-01": 1}
+
+
+@pytest.mark.case("QA-04")
+def test_skipped_and_failed_tests_do_not_count_as_live(tmp_path: Path) -> None:
+    results = _merged(
+        _result("t::a", "passed", "A-01", "B-01", "C-01"),
+        _result("t::b", "passed", "A-01"),
+        _result("t::c", "skipped", "A-02", "C-01"),
+        _result("t::d", "failed", "B-01"),
+    )
+    path = _write_json(tmp_path / "cases.json", build_report(MATRIX, results))
+    assert read_case_tests(path) == {"A-01": 2, "A-02": 0, "B-01": 1, "C-01": 1}
+    failed_only = _merged(_result("t::d", "failed", "A-01"), _result("t::e", "failed", "A-01"))
+    path = _write_json(tmp_path / "failed.json", build_report(MATRIX, failed_only))
+    assert read_case_tests(path)["A-01"] == 0
 
 
 @pytest.mark.case("QA-04")
@@ -356,8 +432,14 @@ def test_read_case_tests_counts_tests(tmp_path: Path) -> None:
         {"cases": {}},
         {"cases": ["A-01"]},
         {"cases": [{"tests": []}]},
+        {"cases": [{"id": "", "tests": []}]},
         {"cases": [{"id": "A-01"}]},
         {"cases": [{"id": "A-01", "tests": 1}]},
+        {"cases": [{"id": "A-01", "tests": ["t::a"]}]},
+        {"cases": [{"id": "A-01", "tests": [{"outcome": "passed"}]}]},
+        {"cases": [{"id": "A-01", "tests": [{"nodeid": "", "outcome": "passed"}]}]},
+        {"cases": [{"id": "A-01", "tests": [{"nodeid": "t::a"}]}]},
+        {"cases": [{"id": "A-01", "tests": [{"nodeid": "t::a", "outcome": "ok"}]}]},
     ],
 )
 def test_read_case_tests_rejects_malformed(tmp_path: Path, data: object) -> None:
@@ -401,10 +483,7 @@ def _cli_inputs(tmp_path: Path, outcome: str) -> list[str]:
         {"cases": [{"id": row.id, "tier": row.tier} for row in MATRIX]},
     )
     results = tmp_path / "artifacts" / "cases"
-    _write_json(
-        results / "unit-1.json",
-        [{"nodeid": "t::a", "cases": ["A-01", "A-02"], "outcome": outcome}],
-    )
+    _write_json(results / "unit-1.json", _partial(_entry("t::a", outcome, "A-01", "A-02")))
     out = tmp_path / "artifacts" / "out" / "cases.json"
     return ["--matrix", str(matrix), "--results", str(results), "--out", str(out)]
 
@@ -417,7 +496,27 @@ def test_main_writes_report_and_passes_p0(
     assert main([*args, "--tier", "P0"]) == 0
     report = json.loads((tmp_path / "artifacts" / "out" / "cases.json").read_text("utf-8"))
     assert report["gate"] == {"tier": "P0", "passed": True, "blocking": []}
+    assert report["run_id"] == "run-1"
     assert "tier P0 gate: PASSED" in capsys.readouterr().out
+
+
+@pytest.mark.case("QA-04")
+def test_main_checks_run_id_from_flag_and_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _cli_inputs(tmp_path, "passed")
+    assert main([*args, "--run-id", "run-1", "--tier", "P0"]) == 0
+    assert main([*args, "--run-id", "run-2"]) == 1
+    assert "another run (expected run-2): unit-1.json" in capsys.readouterr().err
+    monkeypatch.setenv("QA_RUN_ID", "run-3")
+    assert main(args) == 1
+    assert "expected run-3" in capsys.readouterr().err
+    assert main([*args, "--run-id", "run-1"]) == 0
+
+
+def test_main_rejects_invalid_run_id(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([*_cli_inputs(tmp_path, "passed"), "--run-id", "../x"]) == 1
+    assert "run ID must match" in capsys.readouterr().err
 
 
 @pytest.mark.case("QA-04")
@@ -439,7 +538,7 @@ def test_main_reports_errors_without_writing(
     args = _cli_inputs(tmp_path, "passed")
     _write_json(
         tmp_path / "artifacts" / "cases" / "test-2.json",
-        [{"nodeid": "t::z", "cases": ["Z-01"], "outcome": "passed"}],
+        _partial(_entry("t::z", "passed", "Z-01")),
     )
     assert main([*args, "--tier", "P0"]) == 1
     assert "unknown case IDs: Z-01" in capsys.readouterr().err
@@ -463,3 +562,26 @@ def test_module_entry_point(
         runpy.run_module("payments.tools.cases_report", run_name="__main__")
     assert exit_info.value.code == 0
     assert "PASSED" in capsys.readouterr().out
+
+
+# --- the pytest plugin that writes the partial files --------------------------------------
+
+
+class _Config:
+    def __init__(self) -> None:
+        self.stash = pytest.Stash()
+
+
+def test_plugin_tags_results_with_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _Config()
+    cases_plugin.pytest_configure(config)  # type: ignore[arg-type]
+    assert config.stash[cases_plugin._RUN_ID_KEY] == DEFAULT_RUN_ID
+    monkeypatch.setenv("QA_RUN_ID", "ci-7")
+    cases_plugin.pytest_configure(config)  # type: ignore[arg-type]
+    assert config.stash[cases_plugin._RUN_ID_KEY] == "ci-7"
+
+
+def test_plugin_rejects_unsafe_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("QA_RUN_ID", "../../etc")
+    with pytest.raises(pytest.UsageError, match="QA_RUN_ID: run ID must match"):
+        cases_plugin.pytest_configure(_Config())  # type: ignore[arg-type]
