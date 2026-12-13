@@ -13,7 +13,7 @@ ignore = [
 ]
 
 [lint.per-file-ignores]
-"tests/**" = ["S101", "S104", "S112", "PT017", "S105", "S106", "S311", "PLR2004", "ASYNC110", "S603", "S607", "N802", "PT011", "BLE001", "TRY", "PLW0603"]
+"tests/**" = ["S101", "S104", "S112", "PT017", "PT018", "S105", "S106", "S311", "PLR2004", "ASYNC110", "S603", "S607", "N802", "PT011", "BLE001", "TRY", "PLW0603"]
 "migrations/**" = ["E501"]
 "tools/**" = ["T201", "S603", "S607"]
 "src/payments/tools/**" = ["T201"]
