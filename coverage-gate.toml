@@ -21,14 +21,13 @@ critical = [
     "src/payments/application/send_webhook.py",     # T3: delivery transitions applied
     "src/payments/worker/subscriber.py",            # ACK conditions: outcomes to broker actions
     "src/payments/worker/quarantine.py",            # quarantine confirm, poison counter
+    "src/payments/worker/publisher.py",             # confirm / basic.return / lease
 ]
 
 # Critical modules named by the plan that are not implemented yet. While a file is absent it is
 # reported as pending (and fails the gate with --strict); once it exists it is held to the same
 # 100%/100% as the list above and should be moved there.
-pending_critical = [
-    "src/payments/worker/publisher.py",   # confirm / basic.return / lease
-]
+pending_critical = []
 
 # Case IDs that must keep at least one passed test in cases.json; the tests guarding the
 # critical set and the gate itself. A removed test group fails the gate.
