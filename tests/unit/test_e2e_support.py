@@ -12,8 +12,9 @@ import socket
 import subprocess
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -24,6 +25,7 @@ from hypothesis import strategies as st
 from payments.domain.constants import PaymentStatus, WebhookStatus
 from payments.tools.run_report import check_e2e_summary, safe_name
 from tests.e2e import client as api
+from tests.e2e import conftest as e2e_conftest
 from tests.e2e import stack as e2e
 from tests.e2e.summary import (
     FILE_NAME,
@@ -474,6 +476,102 @@ def test_resources_empty() -> None:
     assert not e2e.Resources(volumes=("e2e-0123abcd_pgdata",)).empty
     assert not e2e.Resources(networks=("e2e-0123abcd_data",)).empty
     assert not e2e.Resources(containers=("e2e-0123abcd-api-1",)).empty
+
+
+# --- selection: host, qa container, internet ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Item:
+    name: str
+    module: str
+    fixturenames: tuple[str, ...]
+    markers: tuple[str, ...] = ("e2e",)
+
+    @property
+    def path(self) -> Path:
+        return Path("tests/e2e") / self.module
+
+    def get_closest_marker(self, name: str) -> str | None:
+        return name if name in self.markers else None
+
+
+@dataclass
+class _Hook:
+    deselected: list[_Item] = field(default_factory=list)
+
+    def pytest_deselected(self, *, items: list[_Item]) -> None:
+        self.deselected.extend(items)
+
+
+@dataclass
+class _Config:
+    hook: _Hook = field(default_factory=_Hook)
+
+
+COLD_START = _Item("cold_start", "test_cold_start.py", ("session",))
+LOAD = _Item("load", "test_load_sanity.py", ("target",))
+HERMETIC = _Item("hermetic", "test_egress.py", ("local", "session", "project", "summary"))
+ONLINE = _Item(
+    "online", "test_egress.py", ("local", "session", "project", "summary"), ("e2e", "e2e_internet")
+)
+
+
+def _select(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Names of the selected and of the deselected items (each deselection reported once)."""
+    monkeypatch.delenv(e2e.INTERNET_ENV, raising=False)
+    monkeypatch.delenv("E2E_API_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    items = [HERMETIC, ONLINE, LOAD, COLD_START]
+    config = _Config()
+    e2e_conftest.pytest_collection_modifyitems(
+        cast(pytest.Config, config), cast(list[pytest.Item], items)
+    )
+    return [item.name for item in items], sorted(item.name for item in config.hook.deselected)
+
+
+QA = {"E2E_API_URL": "http://api:8000"}
+INTERNET = {e2e.INTERNET_ENV: "1"}
+
+
+@pytest.mark.parametrize(
+    ("env", "selected", "deselected"),
+    [
+        ({}, ["cold_start", "hermetic", "load"], ["online"]),
+        (INTERNET, ["cold_start", "hermetic", "online", "load"], []),
+        (QA, ["load"], ["cold_start", "hermetic", "online"]),
+        (QA | INTERNET, ["load"], ["cold_start", "hermetic", "online"]),
+    ],
+)
+def test_each_deselected_scenario_is_reported_once(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], selected: list[str], deselected: list[str]
+) -> None:
+    assert _select(monkeypatch, env) == (selected, deselected)
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, ["e2e: e2e_internet scenarios deselected (set E2E_INTERNET=1)"]),
+        (INTERNET, []),
+        (
+            QA,
+            [
+                "e2e: against the running stack (E2E_API_URL); Docker-driving scenarios deselected",
+                "e2e: e2e_internet scenarios deselected",  # host-only there: no hint
+            ],
+        ),
+    ],
+)
+def test_the_header_names_e2e_internet_only_where_it_selects_something(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: list[str]
+) -> None:
+    monkeypatch.delenv(e2e.INTERNET_ENV, raising=False)
+    monkeypatch.delenv("E2E_API_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert e2e_conftest.pytest_report_header(cast(pytest.Config, _Config())) == expected
 
 
 # --- waiting --------------------------------------------------------------------------------------
