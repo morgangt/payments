@@ -18,7 +18,7 @@ from payments.api.body import ClientGone
 from payments.api.errors import FieldError, ProblemError, problem_body, problem_headers
 from payments.api.routes import ApiDeps, router
 from payments.api.schemas import Problem
-from payments.application.ports import StorageUnavailable
+from payments.application.ports import StorageError, StorageUnavailable
 from payments.observability import get_logger
 
 log = get_logger("payments.api.app")
@@ -63,6 +63,11 @@ async def _on_validation(_: Request, exc: Exception) -> Response:
 async def _on_storage(_: Request, exc: Exception) -> Response:
     log.warning("storage.unavailable", error_code="service_unavailable")
     return _problem_response(ProblemError(503, "service_unavailable", headers={"Retry-After": "2"}))
+
+
+async def _on_storage_error(_: Request, exc: Exception) -> Response:
+    # The repository has logged the safe error code at ERROR; a retry would not help (§3.5).
+    return _problem_response(ProblemError(500, "internal_error"))
 
 
 async def _on_client_gone(_: Request, exc: Exception) -> Response:
@@ -132,6 +137,7 @@ def create_app(
         StarletteHTTPException: _on_http,
         RequestValidationError: _on_validation,
         StorageUnavailable: _on_storage,
+        StorageError: _on_storage_error,
         ClientGone: _on_client_gone,
         Exception: _on_unexpected,
     }
