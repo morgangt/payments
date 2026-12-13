@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import aio_pika
 import httpx
 
 from payments.db.repo import PgPaymentRepository
@@ -95,8 +96,25 @@ class Stack:
         }
 
     def queue(self, name: str) -> tuple[int, int]:
+        """``(ready, unacknowledged)`` as ``rabbitmqctl`` in the broker container sees it."""
         row = self.rabbit.queues(self.vhost)[name]
         return row["messages_ready"], row["messages_unacknowledged"]
+
+    async def queue_state(self, name: str) -> tuple[int, int]:
+        """``(ready messages, consumers)`` of ``name`` over AMQP (passive declare), no Docker."""
+        connection = await aio_pika.connect(
+            host=self.rabbit.host,
+            port=self.rabbit.port,
+            virtualhost=self.vhost,
+            login=self.rabbit.user,
+            password=self.rabbit.password.get_secret_value(),
+        )
+        try:
+            channel = await connection.channel()
+            declared = (await channel.declare_queue(name, passive=True)).declaration_result
+        finally:
+            await connection.close()
+        return declared.message_count or 0, declared.consumer_count or 0
 
     async def create_payment(self, *, simulate_decline: bool = False) -> UUID:
         """T1 through the API's repository: payment, first task and NOTIFY."""

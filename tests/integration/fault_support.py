@@ -6,7 +6,9 @@ gets the shortest lease the settings allow (``PUBLISH_TIMEOUT_SECONDS + 10``), s
 leased by a killed process is published again after 11 s instead of 30 s.
 
 All waits are bounded and say what they waited for; none of them is a pause for
-synchronisation.
+synchronisation. Nothing here needs Docker: the queues are read over AMQP (a passive declare
+gives the ready messages and the consumers), and a lost broker connection is a TCP relay in
+the test process cutting the worker's links (:class:`BrokerLink`).
 """
 
 from __future__ import annotations
@@ -21,8 +23,8 @@ import aio_pika
 
 from payments.adapters import rabbit
 from payments.domain.constants import GatewayFailureMode
-from payments.worker.main import PUBLISHER_CONNECTION_NAME
 from tests.barriers import Barriers, Point
+from tests.integration.worker_pg import PgProxy
 from tests.integration.worker_process import (
     Stack,
     WebhookMock,
@@ -43,13 +45,19 @@ async def fault_worker(
     barriers: Barriers,
     *armed: Point,
     gateway_mode: GatewayFailureMode | None = None,
+    broker: BrokerLink | None = None,
 ) -> AsyncIterator[WorkerProcess]:
-    """A started worker child that stops at ``armed``; killed on exit if still running."""
+    """A started worker child that stops at ``armed``; killed on exit if still running.
+
+    With ``broker`` the child reaches RabbitMQ through that relay.
+    """
     env = {
         **CHILD_ENV,
         "IT_WEBHOOK_MOCK_PORT": str(webhook.port),
         **barriers.env(*armed, gateway_mode=gateway_mode),
     }
+    if broker is not None:
+        env["AMQP_PORT"] = str(broker.port)
     async with worker(stack, CHILD, **env) as child:
         await child.until("worker.started")
         yield child
@@ -64,22 +72,30 @@ async def settled(stack: Stack, payment_id: UUID, status: str = "delivered") -> 
     return await eventually(payment, lambda row: row["webhook_status"] == status, SETTLE_SECONDS)
 
 
-async def queue_drained(stack: Stack, name: str = rabbit.QUEUE_WORK) -> None:
-    """No ready and no unacknowledged message left in ``name``."""
+async def stopped_clean(child: WorkerProcess, stack: Stack) -> None:
+    """SIGTERM, exit code 0, and nothing left in ``payments.new``.
 
-    async def depth() -> tuple[int, int]:
-        return stack.queue(name)
+    The stop drains the handler in flight and closes the subscription; a delivery that was
+    never acknowledged would be back in the queue now, so an empty queue proves every one of
+    them was acked.
+    """
+    code, _ = await child.stop()
+    assert code == 0, child.actions()[-8:]
 
-    await eventually(depth, lambda value: value == (0, 0), SETTLE_SECONDS)
+    async def state() -> tuple[int, int]:
+        return await stack.queue_state(rabbit.QUEUE_WORK)
+
+    await eventually(state, lambda value: value == (0, 0))
 
 
-async def requeued(stack: Stack, at_least: int = 1) -> tuple[int, int]:
-    """After a kill: the unacknowledged delivery is back in ``payments.new``, none is held."""
+async def requeued(stack: Stack, at_least: int = 1) -> int:
+    """After a kill: no consumer is left and the unacknowledged delivery is ready again."""
 
-    async def depth() -> tuple[int, int]:
-        return stack.queue(rabbit.QUEUE_WORK)
+    async def state() -> tuple[int, int]:
+        return await stack.queue_state(rabbit.QUEUE_WORK)
 
-    return await eventually(depth, lambda value: value[1] == 0 and value[0] >= at_least)
+    ready, _ = await eventually(state, lambda value: value[1] == 0 and value[0] >= at_least)
+    return ready
 
 
 def payload(row: Any) -> dict[str, Any]:
@@ -112,20 +128,34 @@ def duplicates(child: WorkerProcess, message_id: UUID) -> list[dict[str, Any]]:
     ]
 
 
-def close_consumer_connection(stack: Stack) -> None:
-    """Close the subscriber's AMQP connection from the broker side, as a network loss would.
+class BrokerLink:
+    """The worker's network path to RabbitMQ: a TCP relay in this process that can be cut.
 
-    The Publisher's connection carries its own name and stays open.
+    :meth:`cut` resets every open link at once, as a lost network would: the broker closes
+    the connections and requeues what they had not acknowledged, the worker's robust
+    connections reconnect through the relay.
     """
-    # The table output: the JSON formatter does not keep the Erlang pid in a form
-    # close_connection accepts.
-    listing = stack.rabbit.ctl(
-        "list_connections", "-p", stack.vhost, "--no-table-headers", "pid", "client_properties"
-    )
-    rows = [line.split("\t", 1) for line in listing.splitlines() if line.strip()]
-    consumers = [pid for pid, properties in rows if PUBLISHER_CONNECTION_NAME not in properties]
-    assert len(consumers) == 1, f"expected the one subscriber connection among {len(rows)}"
-    stack.rabbit.ctl("close_connection", consumers[0], "fault test: connection lost")
+
+    def __init__(self, stack: Stack) -> None:
+        self._relay = PgProxy(stack.rabbit.host, stack.rabbit.port)  # a plain TCP relay
+
+    @property
+    def port(self) -> int:
+        return self._relay.port
+
+    def cut(self) -> None:
+        self._relay.cut()
+        self._relay.down = False  # new connections pass again
+
+    @classmethod
+    @contextlib.asynccontextmanager
+    async def open(cls, stack: Stack) -> AsyncIterator[BrokerLink]:
+        link = cls(stack)
+        await link._relay.start()
+        try:
+            yield link
+        finally:
+            await link._relay.close()
 
 
 async def dead_letters(stack: Stack) -> list[tuple[str | None, str | None]]:

@@ -24,7 +24,7 @@ from payments.adapters import rabbit
 from payments.domain.constants import GatewayFailureMode
 from tests.barriers import Barriers, Point
 from tests.integration.fault_support import (
-    close_consumer_connection,
+    BrokerLink,
     dead_letters,
     duplicates,
     fault_worker,
@@ -32,9 +32,9 @@ from tests.integration.fault_support import (
     gateway_calls,
     ids,
     payload,
-    queue_drained,
     requeued,
     settled,
+    stopped_clean,
 )
 from tests.integration.worker_process import Stack, WebhookMock, eventually
 from webhook_mock.store import Mode, Scripted
@@ -58,7 +58,7 @@ async def test_sigkill_after_confirm_before_published_at_republishes_without_dou
     assert (leased["published_at"], leased["handled_at"]) == (None, None)
     assert leased["lease_token"] is not None
     assert leased["publish_attempts"] == 1
-    assert await requeued(stack) == (1, 0)
+    assert await requeued(stack) == 1
 
     async with fault_worker(stack, webhook, barriers, Point.GATEWAY) as again:
         # The redelivered copy is held in the emulator until the dead process's lease
@@ -70,11 +70,12 @@ async def test_sigkill_after_confirm_before_published_at_republishes_without_dou
 
         republished = await eventually(first_task, lambda row: row["published_at"] is not None)
         assert republished["publish_attempts"] == 2
-        assert stack.queue(rabbit.QUEUE_WORK) == (1, 1)  # two copies of one task
+        # The republished copy is ready behind the one held in the emulator.
+        assert await stack.queue_state(rabbit.QUEUE_WORK) == (1, 1)
         await held.release()
         await barriers.pass_through()
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(again, stack)
 
     # The repeat does not double the result: the second copy is a handled duplicate.
     assert [entry["reason"] for entry in duplicates(again, process["id"])] == ["already_handled"]
@@ -101,7 +102,15 @@ async def test_crash_before_t2_commit_leaves_nothing_and_the_repeat_reproduces_t
     payment_id = await stack.create_payment(simulate_decline=decline)
     async with fault_worker(stack, webhook, barriers, point) as child:
         hit = await barriers.hit(point, child.process, payment_id=str(payment_id), attempt=1)
-        if point is Point.T2_BEFORE_COMMIT:
+        if point is Point.GATEWAY:
+            # The subscriber can get the message before the Publisher commits published_at
+            # (§4.2); that window is FLT-02's. Here the Publisher is done before the crash.
+            # (Inside T2 the task row is locked, so its UPDATE could not finish there.)
+            async def first_task() -> Any:
+                return await stack.first_task(payment_id)
+
+            await eventually(first_task, lambda row: row["published_at"] is not None)
+        else:
             # The decision is written inside the open T2, invisible to everyone else: no
             # moment shows a final payment without its delivery task (I4).
             assert hit.info["decision"] == "succeeded"
@@ -114,13 +123,12 @@ async def test_crash_before_t2_commit_leaves_nothing_and_the_repeat_reproduces_t
     assert (payment["event_id"], payment["processed_at"]) == (None, None)
     assert payment["webhook_status"] == "not_ready"
     [process] = await stack.tasks(payment_id)
-    assert process["published_at"] is not None
     assert process["handled_at"] is None
-    assert await requeued(stack) == (1, 0)  # back in the queue, never acknowledged
+    assert await requeued(stack) == 1  # back in the queue, never acknowledged
 
     async with fault_worker(stack, webhook, barriers) as again:
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(again, stack)
 
     # The repeat called the emulator once more, with the draw stored in T1.
     expected = ("failed", "declined") if decline else ("succeeded", None)
@@ -159,7 +167,7 @@ async def test_sigkill_after_t2_before_ack_notifies_once_without_reprocessing(
 
     async with fault_worker(stack, webhook, barriers) as again:
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(again, stack)
 
     # No reprocessing: the redelivered task is a duplicate, the emulator is not called.
     assert [entry["reason"] for entry in duplicates(again, process["id"])] == ["already_handled"]
@@ -183,7 +191,7 @@ async def test_receiver_recorded_the_event_but_the_response_was_lost(
     payment_id = await stack.create_payment()
     async with fault_worker(stack, webhook, barriers) as child:
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(child, stack)
 
     # The worker saw a failure and repeated the delivery with the same event.
     assert done["webhook_attempts"] == 2
@@ -227,7 +235,7 @@ async def test_sigkill_after_the_retry_commit_before_ack_creates_the_retry_once(
 
     async with fault_worker(stack, webhook, barriers) as again:
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(again, stack)
 
     # The redelivered attempt 1 is acked as handled: no new call, no second retry row.
     assert [entry["reason"] for entry in duplicates(again, first["id"])] == ["already_handled"]
@@ -265,12 +273,12 @@ async def test_sigkill_after_the_dlq_commit_before_ack_creates_the_dead_task_onc
 
     async with fault_worker(stack, webhook, barriers, gateway_mode=transient) as again:
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
 
         async def dead_task() -> Any:
             return (await stack.tasks(payment_id, "payment.dead"))[0]
 
         await eventually(dead_task, lambda row: row["published_at"] is not None)
+        await stopped_clean(again, stack)
 
     assert [entry["reason"] for entry in duplicates(again, processes[-1]["id"])] == [
         "already_handled"
@@ -315,11 +323,12 @@ async def test_restart_during_the_retry_delay_keeps_counter_deadline_and_event(
     before = await stack.payment(payment_id)
     assert (before["webhook_status"], before["webhook_attempts"]) == ("retry", 2)
     assert before["next_attempt_at"] == waiting["available_at"]
-    assert stack.queue(rabbit.QUEUE_WORK) == (0, 0)
+    # Nothing waits in the queue and nothing was left unacknowledged by the clean stop.
+    assert await stack.queue_state(rabbit.QUEUE_WORK) == (0, 0)
 
-    async with fault_worker(stack, webhook, barriers):
+    async with fault_worker(stack, webhook, barriers) as again:
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(again, stack)
 
     # The same row ran as attempt 3 of the same event, not before its deadline.
     after = await stack.fetchrow("SELECT * FROM outbox WHERE id = $1", waiting["id"])
@@ -340,17 +349,20 @@ async def test_connection_lost_during_ack_does_not_create_a_second_task(
 ) -> None:
     payment_id = await stack.create_payment()
     process = await stack.first_task(payment_id)
-    async with fault_worker(stack, webhook, barriers, Point.ACK) as child:
+    async with (
+        BrokerLink.open(stack) as broker,
+        fault_worker(stack, webhook, barriers, Point.ACK, broker=broker) as child,
+    ):
         hit = await barriers.hit(Point.ACK, child.process, message_id=str(process["id"]))
         assert (await stack.first_task(payment_id))["handled_at"] is not None  # T2 committed
-        # The connection the ack must travel on goes away. The client sees the loss while
-        # the ack is due: the handler is cancelled at the barrier, no ack ever leaves, and
-        # the broker requeues the delivery.
-        close_consumer_connection(stack)
+        # The network to the broker goes away while the ack is due. The client sees the
+        # loss: the handler is cancelled at the barrier, no ack ever leaves, the broker
+        # requeues the delivery and the worker reconnects.
+        broker.cut()
         await hit.abandoned()
         await barriers.pass_through()
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(child, stack)
 
     # The same process consumes again after the reconnect. The redelivery is a duplicate:
     # acked without a second gateway call, decision or task.

@@ -26,8 +26,8 @@ from tests.barriers import Barriers, Point
 from tests.integration.fault_support import (
     fault_worker,
     gateway_calls,
-    queue_drained,
     settled,
+    stopped_clean,
 )
 from tests.integration.worker_process import Stack, WebhookMock, eventually
 
@@ -67,10 +67,9 @@ async def test_handled_before_published_creates_nothing_twice_and_loses_nothing(
             return await stack.first_task(payment_id)
 
         if order == "handled_first":
-            # The subscriber finishes and acknowledges the task; the Publisher has not run
-            # its UPDATE yet.
+            # The subscriber finishes the task (T2 committed); the Publisher has not run its
+            # UPDATE yet.
             handled = await eventually(first_task, lambda row: row["handled_at"] is not None)
-            await queue_drained(stack)
             assert (handled["published_at"], handled["publish_attempts"]) == (None, 1)
             await confirmed.release()
         else:
@@ -85,7 +84,7 @@ async def test_handled_before_published_creates_nothing_twice_and_loses_nothing(
         await barriers.pass_through()
         published = await eventually(first_task, lambda row: row["published_at"] is not None)
         done = await settled(stack, payment_id)
-        await queue_drained(stack)
+        await stopped_clean(child, stack)
 
     # The Publisher's UPDATE completed under its lease after the handler's COMMIT ...
     assert published["published_at"] > published["handled_at"]
