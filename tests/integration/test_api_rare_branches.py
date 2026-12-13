@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Final
 from uuid import UUID, uuid7
 
+import asyncpg
 import httpx
 import pytest
 
@@ -316,13 +317,41 @@ async def test_every_timestamp_column_is_timestamptz(admin: Any) -> None:
 # --- OPS-11 -------------------------------------------------------------------------------
 
 
+@pytest.mark.docker_host  # reads the server log of the container
+async def test_a_failed_role_creation_keeps_the_password_out_of_the_log(
+    pg_server: pg.PgServer, admin: Any
+) -> None:
+    """A utility statement takes no bind parameters and a failing one is logged with its
+    text: :func:`create_login_role` sends the SCRAM verifier, never the password."""
+    assert pg_server.container is not None
+    role = f"payments_api_patient_{secrets.token_hex(4)}"
+    password = secrets.token_hex(32)
+    await create_login_role(admin, role, password)
+    try:
+        with pytest.raises(asyncpg.DuplicateObjectError):
+            await create_login_role(admin, role, password)
+    finally:
+        await admin.execute(f"DROP ROLE {role}")
+    process = await asyncio.create_subprocess_exec(
+        "docker",
+        "logs",
+        pg_server.container,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,  # the server logs to stderr
+    )
+    out, _ = await process.communicate()
+    assert process.returncode == 0
+    server_log = out.decode(errors="replace")
+    assert f'role "{role}" already exists' in server_log  # the error itself is logged
+    assert password not in server_log
+
+
 @asynccontextmanager
 async def patient_api_role(pg_server: pg.PgServer, admin: Any) -> AsyncIterator[str]:
     """The API role's privileges and password with :data:`PATIENT_LOCK_TIMEOUT`."""
     role = f"payments_api_patient_{secrets.token_hex(4)}"
-    password = pg_server.passwords[pg.API_ROLE]
     settings = {**pg.ROLE_SETTINGS[pg.API_ROLE], "lock_timeout": PATIENT_LOCK_TIMEOUT}
-    await create_login_role(admin, role, password, settings)
+    await create_login_role(admin, role, pg_server.passwords[pg.API_ROLE], settings)
     try:
         await admin.execute(f"GRANT CONNECT ON DATABASE {pg.DB_NAME} TO {role}")
         await admin.execute(f"GRANT USAGE ON SCHEMA public TO {role}")

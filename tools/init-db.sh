@@ -11,7 +11,7 @@
 #   payments_api     API runtime role                       secret db_api_password
 #   payments_worker  worker runtime role                    secret db_worker_password
 #   payments_diag    read-only diagnostics, payments.tools.diag (DB_DIAG_ROLE=true):
-#                    SELECT only, read-only transactions       secret db_diag_password
+#                    SELECT only, at most 3 connections        secret db_diag_password
 #   payments_test    test stack only (DB_TEST_ROLE=true):   secret db_test_password
 #                    creates isolated databases and the login roles of the integration suites
 #                    (members of the group payments_it); may SET ROLE to migrator, payments_api
@@ -21,6 +21,7 @@
 # PostgreSQL 16 a CREATEROLE role manages only roles it holds ADMIN OPTION on: payments_test
 # gets it on the roles it creates and on payments_it, never on the roles above or
 # payments_admin, and cannot hand out SUPERUSER, REPLICATION or BYPASSRLS.
+# No role but the administrator may create or write server-side large objects.
 # Passwords travel to psql through its environment (\getenv), never through argv, and the
 # session suppresses statement logging so a failing CREATE ROLE cannot write one to the log.
 set -euo pipefail
@@ -97,7 +98,10 @@ CREATE ROLE payments_api LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
 CREATE ROLE payments_worker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
     PASSWORD :'pw_worker';
 
--- Session defaults per role (spec §2.3): enforced by the server, not by application code.
+-- Session defaults per role (spec §2.3), applied by the server at login, not by application
+-- code. They are defaults, not limits: a session may SET them, and a role may ALTER ROLE ... SET
+-- its own (PostgreSQL cannot take that from it). tools/stack_check.sh and
+-- tests/integration/test_init_db_diag.py pin pg_db_role_setting to exactly these rows.
 ALTER ROLE migrator SET search_path = app;
 ALTER ROLE migrator SET timezone = 'UTC';
 ALTER ROLE payments_api SET search_path = app;
@@ -117,10 +121,15 @@ REVOKE ALL ON DATABASE template1 FROM PUBLIC;
 
 \if :with_diag_role
 \getenv pw_diag PW_DIAG
--- Diagnostics only read (payments.tools.diag): SELECT through init-db.sql, and every
--- transaction is read-only unless a session asks otherwise, which it has no privilege to use.
+-- Diagnostics only read (payments.tools.diag). What stops writes are privileges: SELECT on
+-- the tables through init-db.sql, no large objects (below), nothing else. Read-only
+-- transactions and the timeouts are defaults on top that the role could change itself (SET,
+-- BEGIN READ WRITE, ALTER ROLE on itself); stack_check.sh reports changed role settings.
+-- A run of the CLI holds one connection; the limit, which only an administrator can change,
+-- leaves room for a second run and a psql, but a leaked password cannot take the slots of the
+-- services.
 CREATE ROLE payments_diag LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-    PASSWORD :'pw_diag';
+    CONNECTION LIMIT 3 PASSWORD :'pw_diag';
 ALTER ROLE payments_diag SET search_path = app;
 ALTER ROLE payments_diag SET timezone = 'UTC';
 ALTER ROLE payments_diag SET default_transaction_read_only = 'on';
@@ -152,6 +161,22 @@ GRANT SET ON PARAMETER deadlock_timeout TO payments_test;
 SQL
 
 unset PW_MIGRATOR PW_API PW_WORKER PW_TEST PW_DIAG
+
+# Server-side large objects: EXECUTE on their writers belongs to PUBLIC by default, so any role
+# that may connect could create and fill them (pg_largeobject lies outside every grant above)
+# up to a full disk, even the read-only diagnostics role in a read-write transaction. Nothing
+# here uses large objects. Function privileges are per database and the functions belong to
+# this administrator, so the revoke happens here and not in init-db.sql (which the test role
+# also applies): POSTGRES_DB was copied from template1 before this script ran, and template1
+# passes the revoke on to every database created later (the integration tests' databases).
+readonly LO_WRITERS='lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea),
+    lo_import(text), lo_import(text, oid), lo_open(oid, integer), lo_put(oid, bigint, bytea),
+    lowrite(integer, bytea), lo_truncate(integer, integer), lo_truncate64(integer, bigint),
+    lo_unlink(oid)'
+for database in postgres template1 "$POSTGRES_DB"; do
+    psql_admin --single-transaction --dbname="$database" \
+        --command="REVOKE EXECUTE ON FUNCTION $LO_WRITERS FROM PUBLIC"
+done
 
 test_grant=()
 if [[ "$with_test_role" == true ]]; then

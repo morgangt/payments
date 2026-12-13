@@ -402,3 +402,54 @@ def test_secret_must_be_32_bytes() -> None:
         SendWebhookStage(storage, ScriptedSender(), SECRET[:31])
     with pytest.raises(ValueError, match="32 bytes"):
         SendWebhookStage(storage, ScriptedSender(), SECRET + b"\0")
+
+
+# --- exact entries (§8.4: the operator correlates a delivery by these ids) ----------------
+
+
+def stage_entries(buffer: io.StringIO) -> list[dict[str, Any]]:
+    """This stage's entries without the fields that change on every run."""
+    found = []
+    for entry in actions(buffer):
+        if entry.pop("logger") != "payments.application.send_webhook":
+            continue
+        del entry["ts"], entry["service"]
+        found.append(entry)
+    return found
+
+
+def ids(row: OutboxRecord) -> dict[str, Any]:
+    return {
+        "request_id": str(row.request_id),
+        "payment_id": str(row.payment_id),
+        "message_id": str(row.message_id),
+        "event_id": row.payload["event_id"],
+        "attempt": row.attempt,
+    }
+
+
+async def test_every_delivery_result_is_logged_with_every_id(stream: io.StringIO) -> None:
+    worker = make_worker(500, DeliveryError.TIMEOUT, 404)
+    send = await processed(worker)
+    await deliver_all(worker, send)
+    first, second, third = worker.storage.rows(send.payment_id, TaskKind.WEBHOOK_SEND)
+    retry = {"level": "WARNING", "action": "webhook.retry_scheduled"}
+    assert stage_entries(stream) == [
+        retry | {"error_code": "http_5xx", "delay_seconds": 2} | ids(first),
+        retry | {"error_code": "timeout", "delay_seconds": 4} | ids(second),
+        {"level": "ERROR", "action": "webhook.dead_letter", "error_code": "http_4xx"} | ids(third),
+    ]
+
+
+async def test_delivery_is_logged_with_every_id(stream: io.StringIO) -> None:
+    worker = make_worker(204)
+    send = await processed(worker)
+    await worker.run(send)
+    assert stage_entries(stream) == [
+        {"level": "INFO", "action": "webhook.delivered", "http_status": 204} | ids(send)
+    ]
+
+
+def test_short_secret_is_refused_exactly() -> None:
+    with pytest.raises(ValueError, match=r"^webhook secret must be 32 bytes$"):
+        SendWebhookStage(FakeWorkerStorage(), ScriptedSender(), SECRET[:31])

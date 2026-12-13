@@ -25,6 +25,7 @@ from payments.db.repo import PgPaymentRepository
 from payments.db.session import API_COMMAND_TIMEOUT_SECONDS, database_engine
 from payments.domain.constants import AppEnv
 from payments.settings import ApiSettings, WorkerSettings
+from tests.barriers import Barriers, barrier_server
 from tests.integration import pg, services
 from tests.integration.rabbit_support import (
     BROKER_OUTAGES,
@@ -34,6 +35,7 @@ from tests.integration.rabbit_support import (
     rabbit_server_for_session,
 )
 from tests.integration.support import API_KEY, lifespan
+from tests.integration.worker_process import Stack, WebhookMock, webhook_mock, worker_stack
 
 
 @pytest.fixture(scope="session")
@@ -172,3 +174,26 @@ async def topology(connection: AbstractRobustConnection) -> AbstractRobustConnec
     """A connection whose vhost already has the §5.1 topology."""
     await rabbit.declare_topology(connection)
     return connection
+
+
+@pytest.fixture
+async def stack(
+    pg_server: pg.PgServer, rabbit_server: RabbitServer, vhost: str, tmp_path: Path
+) -> AsyncIterator[Stack]:
+    """Everything a worker child process needs: own database, own vhost, secret files."""
+    async with worker_stack(pg_server, rabbit_server, vhost, tmp_path) as value:
+        yield value
+
+
+@pytest.fixture
+async def webhook(stack: Stack, tmp_path: Path) -> AsyncIterator[WebhookMock]:
+    """The real webhook mock with the stack's signing key."""
+    async with webhook_mock(stack, tmp_path) as mock:
+        yield mock
+
+
+@pytest.fixture
+async def barriers() -> AsyncIterator[Barriers]:
+    """The parent's end of the test barriers of a worker child (``tests/barriers.py``)."""
+    async with barrier_server() as server:
+        yield server

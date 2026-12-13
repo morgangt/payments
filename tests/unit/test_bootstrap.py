@@ -508,7 +508,7 @@ def test_entry_appearing_meanwhile_is_neither_replaced_nor_left_with_debris(
     assert [p.name for p in secrets_dir.iterdir()] == [planted.name]
 
 
-@pytest.mark.parametrize("error", [errno.EPERM, errno.EOPNOTSUPP])
+@pytest.mark.parametrize("error", [errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS])
 def test_filesystem_without_hard_links_falls_back_to_writing_in_place(
     secrets_dir: Path,
     capsys: pytest.CaptureFixture[str],
@@ -524,6 +524,59 @@ def test_filesystem_without_hard_links_falls_back_to_writing_in_place(
     contents = _contents(secrets_dir)
     assert sorted(contents) == sorted(LOCAL_SECRETS)
     assert all(HEX64.fullmatch(raw.decode()) for raw in contents.values())
+
+
+def test_partial_files_of_a_killed_run_are_removed(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _mkdir(secrets_dir)
+    outside = tmp_path / "outside"
+    _put(outside, VALID)
+    leftovers = [
+        f".api_key.{secrets.token_hex(8)}.partial",  # complete value, never linked
+        f".webhook_key.{secrets.token_hex(8)}.partial",
+        f".db_diag_password.{secrets.token_hex(8)}.partial",
+    ]
+    for name in leftovers[:2]:
+        _put(secrets_dir / name, VALID[:20])
+    (secrets_dir / leftovers[2]).symlink_to(outside)  # unlinked, never followed
+    kept = [
+        f".db_test_password.{secrets.token_hex(8)}.partial",  # not a secret of this profile
+        ".api_key.partial",
+        f".api_key.{secrets.token_hex(8).upper()}.partial",
+        f".api_key.{secrets.token_hex(7)}.partial",
+        f"api_key.{secrets.token_hex(8)}.partial",
+        f".api_key.{secrets.token_hex(8)}.partial.bak",
+    ]
+    for name in kept:
+        _put(secrets_dir / name, "x")
+    # Not files: not made by bootstrap, so left alone rather than failing the run.
+    directory = f".db_api_password.{secrets.token_hex(8)}.partial"
+    (secrets_dir / directory).mkdir()
+    fifo = f".db_worker_password.{secrets.token_hex(8)}.partial"
+    os.mkfifo(secrets_dir / fifo)
+    kept += [directory, fifo]
+
+    code, output = _run(secrets_dir, capsys)
+
+    assert code == 0
+    assert f"{len(LOCAL_SECRETS)} created" in output
+    assert sorted(p.name for p in secrets_dir.iterdir()) == sorted([*LOCAL_SECRETS, *kept])
+    assert outside.read_text() == VALID
+
+
+def test_partial_files_are_removed_even_when_nothing_is_missing(
+    secrets_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run(secrets_dir, capsys)[0] == 0
+    leftover = secrets_dir / f".amqp_password.{secrets.token_hex(8)}.partial"
+    _put(leftover, VALID)
+
+    code, output = _run(secrets_dir, capsys)
+
+    assert code == 0
+    assert f"0 created, {len(LOCAL_SECRETS)} kept" in output
+    assert not leftover.exists()
 
 
 def test_other_link_errors_are_reported_without_debris(

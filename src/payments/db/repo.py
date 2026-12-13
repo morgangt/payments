@@ -28,8 +28,7 @@ the schema and the code agree again.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final
 from uuid import UUID
 
@@ -166,6 +165,27 @@ def classify(error: BaseException) -> tuple[bool, str]:
     return False, name if code is None else f"{name}:{code}"
 
 
+def _failure(operation: str, error: BaseException, *, probe: bool) -> Exception:
+    """Log a database failure and return the exception to raise; called inside ``except``.
+
+    Transient: :class:`StorageUnavailable`, a WARNING. Anything else: :class:`StorageError`,
+    an ERROR with the type and frames (never the message) on a request path, a WARNING
+    without frames for the readiness probe.
+    """
+    transient, code = classify(error)
+    if transient:
+        log.warning("db.unavailable", component=operation, error_code=code)
+        return StorageUnavailable()
+    if probe:
+        # Readiness is polled every few seconds and answers 503 anyway; before the first
+        # migration this is the expected state. One line per probe, no frames.
+        log.warning("db.failed", component=operation, error_code=code)
+        return StorageError()
+    # Type and frames only (never the message): enough to find the bug.
+    log.error("db.failed", exc=True, component=operation, error_code=code)
+    return StorageError()
+
+
 def _key_match(row: sa.Row[Any]) -> KeyMatch:
     return KeyMatch(
         payment_id=row.id,
@@ -206,55 +226,61 @@ class PgPaymentRepository:
         self._ready_timeout = ready_timeout
 
     @staticmethod
-    @asynccontextmanager
-    async def _guard(operation: str, *, probe: bool = False) -> AsyncIterator[None]:
+    async def _guarded[T](
+        operation: str, work: Callable[[], Awaitable[T]], *, probe: bool = False
+    ) -> T:
+        """Run ``work``; a database failure becomes an exception without any text.
+
+        The new exception is raised after the ``except`` block, from a plain coroutine rather
+        than a context manager (whose exit runs while the error is still being handled): so
+        neither ``__cause__`` nor ``__context__`` keeps the driver error, whose message may
+        quote SQL or a key value.
+        """
         try:
-            yield
+            return await work()
         except _DB_ERRORS as error:
-            transient, code = classify(error)
-            # No chained text: the driver message may quote SQL or a key value.
-            if transient:
-                log.warning("db.unavailable", component=operation, error_code=code)
-                raise StorageUnavailable from None
-            if probe:
-                # Readiness is polled every few seconds and answers 503 anyway; before the
-                # first migration this is the expected state. One line per probe, no frames.
-                log.warning("db.failed", component=operation, error_code=code)
-                raise StorageError from None
-            # Type and frames only (never the message): enough to find the bug.
-            log.error("db.failed", exc=True, component=operation, error_code=code)  # noqa: TRY400
-            raise StorageError from None
+            failure = _failure(operation, error, probe=probe)
+        raise failure
 
     async def find_by_key(self, idempotency_key: str) -> KeyMatch | None:
-        async with self._guard("find_by_key"), self._engine.connect() as conn:
-            row = (await conn.execute(self._by_key(idempotency_key))).one_or_none()
+        async def read() -> sa.Row[Any] | None:
+            async with self._engine.connect() as conn:
+                return (await conn.execute(self._by_key(idempotency_key))).one_or_none()
+
+        row = await self._guarded("find_by_key", read)
         return None if row is None else _key_match(row)
 
     async def create(self, payment: NewPayment) -> tuple[bool, KeyMatch]:
-        async with self._guard("create"), self._engine.connect() as conn:
-            async with conn.begin():
-                created, match = await self._insert(conn, payment)
-            if created:
-                await self._notify(conn)
-        return created, match
+        async def insert() -> tuple[bool, KeyMatch]:
+            async with self._engine.connect() as conn:
+                async with conn.begin():
+                    created, match = await self._insert(conn, payment)
+                if created:
+                    await self._notify(conn)
+            return created, match
+
+        return await self._guarded("create", insert)
 
     async def get(self, payment_id: UUID) -> PaymentRecord | None:
         query = sa.select(*_RECORD_COLUMNS).where(payments.c.id == payment_id)
-        async with self._guard("get"), self._engine.connect() as conn:
-            row = (await conn.execute(query)).one_or_none()
+
+        async def read() -> sa.Row[Any] | None:
+            async with self._engine.connect() as conn:
+                return (await conn.execute(query)).one_or_none()
+
+        row = await self._guarded("get", read)
         return None if row is None else _record(row)
 
     async def ready(self) -> bool:
         """Database answers within the bound and ``alembic_version`` holds our revision."""
+
+        async def read() -> list[str]:
+            async with asyncio.timeout(self._ready_timeout), self._engine.connect() as conn:
+                result = await conn.execute(sa.select(alembic_version.c.version_num))
+                return list(result.scalars())
+
         try:
-            async with (
-                self._guard("ready", probe=True),
-                asyncio.timeout(self._ready_timeout),
-                self._engine.connect() as conn,
-            ):
-                revisions = list(
-                    (await conn.execute(sa.select(alembic_version.c.version_num))).scalars()
-                )
+            revisions = await self._guarded("ready", read, probe=True)
         except StorageError:
             # No readable alembic_version: the migration state does not fit (→ 503, §3.5).
             return False

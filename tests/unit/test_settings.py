@@ -156,7 +156,12 @@ def test_read_secrets_are_scrubbed_from_logs(
 
 @pytest.mark.parametrize(
     ("variable", "value"),
-    [("DB_USER", "postgres"), ("DB_USER", "migrator"), ("AMQP_USER", "guest")],
+    [
+        ("DB_USER", "postgres"),
+        ("DB_USER", "payments_admin"),
+        ("DB_USER", "migrator"),
+        ("AMQP_USER", "guest"),
+    ],
 )
 def test_shared_or_default_accounts_rejected(
     secrets_dir: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
@@ -293,7 +298,9 @@ def test_migrator_secret_missing_or_malformed(tmp_path: Path, content: str | Non
         settings.load_db_password()
 
 
-@pytest.mark.parametrize("user", ["postgres", "payments_api", "payments_worker", "payments_test"])
+@pytest.mark.parametrize(
+    "user", ["postgres", "payments_admin", "payments_api", "payments_worker", "payments_test"]
+)
 def test_migrator_rejects_superuser_runtime_and_test_roles(
     migrator_secrets: Path, monkeypatch: pytest.MonkeyPatch, user: str
 ) -> None:

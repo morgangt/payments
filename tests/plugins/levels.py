@@ -4,10 +4,11 @@ The level decides which ``qa`` command runs a test and which infrastructure it m
 test without one would silently fall out of every suite, and a test with two would run where
 it does not belong. The rule, checked on every collection before ``-m`` deselects anything:
 
-* exactly one base level: ``unit``, ``property``, ``contract``, ``integration`` or ``e2e``;
+* exactly one base level: ``unit``, ``property``, ``contract``, ``integration``, ``e2e`` or
+  ``mutation`` (the named mutants killed for real, run only by ``qa mutation``);
 * ``concurrency`` and ``fault`` refine ``integration`` (they run in ``qa test`` against the
   same real PostgreSQL and RabbitMQ), so they are allowed only next to it;
-* ``docker_host`` refines it too: the test stops, restarts or alarms the broker or database
+* ``docker_host`` refines it too: the test stops, alarms or inspects the broker or database
   container itself, so it runs only on a Docker host (``pytest -m docker_host``, the CI step
   of spec §8.4) and ``qa test`` deselects it (scripts in ``qa`` do not manage Docker, §8.3).
 
@@ -21,7 +22,7 @@ from typing import Final
 
 import pytest
 
-BASE_LEVELS: Final = frozenset({"unit", "property", "contract", "integration", "e2e"})
+BASE_LEVELS: Final = frozenset({"unit", "property", "contract", "integration", "e2e", "mutation"})
 REFINEMENTS: Final = frozenset({"concurrency", "fault", "docker_host"})
 LEVELS: Final = BASE_LEVELS | REFINEMENTS
 _REFINED_BASE: Final = "integration"

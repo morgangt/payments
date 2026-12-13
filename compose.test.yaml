@@ -261,7 +261,6 @@ services:
       - ./artifacts:/app/artifacts
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=256m
-      - /app/mutants:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
     networks: [data, delivery]
     mem_limit: 2g
     pids_limit: 512

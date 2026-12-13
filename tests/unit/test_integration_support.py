@@ -1,6 +1,7 @@
 """Process and proxy helpers of the integration suite, without a database.
 
-``stop_process`` must never leave a hung API process behind, ``wait_live`` must report why a
+``stop_process`` must never leave a hung API process behind, not even when its teardown is
+cancelled or the process exits by itself just before a signal, ``wait_live`` must report why a
 process did not start, and :class:`LossyProxy` must report its own failure at once instead of
 letting FLT-01 wait out its deadline for a response that cannot come.
 """
@@ -14,8 +15,9 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 
 import httpx
 import pytest
@@ -66,6 +68,71 @@ async def test_stop_process_kills_and_reaps_a_process_that_ignores_sigterm() -> 
         await stop_process(process, 0.2)
 
     assert process.returncode == -signal.SIGKILL
+
+
+async def test_stop_process_kills_and_reaps_when_the_teardown_is_cancelled() -> None:
+    process = await _python(STUBBORN, stdout=asyncio.subprocess.PIPE)
+    assert process.stdout is not None
+    assert await process.stdout.readline() == b"ready\n"
+    try:
+        stopping = asyncio.create_task(stop_process(process, 60))
+        await asyncio.sleep(0.1)  # SIGTERM sent and ignored, waiting for the deadline
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+
+        assert process.returncode == -signal.SIGKILL
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+@dataclass
+class Vanishing:
+    """A process that exits by itself just before it is signalled: ``ProcessLookupError``.
+
+    ``gone_at`` is the signal it is already gone for; until then it ignores signals.
+    """
+
+    gone_at: int
+    returncode: int | None = None
+    signals: list[int] = field(default_factory=list)
+    exited: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def _signal(self, signum: int) -> None:
+        self.signals.append(signum)
+        if signum == self.gone_at:
+            self.exited.set()
+            raise ProcessLookupError
+
+    def send_signal(self, signum: int) -> None:
+        self._signal(signum)
+
+    def kill(self) -> None:
+        self._signal(signal.SIGKILL)
+
+    async def wait(self) -> int:
+        await self.exited.wait()
+        self.returncode = 0
+        return 0
+
+
+async def test_stop_process_accepts_a_process_gone_before_sigterm() -> None:
+    process = Vanishing(gone_at=signal.SIGTERM)
+
+    await stop_process(cast(asyncio.subprocess.Process, process), 1)
+
+    assert (process.signals, process.returncode) == ([signal.SIGTERM], 0)
+
+
+async def test_stop_process_accepts_a_process_gone_between_the_deadline_and_the_kill() -> None:
+    process = Vanishing(gone_at=signal.SIGKILL)
+
+    with pytest.raises(AssertionError, match=r"still running 0\.05 s after SIGTERM"):
+        await stop_process(cast(asyncio.subprocess.Process, process), 0.05)
+
+    assert (process.signals, process.returncode) == ([signal.SIGTERM, signal.SIGKILL], 0)
 
 
 async def test_stop_process_lets_a_process_exit_on_sigterm() -> None:

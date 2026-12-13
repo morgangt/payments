@@ -137,9 +137,11 @@ class _Failing:
 
 
 def _opaque(exc: pytest.ExceptionInfo[Exception]) -> None:
+    # Not even hidden behind ``from None``: no reference to the driver error at all, whose
+    # message may quote SQL or a key value.
     assert str(exc.value) == ""
     assert exc.value.__cause__ is None
-    assert exc.value.__suppress_context__ is True
+    assert exc.value.__context__ is None
 
 
 @pytest.mark.parametrize(

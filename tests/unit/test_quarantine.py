@@ -95,7 +95,7 @@ async def test_hung_publish_is_a_timeout() -> None:
 
 @pytest.mark.parametrize("deadline", [0, -1])
 def test_deadline_must_be_positive(deadline: float) -> None:
-    with pytest.raises(ValueError, match="deadline"):
+    with pytest.raises(ValueError, match=r"^quarantine deadline must be positive$"):
         Quarantine(_Channel(), deadline)
 
 
@@ -173,14 +173,25 @@ def test_size_is_bounded_least_recent_first() -> None:
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"max_entries": 0}, "max_entries"),
-        ({"ttl_seconds": 0}, "ttl"),
-        ({"ttl_seconds": -1}, "ttl"),
+        ({"max_entries": 0}, "max_entries must be at least 1"),
+        ({"ttl_seconds": 0}, "ttl_seconds must be positive"),
+        ({"ttl_seconds": -1}, "ttl_seconds must be positive"),
     ],
 )
 def test_counter_rejects_bad_bounds(kwargs: dict[str, Any], match: str) -> None:
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=f"^{match}$"):
         FailureCounter(**kwargs)
+
+
+def test_smallest_counter_keeps_one_key_for_a_short_time() -> None:
+    now = [0.0]
+    counter = FailureCounter(max_entries=1, ttl_seconds=0.5, clock=lambda: now[0])
+    assert counter.record("a") == 1
+    assert counter.record("a") == 2
+    now[0] = 0.4
+    assert counter.count("a") == 2
+    now[0] = 0.9
+    assert counter.count("a") == 0
 
 
 def test_defaults() -> None:

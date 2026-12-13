@@ -66,6 +66,57 @@ show_missing = true
 skip_covered = false
 skip_empty = false
 
+[tool.mutmut]
+# Test plan §9.5, run by `qa mutation` in a fresh copy of the project inside the run's
+# artifacts directory, so the mutants and mutmut's cache never outlive the run.
+# `only_mutate` is the `critical` list of coverage-gate.toml and the test selection is the
+# `qa unit` suite; payments.tools.mutation_gate refuses to run when either drifts.
+source_paths = ["src"]
+only_mutate = [
+    "src/payments/application/create_payment.py",
+    "src/payments/domain/money.py",
+    "src/payments/domain/jsonparse.py",
+    "src/payments/domain/canonical.py",
+    "src/payments/domain/transitions.py",
+    "src/payments/domain/retry.py",
+    "src/payments/domain/messages.py",
+    "src/payments/adapters/signing.py",
+    "src/payments/adapters/urlpolicy.py",
+    "src/payments/application/process_task.py",
+    "src/payments/application/tasks.py",
+    "src/payments/application/process_payment.py",
+    "src/payments/application/send_webhook.py",
+    "src/payments/worker/subscriber.py",
+    "src/payments/worker/quarantine.py",
+    "src/payments/worker/publisher.py",
+]
+# Three test modules are left out. Two tool modules cannot pass in mutmut's copy and test no
+# critical code: one checks that child processes import the package from the project's src/,
+# the other that the named mutants' snippets occur once in the sources, which mutmut
+# rewrites. The schemathesis fuzzing test is generated at run time and cannot be selected by
+# its node ID, which is how mutmut runs the tests of a mutant: every mutant it covers would
+# end up "suspicious". The API code it reaches is covered by the unit and contract tests.
+pytest_add_cli_args_test_selection = [
+    "-m", "unit or property or contract", "tests",
+    "--ignore=tests/unit/test_coverage_processes.py",
+    "--ignore=tests/unit/test_mutation_gate.py",
+    "--ignore=tests/contract/test_schemathesis.py",
+]
+# Files the tests read relative to the project root (contracts, the mock, tools, the stack
+# files, ...): every top-level entry of the gate's copy except src/, tests/, pyproject.toml
+# and uv.lock, which mutmut copies by itself. The gate refuses to start when one is missing.
+also_copy = [
+    "mock/", "contracts/", "tools/", "migrations/", "docs/",
+    "coverage-gate.toml", "mutation-gate.toml", "mypy.ini", "ruff.toml",
+    "compose.yaml", "compose.dev.yaml", "compose.test.yaml", "compose.bootstrap.yaml",
+    "Dockerfile", ".dockerignore", ".gitignore", ".env.example", "README.md",
+]
+# Each run starts from scratch, so there is no previous result to invalidate.
+use_git_change_detection = false
+# Stats, the clean run and every mutant run in their own fork of a process that has only
+# collected the tests, so no test sees state left behind by an earlier run of itself.
+process_isolation = "forkserver"
+
 [tool.pytest.ini_options]
 minversion = "9.0"
 testpaths = ["tests"]
@@ -76,7 +127,7 @@ xfail_strict = true
 # Tests that need Docker or a running stack are opt-in: `pytest -m integration`.
 addopts = [
     "-ra", "--strict-markers", "--strict-config", "-p", "no:cacheprovider",
-    "-m", "not integration and not concurrency and not fault and not e2e",
+    "-m", "not integration and not concurrency and not fault and not e2e and not mutation",
 ]
 markers = [
     "case(id): links the test to a scenario ID from the test plan matrix",
@@ -86,7 +137,8 @@ markers = [
     "integration: real PostgreSQL and RabbitMQ; deselected by default, run with -m integration",
     "concurrency: concurrent requests through barriers",
     "fault: worker child processes and crash points",
-    "docker_host: controls a service container (stop, alarm); on a Docker host only, never in qa",
+    "docker_host: controls or inspects a service container; on a Docker host only, never in qa",
     "e2e: against running compose services",
+    "mutation: named mutants killed for real (test plan §9.5); deselected by default, run by qa mutation",
 ]
 filterwarnings = ["error", "ignore::DeprecationWarning:faststream.*", "ignore::DeprecationWarning:schemathesis.*"]

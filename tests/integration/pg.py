@@ -80,6 +80,11 @@ class PgServer:
     def port(self) -> int:
         return self.account.port
 
+    @property
+    def container(self) -> str | None:
+        """The server's container (``docker`` mode), for ``docker_host`` tests only."""
+        return self.account.container
+
     async def connect(self, role: str | None = None, database: str = DB_NAME) -> asyncpg.Connection:
         """As ``role``; without one as the test account, which may act for every role here."""
         if role is None:

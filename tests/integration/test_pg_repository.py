@@ -54,7 +54,7 @@ def _assert_opaque(
     # Nothing from the driver travels with the exception: no SQL, no parameters, no DSN.
     assert str(exc.value) == ""
     assert exc.value.__cause__ is None
-    assert exc.value.__suppress_context__ is True
+    assert exc.value.__context__ is None  # not even kept behind ``from None``
 
 
 async def test_t1_writes_payment_and_first_task_together(

@@ -38,6 +38,9 @@ suite reads queues, bindings and connections through the management API.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import os
 import secrets
 import shutil
@@ -161,6 +164,8 @@ class PgAccount:
     password: SecretStr
     database: str = "postgres"
     search_path: str | None = None
+    # The server's container in ``docker`` mode, for ``docker_host`` tests only.
+    container: str | None = None
 
     async def connect(self, database: str | None = None) -> asyncpg.Connection:
         return await asyncpg.connect(
@@ -248,7 +253,12 @@ async def _pg_container() -> AsyncIterator[PgAccount]:
         superuser = PgAccount(host, port, "postgres", SecretStr(superuser_password))
         await _wait_ready(superuser)
         account = PgAccount(
-            host, port, TEST_ACCOUNT, SecretStr(secrets.token_hex(32)), search_path=SUITE_SCHEMA
+            host,
+            port,
+            TEST_ACCOUNT,
+            SecretStr(secrets.token_hex(32)),
+            search_path=SUITE_SCHEMA,
+            container=name,
         )
         await _create_test_account(superuser, account)
         yield account
@@ -274,6 +284,25 @@ async def pg_account() -> AsyncIterator[PgAccount]:
     yield account
 
 
+def scram_verifier(password: str, *, iterations: int = 4096) -> str:
+    """The SCRAM-SHA-256 verifier PostgreSQL stores for ``password`` (RFC 7677), fresh salt.
+
+    ``CREATE ROLE ... PASSWORD`` accepts it in place of the password, so the plaintext never
+    reaches the server: not even a statement that fails and is logged with its text carries
+    it. The passwords here are hex, for which SASLprep changes nothing.
+    """
+    salt = secrets.token_bytes(16)
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.digest(salted, b"Client Key", "sha256")
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.digest(salted, b"Server Key", "sha256")
+
+    def b64(data: bytes) -> str:
+        return base64.b64encode(data).decode("ascii")
+
+    return f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}"
+
+
 async def create_login_role(
     connection: asyncpg.Connection,
     name: str,
@@ -282,11 +311,12 @@ async def create_login_role(
 ) -> None:
     """A login role of the suite, never privileged: a member of :data:`TEST_GROUP`.
 
+    The password goes to the server as its SCRAM verifier (:func:`scram_verifier`).
     ``settings`` become role defaults (``ALTER ROLE ... SET``), applied at every login.
     """
     await connection.execute(
         f"CREATE ROLE {quote(name)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
-        f"NOBYPASSRLS IN ROLE {TEST_GROUP} PASSWORD {literal(password)}"
+        f"NOBYPASSRLS IN ROLE {TEST_GROUP} PASSWORD {literal(scram_verifier(password))}"
     )
     for key, value in (settings or {}).items():
         await connection.execute(f"ALTER ROLE {quote(name)} SET {quote(key)} = {literal(value)}")
