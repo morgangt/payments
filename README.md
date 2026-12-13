@@ -76,3 +76,32 @@ PostgreSQL, RabbitMQ, мок и smoke в интернет не ходят. Оп�
 
 Проверка изоляции на живых контейнерах (роли и права PostgreSQL, учётки RabbitMQ, порты,
 сети, hardening): `tools/stack_check.sh`. Работает в отдельных проектах и удаляет их тома.
+
+Dev-оверлей `compose.dev.yaml` нарушает правила `compose.yaml` намеренно: публикует PostgreSQL
+и management UI RabbitMQ на 127.0.0.1 через неinternal-сеть `dev-host` (у этих двух
+контейнеров появляется маршрут наружу), монтирует код read-only поверх образа и снимает
+read-only с корневой ФС у migrate, api, consumer и qa. Для него в `tools/compose_policy.py` есть
+отдельный набор правил `dev`: разрешены ровно эти отступления, всё остальное — как у `local`.
+`stack_check.sh` проверяет им собранную модель `compose.yaml` + `compose.dev.yaml`.
+
+## Диагностика
+
+`python -m payments.tools.diag` запускается в контейнере consumer и только читает: сводка по
+платежам и outbox, застрявшие строки, глубина DLQ (`--json`, `--log`), либо один платёж с
+цепочкой outbox (`--payment <id>`). По умолчанию CLI ходит в БД под ролью воркера; в локальном
+стенде есть отдельная роль `payments_diag` — только `SELECT`, транзакции read-only по
+умолчанию, таймауты 5 с:
+
+```bash
+docker compose exec -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password \
+    consumer python -m payments.tools.diag
+```
+
+Роль создаёт `tools/init-db.sh` при первом старте PostgreSQL (`DB_DIAG_ROLE=true`), пароль —
+секрет `db_diag_password` из bootstrap. Стенд, поднятый до появления роли, нужно догнать:
+повторный bootstrap создаст недостающий секрет, а роль появится только на новом томе
+(`docker compose down -v`). В тестовом стенде роли нет.
+
+`--payment` ищет по `payment_id`, `message_id` и `event_id` по индексам; `request_id` индекса не
+имеет, поэтому outbox сканируется только если по остальным ID ничего не нашлось. Показывается
+не больше 10 платежей; если совпало больше, вывод об этом сообщает (`truncated` в JSON).
