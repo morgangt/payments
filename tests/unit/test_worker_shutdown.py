@@ -990,6 +990,33 @@ def test_base_exception_from_a_component_is_a_failure(
     ) in actions(caplog)
 
 
+@pytest.mark.parametrize("fail", [False, True], ids=["clean_stop", "failed_run"])
+def test_sigint_after_the_run_keeps_its_exit_code(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fail: bool
+) -> None:
+    # Ctrl-C right after the handlers are removed: the default handler raises there.
+    removed = Supervisor._remove_signals
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def interrupted(loop: asyncio.AbstractEventLoop) -> None:
+        removed(loop)
+        loops.append(loop)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Supervisor, "_remove_signals", staticmethod(interrupted))
+
+    async def build(supervisor: Supervisor) -> None:
+        if fail:
+            raise RuntimeError("boom")
+        supervisor.request_stop()
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    loops[0].close()  # the interrupt skipped it, as it would in the process
+    assert exited.value.code == int(fail)
+    assert "worker.crashed" not in [action for action, _ in actions(caplog)]
+
+
 @pytest.mark.parametrize("error", [RuntimeError("broken handler"), KeyboardInterrupt()])
 def test_exit_happens_even_if_flushing_fails(
     exits: list[str], monkeypatch: pytest.MonkeyPatch, error: BaseException

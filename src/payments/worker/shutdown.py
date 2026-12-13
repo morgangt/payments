@@ -161,6 +161,7 @@ class Supervisor:
         self._failed = False
         self._abandoned = False
         self._signals_owned = False
+        self._exit_code: int | None = None  # set by run_supervised once the run has ended
 
     @property
     def abandoned(self) -> bool:
@@ -457,16 +458,19 @@ def run_supervised(
     supervisor._install_signals(loop)
     supervisor._signals_owned = True
     try:
-        code = loop.run_until_complete(_start_and_supervise(supervisor, build, logger))
+        code = int(loop.run_until_complete(_start_and_supervise(supervisor, build, logger)))
+        supervisor._exit_code = code
     finally:
         stragglers = _teardown(loop, teardown_seconds, logger)
+        if stragglers:
+            supervisor._abandoned = True
+            if supervisor._exit_code is not None:
+                supervisor._exit_code = int(ExitCode.FAILED)
+        # The code is settled before the handlers go: a SIGINT from here on cannot change it.
         supervisor._remove_signals(loop)
         if not stragglers:
             loop.close()
-    if stragglers:
-        supervisor._abandoned = True
-        return int(ExitCode.FAILED)
-    return int(code)
+    return int(ExitCode.FAILED) if stragglers else code
 
 
 def _flush_and_exit(code: int) -> NoReturn:
@@ -483,8 +487,11 @@ def _flush_and_exit(code: int) -> NoReturn:
 
 def _escaped(supervisor: Supervisor, error: BaseException, logger: Logger) -> int:
     """Exit code for an exception that left :func:`run_supervised`."""
-    if isinstance(error, KeyboardInterrupt) and not supervisor._signals_owned:
-        return int(ExitCode.OK)  # SIGINT before the handlers were installed: a stop
+    if isinstance(error, KeyboardInterrupt):
+        if supervisor._exit_code is not None:
+            return supervisor._exit_code  # SIGINT after the run had ended: keep its code
+        if not supervisor._signals_owned:
+            return int(ExitCode.OK)  # SIGINT before the handlers were installed: a stop
     logger.error("worker.crashed", error_code=type(error).__name__, exit_code=int(ExitCode.FAILED))
     return int(ExitCode.FAILED)
 
@@ -501,7 +508,8 @@ def run_worker(
     ``os._exit`` skips the interpreter shutdown, which would otherwise join leftover threads
     and executors without a limit. Nothing may bypass it: ``SystemExit`` or
     ``KeyboardInterrupt`` from a component is a failure (exit code 1, ``worker.crashed``);
-    only a SIGINT that lands before the handlers exist is a stop with exit code 0.
+    only a SIGINT that lands before the handlers exist is a stop with exit code 0, and one
+    that lands after the run has ended keeps the code of that run.
     """
     try:
         code = run_supervised(supervisor, build, teardown_seconds=teardown_seconds, logger=logger)
