@@ -258,10 +258,13 @@ class DiagSettings(_Base):
     secrets mounted there; a dedicated read-only role is chosen with ``DB_USER`` and
     ``DB_PASSWORD_SECRET=db_diag_password`` (§8.2). Whatever the role, every query runs in a
     read-only transaction. The broker part is needed only for queue depths.
+    ``WORKER_DB_USER`` names the worker's role: only its sessions count as the Publisher's
+    ``LISTEN`` connection.
     """
 
     db_user: str = "payments_worker"
     db_password_secret: str = "db_worker_password"  # noqa: S105 - a file name, not a value
+    worker_db_user: str = "payments_worker"
 
     amqp_host: str = "rabbitmq"
     amqp_port: int = Field(default=5672, ge=1, le=65535)
