@@ -243,33 +243,35 @@ class MigratorSettings(_Base):
         return read_secret(self.secrets_dir, "db_migrator_password")
 
 
-# Secrets the diagnostics CLI may connect with: the role of the container it runs in or a
-# dedicated read-only role. Never the schema owner or the superuser.
+# Secrets the diagnostics CLI may connect with: its own read-only role or, where a stack has
+# none, the role of the container it runs in. Never the schema owner or the superuser.
 DIAG_DB_PASSWORD_SECRETS: Final = frozenset(
-    {"db_worker_password", "db_api_password", "db_diag_password"}
+    {"db_diag_password", "db_worker_password", "db_api_password"}
 )
 # The roles of the compose stack and the secret of each. Other names (isolated test databases
 # use generated ones) may take any of the secrets above.
 DIAG_ROLE_SECRETS: Final = {
+    "payments_diag": "db_diag_password",
     "payments_worker": "db_worker_password",
     "payments_api": "db_api_password",
-    "payments_diag": "db_diag_password",
 }
 
 
 class DiagSettings(_Base):
     """Connection settings of the diagnostics CLI ``payments.tools.diag`` (spec §6.4, §7.3).
 
-    The CLI runs inside the consumer container, so by default it uses the worker role and the
-    secrets mounted there; a dedicated read-only role is chosen with ``DB_USER`` and
-    ``DB_PASSWORD_SECRET=db_diag_password`` (§8.2). Whatever the role, every query runs in a
-    read-only transaction. The broker part is needed only for queue depths.
-    ``WORKER_DB_USER`` names the worker's role: only its sessions count as the Publisher's
-    ``LISTEN`` connection.
+    The CLI runs inside the consumer container but has its own role settings,
+    ``DIAG_DB_USER`` and ``DIAG_DB_PASSWORD_SECRET``: the worker's ``DB_USER`` never applies
+    to it. By default it connects as the read-only role ``payments_diag`` with
+    ``db_diag_password`` (§8.2); compose.yaml mounts that secret into the consumer. A stack
+    without that role (compose.test.yaml) sets both explicitly, for example to the worker's
+    role and secret. Whatever the role, every query runs in a read-only transaction. The
+    broker part is needed only for queue depths. ``WORKER_DB_USER`` names the worker's role:
+    only its sessions count as the Publisher's ``LISTEN`` connection.
     """
 
-    db_user: str = "payments_worker"
-    db_password_secret: str = "db_worker_password"  # noqa: S105 - a file name, not a value
+    diag_db_user: str = "payments_diag"
+    diag_db_password_secret: str = "db_diag_password"  # noqa: S105 - a file name, not a value
     worker_db_user: str = "payments_worker"
 
     amqp_host: str = "rabbitmq"
@@ -277,12 +279,19 @@ class DiagSettings(_Base):
     amqp_vhost: str = "payments"
     amqp_user: str = "payments"
 
-    @field_validator("db_password_secret")
+    @field_validator("diag_db_user")
+    @classmethod
+    def _not_owner_or_superuser(cls, value: str) -> str:
+        if value in _FORBIDDEN_DB_USERS:
+            raise ConfigError("DIAG_DB_USER must not be the schema owner, test or superuser role")
+        return value
+
+    @field_validator("diag_db_password_secret")
     @classmethod
     def _known_secret(cls, value: str) -> str:
         if value not in DIAG_DB_PASSWORD_SECRETS:
             allowed = ", ".join(sorted(DIAG_DB_PASSWORD_SECRETS))
-            raise ConfigError(f"DB_PASSWORD_SECRET must be one of {allowed}")
+            raise ConfigError(f"DIAG_DB_PASSWORD_SECRET must be one of {allowed}")
         return value
 
     @field_validator("amqp_user")
@@ -295,13 +304,15 @@ class DiagSettings(_Base):
     @model_validator(mode="after")
     def _paired(self) -> Self:
         # A known role with another role's secret would fail at login at best; refuse it here.
-        expected = DIAG_ROLE_SECRETS.get(self.db_user)
-        if expected is not None and expected != self.db_password_secret:
-            raise ConfigError(f"DB_USER {self.db_user} goes with DB_PASSWORD_SECRET={expected}")
+        expected = DIAG_ROLE_SECRETS.get(self.diag_db_user)
+        if expected is not None and expected != self.diag_db_password_secret:
+            raise ConfigError(
+                f"DIAG_DB_USER {self.diag_db_user} goes with DIAG_DB_PASSWORD_SECRET={expected}"
+            )
         return self
 
     def load_db_password(self) -> SecretStr:
-        return read_secret(self.secrets_dir, self.db_password_secret)
+        return read_secret(self.secrets_dir, self.diag_db_password_secret)
 
     def load_amqp_password(self) -> SecretStr:
         return read_secret(self.secrets_dir, "amqp_password")

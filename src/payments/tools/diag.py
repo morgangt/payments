@@ -35,7 +35,7 @@ read (the database, the broker or the configuration) and nothing failed among th
 4 — no such payment.
 
 Safety: the database is read in one ``REPEATABLE READ READ ONLY`` transaction with a statement
-timeout, as the role of the container (``payments_worker`` by default, see
+timeout, as the read-only role ``payments_diag`` by default (``DIAG_DB_USER``, see
 :class:`~payments.settings.DiagSettings`). The broker is asked with passive declarations only,
 which never create anything. Output contains IDs, statuses, counters, safe error codes and
 times: never amounts, descriptions, metadata, webhook URLs, idempotency keys, payloads,
@@ -626,7 +626,7 @@ def diag_engine(settings: DiagSettings, password: SecretStr) -> AsyncEngine:
     opens every transaction as ``REPEATABLE READ READ ONLY``.
     """
     return create_async_engine(
-        settings.database_url(settings.db_user, password),
+        settings.database_url(settings.diag_db_user, password),
         poolclass=NullPool,
         echo=False,
         hide_parameters=True,

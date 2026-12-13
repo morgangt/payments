@@ -2,7 +2,8 @@
 
 The database comes from ``tests.integration.outbox_pg``: migration 0001 applied by the schema
 owner, the worker role with SELECT/INSERT/UPDATE through default privileges, as in the init
-script (§8.1). The CLI connects as that worker role, its default. Each test starts from empty
+script (§8.1). The CLI connects as that worker role, named with ``DIAG_DB_USER``: its default,
+``payments_diag``, exists only in the compose stack. Each test starts from empty
 tables and arranges rows as the superuser. Payments carry sentinel client data that must
 never reach any output. The broker is the session RabbitMQ of ``conftest.py`` with a fresh
 vhost per test.
@@ -69,7 +70,8 @@ class Db:
             "db_host": self.database.server.host,
             "db_port": self.database.server.port,
             "db_name": self.database.name,
-            "db_user": self.database.worker,
+            "diag_db_user": self.database.worker,
+            "diag_db_password_secret": "db_worker_password",
         }
         return DiagSettings(**(values | overrides))
 
@@ -481,7 +483,7 @@ async def test_the_publisher_listener_is_counted_between_probes(db: Db) -> None:
         await _until(probed, "the listener probe")
         as_worker = await summarize(db)
         async with db.select_only_role() as role:
-            engine = db.engine(db_user=role, db_password_secret="db_diag_password")
+            engine = db.engine(diag_db_user=role, diag_db_password_secret="db_diag_password")
             try:
                 as_other_role = await diag.PostgresDatabase(
                     engine, worker_role=db.database.worker
@@ -746,10 +748,19 @@ def env(db: Db, monkeypatch: pytest.MonkeyPatch) -> Db:
         "DB_HOST": db.database.server.host,
         "DB_PORT": str(db.database.server.port),
         "DB_NAME": db.database.name,
-        "DB_USER": db.database.worker,
+        # The read-only role is the default; this database has none, so the worker's is named.
+        "DIAG_DB_USER": db.database.worker,
+        "DIAG_DB_PASSWORD_SECRET": "db_worker_password",
     }.items():
         monkeypatch.setenv(name, value)
-    for name in ("DB_PASSWORD_SECRET", "AMQP_HOST", "AMQP_PORT", "AMQP_USER", "AMQP_VHOST"):
+    for name in (
+        "DB_USER",
+        "DB_PASSWORD_SECRET",
+        "AMQP_HOST",
+        "AMQP_PORT",
+        "AMQP_USER",
+        "AMQP_VHOST",
+    ):
         monkeypatch.delenv(name, raising=False)
     return db
 
@@ -827,8 +838,8 @@ async def test_cli_with_a_dedicated_select_only_role(
     env: Db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with env.select_only_role() as role:
-        monkeypatch.setenv("DB_USER", role)
-        monkeypatch.setenv("DB_PASSWORD_SECRET", "db_diag_password")
+        monkeypatch.setenv("DIAG_DB_USER", role)
+        monkeypatch.setenv("DIAG_DB_PASSWORD_SECRET", "db_diag_password")
         seeded = await seed_mixed(env)
         code, out, err = await cli("--json", "--no-broker")
         payment_code, payment_out, _ = await cli("--json", "--payment", str(seeded.dead_event))
