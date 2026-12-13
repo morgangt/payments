@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr, ValidationError, model_validator
 
 from payments.adapters import rabbit
 from payments.adapters.http_transport import WebhookTransport
@@ -378,6 +378,10 @@ async def test_start_order_heartbeat_and_stop_order(
     supervisor = Supervisor(settings.shutdown_seconds)
     await main.build(supervisor, settings, worker_secrets())
     assert world.events == OPENED
+    # The pool keeps its share of the close budget whatever the broker closers take.
+    reserves = {closer.name: closer.reserve for closer in supervisor._closers}
+    assert reserves.pop("database") == main.DATABASE_CLOSE_RESERVE_SECONDS
+    assert set(reserves.values()) == {0.0}
     assert world.connection is not None and world.connection.reconnect_declared
     # One engine for the handler and the outbox store; the worker role everywhere.
     assert world.settings_seen == [settings]
@@ -594,10 +598,10 @@ def test_main_hands_the_build_to_the_entry_helper(
 @pytest.mark.parametrize(
     "case",
     [
-        ({}, False, "ConfigError"),
-        ({"AMQP_PORT": "70000"}, True, "ValidationError"),
-        ({"AMQP_USER": "guest"}, True, "ConfigError"),
-        ({"APP_ENV": "production"}, True, "ConfigError"),
+        ({}, False, "ConfigError", None),
+        ({"AMQP_PORT": "70000"}, True, "ValidationError", "amqp_port"),
+        ({"AMQP_USER": "guest"}, True, "ConfigError", None),
+        ({"APP_ENV": "production"}, True, "ConfigError", None),
     ],
     ids=["missing_secrets", "bad_port", "guest", "production_without_allowlist"],
 )
@@ -605,9 +609,9 @@ def test_main_reports_a_configuration_error_in_one_json_line(
     environment: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    case: tuple[dict[str, str], bool, str],
+    case: tuple[dict[str, str], bool, str, str | None],
 ) -> None:
-    env, files, error_code = case
+    env, files, error_code, component = case
     if files:
         write_secrets(environment)
     for name, value in env.items():
@@ -619,7 +623,28 @@ def test_main_reports_a_configuration_error_in_one_json_line(
     [line] = capsys.readouterr().out.splitlines()
     entry = json.loads(line)
     assert (entry["action"], entry["error_code"]) == ("worker.config_error", error_code)
+    assert entry.get("component") == component  # the setting's name, never its value
     assert "70000" not in line
+
+
+class _WholeModel(BaseModel):
+    port: int = 1
+
+    @model_validator(mode="after")
+    def _reject(self) -> _WholeModel:
+        raise ValueError("rejected as a whole")
+
+
+def _validation_error(**values: object) -> ValidationError:
+    with pytest.raises(ValidationError) as caught:
+        _WholeModel.model_validate(values)
+    return caught.value
+
+
+def test_setting_name_is_the_first_named_field_only() -> None:
+    assert main._setting_name(_validation_error(port="x")) == "port"
+    assert main._setting_name(_validation_error()) is None  # no field to name
+    assert main._setting_name(RuntimeError("not a validation error")) is None
 
 
 @pytest.mark.usefixtures("restore_logging")

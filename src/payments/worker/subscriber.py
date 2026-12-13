@@ -8,18 +8,33 @@ actions, and nothing else decides about an acknowledgement:
   confirm without ``basic.return``. Any other result leaves the delivery unacknowledged and
   pauses consumption: the message is never dropped.
 * ``RETRY`` — the database is unavailable or a COMMIT is uncertain. No ack, no quarantine;
-  consumption pauses and resumes only after a successful database probe.
+  consumption pauses and resumes only after a successful database probe. The same message
+  coming back with ``RETRY`` :data:`~payments.domain.constants.QUARANTINE_THRESHOLD` times in
+  a row — the probe passes, the message still fails — is reported as
+  ``subscriber.retry_stuck`` (ERROR) on every further round: it blocks the queue head and an
+  operator must look, but a valid task is never quarantined for a storage error (MQ-08).
 * ``HANDLER_ERROR`` — an unexpected failure before COMMIT. Counted per ``message_id``; the
   delivery is released and consumption pauses, until the
   :data:`~payments.domain.constants.QUARANTINE_THRESHOLD`-th failure in a row quarantines it
   as ``handler_error`` (ack after the confirm).
 
+A failure of this mapping itself (``subscriber.dispatch_failed``: unreadable properties, a bug
+in the diagnostics or the counter) is a handler error too, counted by the body hash and
+quarantined on the threshold like one; only when not even the body can be read or counted
+does the delivery pause without a count (``subscriber.dispatch_uncounted``). A failure after
+the delivery was settled pauses nothing.
+
 A pause is carried out by :meth:`Subscriber.run`, a supervisor task next to the broker: it
 cancels the consumer (``basic.cancel``), returns the held delivery to the queue with
-``basic.reject(requeue=True)`` — RabbitMQ marks it ``redelivered`` — waits 1, 2, 4… up to
+``basic.reject(requeue=True)`` — RabbitMQ marks it ``redelivered``, as closing the channel
+would (§6.1 step 6), without tearing down the subscription channel — waits 1, 2, 4… up to
 30 seconds, probes the database when required and subscribes again. With ``prefetch=1`` the
 unacknowledged delivery already blocks the queue until then, so there is no instant
-redelivery loop (§5.1). Every delivery is settled at most once (:class:`Settlement`).
+redelivery loop (§5.1). Every delivery is settled at most once (:class:`Settlement`). If the
+``basic.cancel`` fails the consumer may still be registered: a reject would hand the delivery
+straight back to it and a new subscription would be a second consumer, so ``run`` ends with
+:class:`SubscriptionStuck` instead and the supervisor stops the worker; closing the connection
+returns the delivery (§6.1 step 6) and the restarted worker subscribes afresh.
 
 Logs carry ids, reasons and counts only: never the body, headers or exception texts (§7.3).
 """
@@ -50,6 +65,7 @@ log = get_logger("payments.worker.subscriber")
 
 RESUBSCRIBE_INITIAL_SECONDS: Final = 1.0
 RESUBSCRIBE_MAX_SECONDS: Final = 30.0
+_HANDLER_ERROR: Final = QuarantineReason.HANDLER_ERROR.value
 
 type TaskHandler = Callable[[IncomingMessage], Awaitable[TaskOutcome]]
 type DatabaseProbe = Callable[[], Awaitable[bool]]
@@ -77,6 +93,10 @@ class RabbitDelivery:
             type=raw.type,
             content_type=raw.content_type,
         )
+
+    @property
+    def body(self) -> bytes:
+        return bytes(self._raw.body)
 
     async def ack(self) -> None:
         await self._raw.ack()
@@ -191,8 +211,17 @@ def _log_id(outcome: TaskOutcome, digest: str) -> UUID | str:
     return outcome.message_id if outcome.message_id is not None else "sha256:" + digest
 
 
+class SubscriptionStuck(RuntimeError):
+    """``basic.cancel`` failed: the consumer may still be registered on the open channel."""
+
+
 class Subscriber:
-    """Maps handler outcomes to ack / quarantine / pause; see the module docstring."""
+    """Maps handler outcomes to ack / quarantine / pause; see the module docstring.
+
+    Wiring (worker/main.py): the broker is started first, :meth:`run` is a supervised task,
+    and on shutdown :meth:`stop` runs before ``run`` is cancelled and before the broker is
+    stopped — so a pause in progress never subscribes again behind the shutdown.
+    """
 
     def __init__(
         self,
@@ -214,13 +243,20 @@ class Subscriber:
         self._backoff = backoff if backoff is not None else Backoff()
         self._sleep = sleep
         self._threshold = threshold
+        self._retries = FailureCounter()
         self._pause: _Pause | None = None
         self._held: list[Settlement] = []
         self._requested = asyncio.Event()
+        self._stopping = False
 
     @property
     def paused(self) -> bool:
         return self._pause is not None
+
+    @property
+    def stopping(self) -> bool:
+        """:meth:`stop` was called: no resubscription any more."""
+        return self._stopping
 
     # --- deliveries ---------------------------------------------------------------------
 
@@ -235,15 +271,18 @@ class Subscriber:
             # cancelled it: hold the delivery and let the supervisor release it.
             self._held.append(settlement)
             return
-        try:
-            await self._dispatch(settlement)
-        except Exception:  # noqa: BLE001
-            # A bug in the mapping itself must not leave the delivery unsettled with the
-            # consumer still running: pause like after a handler error and requeue it.
-            log.error("subscriber.dispatch_failed", exc=True)  # noqa: TRY400
-            self._request_pause(
-                settlement, _Pause(QuarantineReason.HANDLER_ERROR.value, probe=False)
-            )
+        # A bug in the mapping itself must not leave the delivery unsettled with the consumer
+        # still running: count it like a handler error, and if even that fails, just pause.
+        for attempt in (self._dispatch, self._dispatch_failed):
+            try:
+                await attempt(settlement)
+            except Exception:  # noqa: BLE001
+                log.error("subscriber.dispatch_failed", exc=True)  # noqa: TRY400
+                if settlement.settled:
+                    return  # acked or quarantined before the failure: nothing to retry
+                continue
+            return
+        self._request_pause(settlement, _Pause(_HANDLER_ERROR, probe=False))
 
     async def _dispatch(self, settlement: Settlement) -> None:
         message = settlement.delivery.message
@@ -256,9 +295,34 @@ class Subscriber:
                 envelope = _diagnostics(outcome, _reason(outcome), digest)
                 await self._publish(settlement, envelope, outcome, digest)
             case Disposition.RETRY:
-                self._request_pause(settlement, _Pause(outcome.reason, probe=True))
+                self._retry(settlement, outcome, digest)
             case _:  # Disposition.HANDLER_ERROR, the only value left
                 await self._handler_error(settlement, outcome, digest)
+
+    async def _dispatch_failed(self, settlement: Settlement) -> None:
+        """The poison rule for a delivery :meth:`_dispatch` failed on, keyed by the body hash."""
+        try:
+            digest = body_sha256(settlement.delivery.body)
+            count = self._counter.record("sha256:" + digest)
+        except Exception as exc:  # noqa: BLE001
+            # Nothing to key a count by: the delivery comes back after a pause, every time.
+            log.error("subscriber.dispatch_uncounted", error_code=type(exc).__name__)  # noqa: TRY400
+            self._request_pause(settlement, _Pause(_HANDLER_ERROR, probe=False))
+            return
+        outcome = TaskOutcome(Disposition.HANDLER_ERROR, _HANDLER_ERROR)
+        await self._poison_rule(settlement, outcome, digest, count)
+
+    def _retry(self, settlement: Settlement, outcome: TaskOutcome, digest: str) -> None:
+        count = self._retries.record(_counter_key(outcome, digest))
+        if count >= self._threshold:
+            # The probe passed, yet this message keeps failing on storage: an operator signal.
+            log.error(
+                "subscriber.retry_stuck",
+                message_id=_log_id(outcome, digest),
+                count=count,
+                reason=outcome.reason,
+            )
+        self._request_pause(settlement, _Pause(outcome.reason, probe=True))
 
     async def _outcome(self, message: IncomingMessage, digest: str) -> TaskOutcome:
         try:
@@ -275,6 +339,10 @@ class Subscriber:
         except Exception as exc:  # noqa: BLE001
             # The channel is gone: the broker requeues the delivery and the stored state makes
             # the redelivery a duplicate. Pause and resubscribe like after any channel loss.
+            # Rarely reached: a lost channel usually cancels this handler (CancelledError)
+            # before the ack, and the robust connection restores the consumer by itself
+            # after RECONNECT_INTERVAL_SECONDS. An ack written to a socket that is already
+            # dead counts as done here; the redelivery is then a harmless duplicate.
             log.error(  # noqa: TRY400 - the type is enough, frames would be aio-pika's
                 "subscriber.ack_failed",
                 message_id=_log_id(outcome, digest),
@@ -287,6 +355,7 @@ class Subscriber:
         self._counter.clear("sha256:" + digest)
         if outcome.message_id is not None:
             self._counter.clear(str(outcome.message_id))
+            self._retries.clear(str(outcome.message_id))
         self._backoff.reset()
 
     async def _publish(
@@ -323,8 +392,12 @@ class Subscriber:
     async def _handler_error(
         self, settlement: Settlement, outcome: TaskOutcome, digest: str
     ) -> None:
-        key = _counter_key(outcome, digest)
-        count = self._counter.record(key)
+        count = self._counter.record(_counter_key(outcome, digest))
+        await self._poison_rule(settlement, outcome, digest, count)
+
+    async def _poison_rule(
+        self, settlement: Settlement, outcome: TaskOutcome, digest: str, count: int
+    ) -> None:
         if count < self._threshold:
             log.error(
                 "subscriber.handler_error",
@@ -357,11 +430,21 @@ class Subscriber:
 
     # --- supervisor ---------------------------------------------------------------------
 
-    async def run(self, consumption: Consumption) -> None:
-        """Carry out pause requests until cancelled; start it next to the broker.
+    async def stop(self, consumption: Consumption) -> None:
+        """Stop consuming for good (worker shutdown): ``basic.cancel``, no resubscription.
 
-        Cancellation propagates at any point. Deliveries still held then are released when
-        the broker closes the channel on shutdown.
+        A pause in progress that wakes up after this does not start the consumer again,
+        even if :meth:`run` is cancelled only later.
+        """
+        self._stopping = True
+        await consumption.stop()
+
+    async def run(self, consumption: Consumption) -> None:
+        """Carry out pause requests until cancelled; start it after ``broker.start()``.
+
+        Cancellation propagates at any point; cancel it after :meth:`stop` and before the
+        broker is stopped. Deliveries still held then are released when the broker closes the
+        channel on shutdown. Raises :class:`SubscriptionStuck` when a ``basic.cancel`` fails.
         """
         while True:
             pause = await self._next_pause()
@@ -383,6 +466,7 @@ class Subscriber:
             await consumption.stop()
         except Exception as exc:  # noqa: BLE001
             log.error("subscriber.stop_failed", exc=True, error_code=type(exc).__name__)  # noqa: TRY400
+            raise SubscriptionStuck("basic.cancel failed") from None
 
     async def _release_held(self) -> None:
         held, self._held = self._held, []
@@ -409,6 +493,9 @@ class Subscriber:
 
     async def _start(self, consumption: Consumption) -> None:
         while True:
+            if self._stopping:
+                log.info("subscriber.resume_skipped", reason="stopping")
+                return
             try:
                 await consumption.start()
             except Exception as exc:  # noqa: BLE001
@@ -420,6 +507,11 @@ class Subscriber:
                 )
                 await self._sleep(delay)
                 continue
+            if self.stopping:
+                # stop() ran while the consumer was being registered: cancel it again.
+                await self._stop(consumption)
+                log.info("subscriber.resume_skipped", reason="stopping")
+                return
             log.info("subscriber.resumed")
             return
 

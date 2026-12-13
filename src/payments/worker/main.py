@@ -7,7 +7,8 @@ loop with its LISTEN connection and the heartbeat (§2, §8.1).
 **Configuration** — :class:`~payments.settings.WorkerSettings` from the environment, then every
 secret file (:meth:`~payments.settings.WorkerSettings.load_secrets`), before anything connects.
 A failure is one JSON line ``worker.config_error`` with the error class as ``error_code`` (the
-message could quote a value) and exit code 1.
+message could quote a value), the name of the first invalid setting as ``component`` when the
+settings validation names one, and exit code 1.
 
 **Start** — :func:`build`, run by :func:`~payments.worker.shutdown.run_worker` after the
 SIGTERM/SIGINT handlers are installed and bounded by :data:`START_TIMEOUT_SECONDS`:
@@ -37,7 +38,8 @@ after that, the Publisher stops claiming, LISTEN is cancelled, the heartbeat rem
 Then the resources close in reverse order of opening: broker (waiting at most
 :data:`BROKER_STOP_GRACE_SECONDS` for a handler that outlived the drain; closing its connection
 returns that delivery to the queue), quarantine channel, publishing channel, publishing
-connection, database pool.
+connection, database pool. The pool keeps :data:`DATABASE_CLOSE_RESERVE_SECONDS` of the common
+close budget: a RabbitMQ that does not answer cannot leave it undisposed.
 
 Nothing secret is logged: settings keep secrets in ``SecretStr``, every value read from a
 secret file is registered with the log scrubber, and failures are logged by class name only.
@@ -48,9 +50,10 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import Callable
-from typing import Final
+from typing import Any, Final
 
 from aio_pika.abc import AbstractRobustConnection
+from pydantic import ValidationError
 
 from payments.adapters import rabbit
 from payments.adapters.gateway import EmulatedGateway
@@ -82,6 +85,7 @@ SERVICE: Final = "worker"
 PUBLISHER_CONNECTION_NAME: Final = "payments-worker-publisher"
 START_TIMEOUT_SECONDS: Final = 30.0
 BROKER_STOP_GRACE_SECONDS: Final = 0.1
+DATABASE_CLOSE_RESERVE_SECONDS: Final = 0.5
 
 # A lost LISTEN connection is retried at least every 30 s, each attempt bounded by 5 s.
 LISTEN_MAX_SILENCE_SECONDS: Final = listen.RECONNECT_CAP_SECONDS + listen.CONNECT_TIMEOUT_SECONDS
@@ -162,7 +166,7 @@ async def _wire(
     sender: SenderFactory,
 ) -> None:
     engine = worker_engine(settings, secrets.db_password)
-    supervisor.on_close("database", engine.dispose)
+    supervisor.on_close("database", engine.dispose, reserve=DATABASE_CLOSE_RESERVE_SECONDS)
     storage = PgWorkerStorage(engine)
     store = OutboxStore(engine, lease_seconds=settings.outbox_lease_seconds)
     wakeup = Wakeup.from_settings(settings)
@@ -204,7 +208,8 @@ async def _wire(
     supervisor.add(
         "subscriber",
         functools.partial(subscriber.run, consumption),
-        stop=consumption.stop,  # basic.cancel, then waits for the handler in flight
+        # basic.cancel, then waits for the handler in flight; no resubscription after it
+        stop=functools.partial(subscriber.stop, consumption),
         cancel_after_stop=True,  # Subscriber.run only carries out pauses
     )
     supervisor.add("publisher", publisher.run, stop=publisher.request_stop)
@@ -224,10 +229,24 @@ async def build(
         await _wire(supervisor, settings, secrets, sender)
 
 
+def _setting_name(error: Exception) -> str | None:
+    """The first invalid setting of a validation error: a field name, never its value."""
+    if not isinstance(error, ValidationError):
+        return None
+    for detail in error.errors(include_input=False, include_url=False):
+        location = detail.get("loc", ())
+        if location and isinstance(location[0], str):
+            return location[0]
+    return None
+
+
 def _config_error(error: Exception) -> None:
     # One JSON line with the error class instead of a traceback (spec §7.3); the message is
     # not logged, a validation error could quote the offending value.
-    log.error("worker.config_error", error_code=type(error).__name__)
+    fields: dict[str, Any] = {"error_code": type(error).__name__}
+    if (name := _setting_name(error)) is not None:
+        fields["component"] = name
+    log.error("worker.config_error", **fields)
 
 
 def main(*, sender: SenderFactory = webhook_sender) -> int:
