@@ -4,8 +4,9 @@
 
     uv run pytest -m e2e tests/e2e
 
-Every scenario runs. The scenarios that start, stop and remove services (OPS-01, OPS-04,
-OPS-05, OPS-06, OPS-10) need Docker and therefore run only here, "from the CI side" (§8.4).
+Every scenario runs. The scenarios that start, stop, inspect and remove services (OPS-01,
+OPS-03, OPS-04, OPS-05, OPS-06, OPS-08, OPS-10, SEC-10) need Docker and therefore run only here,
+"from the CI side" (§8.4). SEC-10 also needs the internet (``tests/e2e/test_egress.py``).
 
 **In the qa container** (§8.3, ``qa e2e`` against the running stack; ``E2E_API_URL`` is set by
 ``compose.test.yaml``): only the scenarios that need nothing but the running services (OPS-12,
@@ -13,12 +14,13 @@ through the ``target`` fixture) are selected; the Docker-driving ones are desele
 reported, never skipped.
 
 ``session``: a fresh project ``e2e-<random>`` (or ``$E2E_PROJECT``) from ``compose.test.yaml``
-and the E2E overlay. Its name is printed first. Secrets come from ``bootstrap-test``
-(``.secrets-test/``, existing keys are kept), the images are built for this run, then
+with ``IMAGE_TAG`` set to the project name. Its name is printed first. Secrets come from
+``bootstrap-test`` (``.secrets-test/``, existing keys are kept), the images are built for this
+run, then
 ``up -d --wait`` starts PostgreSQL, RabbitMQ, the webhook mock and the API (which waits for
 ``migrate``). Teardown always runs ``down -v --remove-orphans``, also on Ctrl-C or SIGTERM,
-removes the run's images and fails if anything of the project or of its bootstrap project is
-left. ``worker`` adds the consumer on demand.
+removes the run's images and fails if anything of the project or of the projects derived from
+its name is left. ``worker`` adds the consumer on demand.
 
 ``summary``: ``$ARTIFACTS_DIR/e2e-summary.json`` (``artifacts/`` by default), written at the
 start (with the project name) and again at the end of the session.
@@ -113,7 +115,7 @@ def session(project: str, summary: Summary) -> Iterator[Session]:
     summary.data["project"] = project
     summary.write()  # the project name is on disk before anything can hang
     previous = signal.signal(signal.SIGTERM, _interrupt)
-    compose = e2e.Compose(project, env={"E2E_IMAGE_TAG": project})
+    compose = e2e.Compose(project, env=e2e.images(project))
     started = time.monotonic()
     try:
         bootstrap = e2e.bootstrap_test_secrets(project)

@@ -96,18 +96,20 @@ def test_compose_argv_names_the_project_and_files_in_order() -> None:
         "e2e-0123abcd",
         "-f",
         "compose.test.yaml",
-        "-f",
-        "tests/e2e/compose.e2e.yaml",
         "ps",
         "-a",
     ]
-    local = e2e.Compose("e2e-0123abcd-demo", files=(e2e.LOCAL_FILE,))
+    local = e2e.Compose("e2e-0123abcd-demo", files=(e2e.LOCAL_FILE,), profiles=("demo", "*"))
     assert local.argv("down") == [
         "compose",
         "-p",
         "e2e-0123abcd-demo",
         "-f",
         "compose.yaml",
+        "--profile",
+        "demo",
+        "--profile",
+        "*",
         "down",
     ]
     assert e2e.bootstrap_compose("e2e-0123abcd").argv() == [
@@ -138,13 +140,13 @@ def _fake_run(
 def test_run_docker_runs_from_the_root_with_extra_env(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _fake_run(monkeypatch, lambda c, **_: subprocess.CompletedProcess(c, 0, "out", ""))
 
-    result = e2e.run_docker(["ps"], env={"E2E_IMAGE_TAG": "e2e-0123abcd"}, stdin="SELECT 1;")
+    result = e2e.run_docker(["ps"], env=e2e.images("e2e-0123abcd"), stdin="SELECT 1;")
 
     assert result.stdout == "out"
     (call,) = calls
     assert call["command"] == ["docker", "ps"]
     assert call["cwd"] == e2e.ROOT
-    assert call["env"]["E2E_IMAGE_TAG"] == "e2e-0123abcd"
+    assert call["env"]["IMAGE_TAG"] == "e2e-0123abcd"
     assert call["input"] == "SELECT 1;"
     assert call["check"] is False
 
@@ -390,6 +392,64 @@ def test_volume_created(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(calls) == 1  # nothing to inspect, no command
 
 
+def _compose_listing(left: str) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """``down`` succeeds; ``ps``/``volume ls``/``network ls`` list ``left`` for every project."""
+
+    def result(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        listed = left if command[1] in ("ps", "volume", "network") else ""
+        return subprocess.CompletedProcess(command, 0, listed, "")
+
+    return result
+
+
+def test_remove_projects_downs_each_project_with_its_volumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_run(monkeypatch, _compose_listing(""))
+    e2e.remove_projects(e2e.Compose("e2e-0123abcd-tmp"), e2e.Compose("e2e-0123abcd-demo"))
+    downs = [call["command"] for call in calls if "down" in call["command"]]
+    assert [command[3] for command in downs] == ["e2e-0123abcd-tmp", "e2e-0123abcd-demo"]
+    assert all("-v" in command and "--remove-orphans" in command for command in downs)
+
+
+def test_remove_projects_fails_on_leftovers_after_trying_every_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_run(monkeypatch, _compose_listing("left-1\n"))
+    with pytest.raises(e2e.StackError, match=r"e2e-0123abcd-tmp: .*\n.*e2e-0123abcd-demo"):
+        e2e.remove_projects(e2e.Compose("e2e-0123abcd-tmp"), e2e.Compose("e2e-0123abcd-demo"))
+    assert sum("down" in call["command"] for call in calls) == 2
+
+
+def test_containers_by_service_keys_inspected_containers_by_their_label() -> None:
+    def container(service: str) -> dict[str, Any]:
+        return {"Id": service, "Config": {"Labels": {"com.docker.compose.service": service}}}
+
+    found = e2e.containers_by_service([container("api"), container("consumer")])
+    assert found == {"api": container("api"), "consumer": container("consumer")}
+    with pytest.raises(e2e.StackError, match="api has more than one container"):
+        e2e.containers_by_service([container("api"), container("api")])
+
+
+def test_throwaway_secrets_are_fresh_hex_in_a_private_directory(tmp_path: Path) -> None:
+    directory = e2e.throwaway_secrets(tmp_path / "secrets")
+    assert directory.stat().st_mode & 0o777 == 0o700
+    values = {path.name: path.read_text(encoding="ascii") for path in directory.iterdir()}
+    assert set(values) == set(e2e.LOCAL_SECRETS)
+    assert all(secret_from_text(value) for value in values.values())
+    assert len(set(values.values())) == len(values)
+    assert {path.stat().st_mode & 0o777 for path in directory.iterdir()} == {0o644}
+
+
+def test_dns_overlay_names_nameservers_for_one_service(tmp_path: Path) -> None:
+    assert e2e.dns_overlay(tmp_path, "consumer", "  ") == ()
+    (path,) = e2e.dns_overlay(tmp_path, "consumer", "192.0.2.53, 2001:db8::53")
+    overlay = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert overlay == {"services": {"consumer": {"dns": ["192.0.2.53", "2001:db8::53"]}}}
+    with pytest.raises(ValueError, match="does not appear to be an IPv4 or IPv6 address"):
+        e2e.dns_overlay(tmp_path, "consumer", "dns.example; rm -rf /")
+
+
 def test_resources_empty() -> None:
     assert e2e.Resources().empty
     assert not e2e.Resources(volumes=("e2e-0123abcd_pgdata",)).empty
@@ -511,7 +571,7 @@ def test_wait_for_fails_at_once_on_other_errors(error: Exception) -> None:
     assert clock.sleeps == []
 
 
-# --- the overlay only renames images --------------------------------------------------------------
+# --- the compose files the harness relies on ------------------------------------------------------
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -520,19 +580,20 @@ def _load(name: str) -> dict[str, Any]:
     return data
 
 
-def test_overlay_only_retags_the_images_of_the_test_stack() -> None:
-    overlay = _load(e2e.OVERLAY)
+def test_the_images_built_for_a_run_are_tagged_by_image_tag() -> None:
+    """A run sets IMAGE_TAG to its project name, so its images are its own (no shared tag)."""
     base = _load(e2e.TEST_FILE)
-    assert set(overlay) == {"services"}
-    for name, service in overlay["services"].items():
-        assert name in base["services"]
-        assert set(service) == {"image"}
-        repository, tag = service["image"].split(":", 1)
-        assert base["services"][name]["image"] == f"{repository}:qa"
-        assert tag.startswith("${E2E_IMAGE_TAG:?")
-    built = {name for name, service in base["services"].items() if "image" in service}
-    pinned = {"postgres", "rabbitmq"}
-    assert set(overlay["services"]) == built - pinned
+    built = {name for name, service in base["services"].items() if "build" in service}
+    runtime = {
+        name for name, s in base["services"].items() if "payments-runtime" in s.get("image", "")
+    }
+    assert set(e2e.BUILT) <= built
+    for name in built | runtime:
+        if "image" in base["services"][name]:
+            repository, tag = base["services"][name]["image"].split(":", 1)
+            assert tag == "${IMAGE_TAG:-local}", name
+            assert repository.startswith("payments-"), name
+    assert e2e.images("e2e-0123abcd") == {"IMAGE_TAG": "e2e-0123abcd"}
     assert e2e.runtime_image("e2e-0123abcd") == "payments-runtime:e2e-0123abcd"
 
 
@@ -540,11 +601,9 @@ def test_demo_overlay_only_moves_the_local_secrets() -> None:
     overlay = _load("tests/e2e/compose.e2e-demo.yaml")
     local = _load(e2e.LOCAL_FILE)
     assert set(overlay) == {"secrets"}
-    assert set(overlay["secrets"]) == set(local["secrets"])
+    assert set(overlay["secrets"]) == set(local["secrets"]) == set(e2e.LOCAL_SECRETS)
     for name, secret in overlay["secrets"].items():
-        assert secret == {
-            "file": f"${{E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}}/{name}"
-        }
+        assert secret == {"file": f"${{E2E_SECRETS_DIR:?set by tests/e2e}}/{name}"}
 
 
 def test_qa_service_points_the_suite_at_the_api() -> None:

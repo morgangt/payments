@@ -185,15 +185,20 @@ class Target:
             raise ValueError(f"expected one value, got {len(rows)} rows")
         return next(iter(rows[0].values()))
 
-    def queue_depths(self) -> dict[str, int]:
-        """Messages per queue in the application vhost (management statistics, ~5 s old)."""
+    def management(self, path: str, params: Mapping[str, str] | None = None) -> Any:
+        """``GET /api/<path>`` of the RabbitMQ management API as the test account (read only)."""
         response = httpx.get(
-            f"{self.amqp_api}/api/queues/{quote(AMQP_VHOST, safe='')}",
-            params={"columns": "name,messages"},
+            f"{self.amqp_api}/api/{path}",
+            params=params,
             auth=(TEST_USER, self.amqp_password.reveal()),
             timeout=httpx.Timeout(REQUEST_SECONDS, connect=CONNECT_SECONDS),
             trust_env=False,
             follow_redirects=False,
         )
         response.raise_for_status()
-        return parse_queues(response.json())
+        return response.json()
+
+    def queue_depths(self) -> dict[str, int]:
+        """Messages per queue in the application vhost (management statistics, ~5 s old)."""
+        path = f"queues/{quote(AMQP_VHOST, safe='')}"
+        return parse_queues(self.management(path, {"columns": "name,messages"}))

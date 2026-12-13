@@ -1,14 +1,16 @@
 """Compose control for the E2E suite (spec §8.3, §8.4; test plan §9.2 level E2E, plan task 7.2).
 
-**Where it runs.** The scenarios that start, stop, kill and remove services (OPS-01, OPS-04,
-OPS-05, OPS-06, OPS-10) run on the host that owns Docker — "from the CI side" of §8.4 — never
-inside the ``qa`` container, whose scripts do not manage Docker (§8.3). The load sanity
+**Where it runs.** The scenarios that start, stop, kill, inspect and remove services (OPS-01,
+OPS-03, OPS-04, OPS-05, OPS-06, OPS-08, OPS-10, SEC-10) run on the host that owns Docker — "from
+the CI side" of §8.4 — never inside the ``qa`` container, whose scripts do not manage Docker
+(§8.3). The load sanity
 scenario (OPS-12) only needs the running services and also runs in ``qa e2e``
 (``tests/e2e/target.py``).
 
 Every host-side run gets a unique project ``e2e-<8 hex>`` (or ``$E2E_PROJECT``, validated the
-same way) with ``compose.test.yaml`` plus ``tests/e2e/compose.e2e.yaml`` (images tagged for this
-run only); resources are found by the ``com.docker.compose.project`` label, so nothing of
+same way) with ``compose.test.yaml`` and ``IMAGE_TAG`` set to the project name, so the images
+built for the run are tagged for it alone and another build on the machine cannot replace the
+code under test; resources are found by the ``com.docker.compose.project`` label, so nothing of
 another project is ever touched.
 
 How the host reaches the services, without publishing any port of the test stack:
@@ -31,6 +33,7 @@ a command line, an environment variable of ``docker`` or a message.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -52,8 +55,8 @@ ROOT: Final = Path(__file__).resolve().parents[2]
 TEST_FILE: Final = "compose.test.yaml"
 LOCAL_FILE: Final = "compose.yaml"
 BOOTSTRAP_FILE: Final = "compose.bootstrap.yaml"
-OVERLAY: Final = "tests/e2e/compose.e2e.yaml"
-E2E_FILES: Final = (TEST_FILE, OVERLAY)
+DEMO_OVERLAY: Final = "tests/e2e/compose.e2e-demo.yaml"  # compose.yaml, throwaway secrets
+E2E_FILES: Final = (TEST_FILE,)
 
 PROJECT_LABEL: Final = "com.docker.compose.project"
 # The suffix limit matches what qa accepts in the E2E summary (payments.tools.run_report).
@@ -76,8 +79,19 @@ API_SERVICES: Final = (*INFRA, "api")
 WORKER: Final = "consumer"
 BUILT: Final = ("migrate", "webhook-mock")  # runtime image (api, consumer too) and mock image
 IMAGE_REPOSITORIES: Final = ("payments-runtime", "payments-mock")
-# Projects a session derives from its name: secrets, and OPS-10's demo and temporary one.
-DERIVED_PROJECTS: Final = ("bootstrap", "demo", "tmp")
+# Projects a session derives from its name: secrets, OPS-10's demo and temporary one, the
+# local stack with open egress of OPS-03/SEC-10 and OPS-08's stand with a broken migration.
+DERIVED_PROJECTS: Final = ("bootstrap", "demo", "tmp", "egress", "broken")
+# The secrets of compose.yaml; a stand-in for the local stack gets throwaway ones.
+LOCAL_SECRETS: Final = (
+    "api_key",
+    "webhook_key",
+    "db_admin_password",
+    "db_migrator_password",
+    "db_api_password",
+    "db_worker_password",
+    "amqp_password",
+)
 
 _ADMIN_PSQL: Final = (
     'PGPASSWORD="$(cat /run/secrets/db_admin_password)" PGCONNECT_TIMEOUT=5 '
@@ -91,6 +105,11 @@ class CommandFailed(Exception):
 
 class StackError(Exception):
     """The stack did not reach the requested state; the message carries the diagnostics."""
+
+
+def images(tag: str) -> dict[str, str]:
+    """Environment of a project that uses the images built for the run tagged ``tag``."""
+    return {"IMAGE_TAG": tag}
 
 
 def new_project_name(token: str | None = None) -> str:
@@ -203,6 +222,46 @@ def parse_process(output: str) -> ProcessInfo:
     return ProcessInfo(container, int(restarts), started_at, int(pid))
 
 
+def docker_inspect(names: Sequence[str]) -> list[dict[str, Any]]:
+    """``docker inspect`` of containers or networks (they share the command)."""
+    data: list[dict[str, Any]] = json.loads(run_docker(["inspect", *names]).stdout)
+    return data
+
+
+def containers_by_service(containers: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Inspected containers keyed by their Compose service label (one container a service)."""
+    by_service: dict[str, dict[str, Any]] = {}
+    for container in containers:
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        if service in by_service:
+            raise StackError(f"{service} has more than one container")
+        by_service[service] = dict(container)
+    return by_service
+
+
+def throwaway_secrets(directory: Path, names: Sequence[str] = LOCAL_SECRETS) -> Path:
+    """64 hex characters per file, like bootstrap, for a stand-in of the local stack. The
+    directory stays private to the host user (0700); the files are world-readable so that uid
+    10001 can read its bind-mounted copy. The caller removes the directory."""
+    directory.mkdir(mode=0o700)
+    for name in names:
+        path = directory / name
+        path.write_text(secrets.token_hex(32), encoding="ascii")
+        path.chmod(0o644)
+    return directory
+
+
+def dns_overlay(directory: Path, service: str, servers: str) -> tuple[str, ...]:
+    """An overlay giving ``service`` the comma-separated nameservers ``servers`` (IP addresses
+    only), written to ``directory``; nothing when ``servers`` is empty."""
+    if not servers.strip():
+        return ()
+    addresses = [str(ipaddress.ip_address(item.strip())) for item in servers.split(",")]
+    overlay = directory / f"compose.e2e-dns-{service}.yaml"
+    overlay.write_text(json.dumps({"services": {service: {"dns": addresses}}}), "utf-8")
+    return (str(overlay),)
+
+
 # --- one Compose project --------------------------------------------------------------------
 
 
@@ -234,6 +293,21 @@ def project_resources(project: str) -> Resources:
     )
 
 
+def remove_projects(*composes: Compose) -> None:
+    """``down -v`` every project, then fail if anything of one of them is left."""
+    errors: list[str] = []
+    for compose in composes:
+        try:
+            compose.down(volumes=True)
+        except CommandFailed as exc:
+            errors.append(str(exc))
+        left = project_resources(compose.project)
+        if not left.empty:
+            errors.append(f"{compose.project}: {left}")
+    if errors:
+        raise StackError("\n".join(errors))
+
+
 def volume_created(names: Sequence[str]) -> dict[str, str]:
     """``CreatedAt`` of each volume: a volume removed and created again gets a new one."""
     if not names:
@@ -249,13 +323,15 @@ class Compose:
     project: str
     files: tuple[str, ...] = E2E_FILES
     env: dict[str, str] = field(default_factory=dict)
+    profiles: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         check_project_name(self.project)
 
     def argv(self, *args: str) -> list[str]:
         files = [arg for name in self.files for arg in ("-f", name)]
-        return ["compose", "-p", self.project, *files, *args]
+        profiles = [arg for name in self.profiles for arg in ("--profile", name)]
+        return ["compose", "-p", self.project, *files, *profiles, *args]
 
     def run(
         self,
@@ -275,6 +351,16 @@ class Compose:
         if not cid:
             raise StackError(f"{service} has no running container in {self.project}")
         return cid
+
+    def config(self) -> dict[str, Any]:
+        """The resolved model (``config --format json``) with this project's env and profiles."""
+        model: dict[str, Any] = json.loads(self.run("config", "--format", "json").stdout)
+        return model
+
+    def inspect(self) -> dict[str, dict[str, Any]]:
+        """``docker inspect`` of every container of the project, stopped ones too, by service."""
+        ids = self.run("ps", "-a", "-q").stdout.split()
+        return containers_by_service(docker_inspect(ids)) if ids else {}
 
     def diagnostics(self, services: Sequence[str] = ()) -> str:
         """``ps`` of the project and the log tail of each named service, for failure reports.
