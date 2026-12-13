@@ -580,12 +580,18 @@ def pick(value: int | str) -> int | str:
     def inner() -> None: ...
 
     return value
+
+
+class Documented(Protocol):
+    async def one(self) -> int:
+        '''Return one.'''
+        ...
 """
 # 1-based numbers of the lines above.
 STUB_TYPE_CHECKING = {6, 7, 8, 9, 13, 14}
 STUB_ELSE = {10, 11}
-STUB_BODIES = {18, 20, 21, 22, 23, 25, 28, 29, 32, 33, 34, 35, 37}
-STUB_CODE = {1, 3, 4, 12, 17, 36, 39}
+STUB_BODIES = {18, 20, 21, 22, 23, 25, 28, 29, 32, 33, 34, 35, 37, 43, 44, 45}
+STUB_CODE = {1, 3, 4, 12, 17, 36, 39, 42}
 
 
 def test_default_exclusions_accept_type_checking_and_stubs() -> None:
@@ -603,7 +609,9 @@ def test_default_exclusions_accept_type_checking_and_stubs() -> None:
         "if other.TYPE_CHECKING:\n    y = 1\n",
         "if typing.typing.TYPE_CHECKING:\n    y = 1\n",
         "def f():\n    '''Doc.'''\n    return ...\n",
-        "def f():\n    '''Doc.'''\n    ...\n",  # not the sole body
+        "def f():\n    '''Doc.'''\n    x = 1\n    ...\n",  # not the sole body
+        "def f():\n    ...\n    '''Doc.'''\n",
+        "def f():\n    '''Doc.'''\n    ...\n    ...\n",
         "def f(x):\n    x = 1\n    ...\n",
         "if TYPE_CHECKING:\n    y = 1\n",  # TYPE_CHECKING never imported from typing
     ],
@@ -827,7 +835,7 @@ def test_real_report_with_default_exclusions_passes(root: Path) -> None:
     files = _real_coverage(root, STUBS, "pick(1)")
     excluded = set(files[MONEY].excluded)
     assert len(excluded) == files[MONEY].excluded_lines
-    assert {6, 7, 9, 13, 14, 18, 23, 25, 29, 33, 35, 37} <= excluded
+    assert {6, 7, 9, 13, 14, 18, 23, 25, 29, 33, 35, 37, 45} <= excluded
     assert not excluded & (STUB_ELSE | STUB_CODE)
     assert excluded <= default_exclusions(STUBS)
     result = evaluate(GateConfig("src/payments", (MONEY,)), files, "P0", root, None)

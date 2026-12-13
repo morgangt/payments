@@ -271,13 +271,20 @@ def _is_ellipsis(node: ast.stmt) -> bool:
     )
 
 
-def _is_stub(node: ast.stmt) -> bool:
-    """A ``def`` or ``class`` whose whole body is a single ``...``."""
+def _is_docstring(node: ast.stmt) -> bool:
     return (
-        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
-        and len(node.body) == 1
-        and _is_ellipsis(node.body[0])
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
     )
+
+
+def _is_stub(node: ast.stmt) -> bool:
+    """A ``def`` or ``class`` whose whole body is a single ``...``, after an optional docstring."""
+    if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return False
+    body = node.body[1:] if _is_docstring(node.body[0]) else node.body
+    return len(body) == 1 and _is_ellipsis(body[0])
 
 
 def _span(node: ast.stmt, first: int | None = None) -> range:
