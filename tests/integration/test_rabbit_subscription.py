@@ -69,10 +69,21 @@ async def _running(
         await broker.stop()
 
 
+def _message(body: bytes) -> aio_pika.Message:
+    """Any body with the properties ConfirmedPublisher insists on."""
+    return aio_pika.Message(
+        body,
+        message_id=str(uuid4()),
+        content_type=rabbit.CONTENT_TYPE,
+        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        type="payment.process",
+    )
+
+
 async def _send(connection: AbstractRobustConnection, *bodies: bytes) -> None:
     publisher = await rabbit.ConfirmedPublisher.open(connection, publish_timeout=5)
     for body in bodies:
-        await publisher.publish(rabbit.WORK_ROUTE, aio_pika.Message(body, message_id=str(uuid4())))
+        await publisher.publish(rabbit.WORK_ROUTE, _message(body))
     await publisher.close()
 
 
@@ -128,10 +139,7 @@ async def test_malformed_json_body_is_not_decoded_before_the_handler(
 
     recorder = Recorder(action=ack)
     publisher = await rabbit.ConfirmedPublisher.open(topology, publish_timeout=5)
-    await publisher.publish(
-        rabbit.WORK_ROUTE,
-        aio_pika.Message(b"{not json", message_id=str(uuid4()), content_type="application/json"),
-    )
+    await publisher.publish(rabbit.WORK_ROUTE, _message(b"{not json"))
     await publisher.close()
     async with _running(worker_settings, rabbit_server, recorder):
         await recorder.wait(1)
@@ -247,6 +255,32 @@ async def test_subscription_requires_declared_queue(
             await broker.start()
     finally:
         await broker.stop()
+
+
+async def test_both_worker_connections_carry_their_names(
+    rabbit_server: RabbitServer,
+    vhost: str,
+    worker_settings: WorkerSettings,
+    topology: AbstractRobustConnection,
+) -> None:
+    """The names the broker reports, so an operator can tell the two connections apart."""
+    broker = rabbit.create_broker(worker_settings, rabbit_server.password)
+    rabbit.subscribe_work_queue(broker, Recorder())
+    await broker.start()
+    try:
+        rows = await asyncio.to_thread(
+            rabbit_server.ctl_json, "list_connections", "-p", vhost, "client_properties"
+        )
+    finally:
+        await broker.stop()
+    names = sorted(
+        value
+        for row in rows
+        for key, _type, value in row["client_properties"]
+        if key == "connection_name"
+    )
+    # The publishing one is the fixture's connection, opened by rabbit.connect.
+    assert names == ["it-publisher", rabbit.SUBSCRIBER_CONNECTION_NAME]
 
 
 async def test_subscription_ready_follows_the_consumer_and_its_channel(

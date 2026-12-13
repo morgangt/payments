@@ -10,7 +10,9 @@ Events go to stdout as ``EVENT <name> <detail>`` lines next to the JSON logs.
 "broker", outside the supervisor; ``stop`` cancels the consumer and waits for the handler
 for at most ``--shutdown`` seconds (FastStream's ``graceful_timeout``), then the pause loop
 is cancelled (``cancel_after_stop``). ``--stubborn`` adds a component that ignores every
-cancellation, to prove that the process still ends within the bound.
+cancellation, to prove that the process still ends within the bound; ``--stubborn-generator``
+leaves an async generator whose ``finally`` does the same. ``--system-exit`` adds a component
+that raises ``SystemExit`` while a thread of the default executor is busy.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from payments.observability import configure_logging
@@ -119,8 +123,34 @@ async def stubborn() -> None:
             emit("ignored_cancel")
 
 
+async def stubborn_generator() -> AsyncIterator[None]:
+    try:
+        yield None
+    finally:
+        emit("generator_closing")
+        await stubborn()
+
+
+async def system_exit() -> None:
+    loop = asyncio.get_running_loop()
+    # The interpreter shutdown would join this thread: a minute of a dead worker.
+    _busy.append(loop.run_in_executor(None, time.sleep, 60))
+    emit("executor_busy")
+    await asyncio.sleep(0.1)
+    raise SystemExit(0)
+
+
+_generators: list[AsyncIterator[None]] = []
+_busy: list[asyncio.Future[None]] = []
+
+
 def build_for(args: argparse.Namespace) -> Build:
     async def build(supervisor: Supervisor) -> None:
+        if args.stubborn_generator:
+            _generators.append(stubborn_generator())
+            await anext(_generators[0])
+        if args.system_exit:
+            supervisor.add("listen", system_exit)
         heartbeat = Heartbeat(args.heartbeat, 0.05)
         channel = FakeChannel()
         supervisor.on_close("channel", channel.close)
@@ -148,6 +178,8 @@ def main() -> None:
     parser.add_argument("--crash", action="store_true")
     parser.add_argument("--stubborn", action="store_true")
     parser.add_argument("--production", action="store_true")
+    parser.add_argument("--stubborn-generator", action="store_true")
+    parser.add_argument("--system-exit", action="store_true")
     args = parser.parse_args()
     configure_logging("worker", "INFO")
     run_worker(Supervisor(args.shutdown), build_for(args))

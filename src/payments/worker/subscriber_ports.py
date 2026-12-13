@@ -22,6 +22,11 @@ class Delivery(Protocol):
     @property
     def message(self) -> IncomingMessage: ...
 
+    @property
+    def body(self) -> bytes:
+        """The raw body alone, for when the properties cannot be read."""
+        ...
+
     async def ack(self) -> None: ...
 
     async def release(self) -> None:

@@ -11,6 +11,7 @@ import logging
 import os
 import signal
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
@@ -519,6 +520,45 @@ async def test_closing_has_a_total_budget(caplog: pytest.LogCaptureFixture) -> N
     await asyncio.sleep(0)  # let the cancelled closers end
 
 
+async def test_reserved_share_of_the_budget_outlives_hanging_closers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A broker that is down eats every closer's timeout; the pool still gets its share.
+    journal: list[str] = []
+    supervisor = Supervisor(1, close_seconds=0.05, close_budget_seconds=0.08)
+    supervisor.on_close("db", closer(journal, "db"), reserve=0.04)
+    supervisor.on_close("http", closer(journal, "http", delay=60))
+    supervisor.on_close("broker", closer(journal, "broker", delay=60))
+    supervisor.request_stop()
+    began = time.monotonic()
+    assert await supervisor.run() is ExitCode.OK
+    assert time.monotonic() - began < 0.5
+    assert journal == ["close.db"]
+    logged = actions(caplog)
+    assert ("worker.close_timeout", {"component": "broker"}) in logged
+    assert ("worker.close_skipped", {"component": "http"}) in logged
+    await asyncio.sleep(0)  # let the cancelled closers end
+
+
+@pytest.mark.parametrize(
+    ("reserves", "reserve"),
+    [((), -0.1), ((), 1.1), ((1.0,), 0.6), ((0.5, 0.5), 0.6)],
+    ids=["negative", "over_one_closer", "over_the_budget", "over_the_budget_in_total"],
+)
+def test_reserve_is_bounded(reserves: tuple[float, ...], reserve: float) -> None:
+    supervisor = Supervisor(1, close_seconds=1.0, close_budget_seconds=1.5)
+    for index, earlier in enumerate(reserves):
+        supervisor.on_close(f"c{index}", closer([], "c"), reserve=earlier)
+    with pytest.raises(ValueError, match="reserve"):
+        supervisor.on_close("db", closer([], "db"), reserve=reserve)
+
+
+def test_reserves_may_fill_the_budget_exactly() -> None:
+    supervisor = Supervisor(1, close_seconds=1.0, close_budget_seconds=1.5)
+    supervisor.on_close("db", closer([], "db"), reserve=1.0)
+    supervisor.on_close("amqp", closer([], "amqp"), reserve=0.5)
+
+
 async def test_closer_cancelled_from_inside(caplog: pytest.LogCaptureFixture) -> None:
     async def close() -> None:
         raise asyncio.CancelledError
@@ -785,6 +825,111 @@ def test_teardown_is_bounded_and_reports_stragglers(
     loop.close()
 
 
+class _Stubborn:
+    """Async generators and tasks whose cleanup ignores cancellation until released."""
+
+    def __init__(self) -> None:
+        self.released = False
+
+    async def generator(self) -> AsyncIterator[int]:
+        try:
+            yield 1
+        finally:
+            await self.task()
+
+    async def task(self) -> None:
+        while not self.released:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                continue
+
+    def finish(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Release what was left on ``loop`` for os._exit and close it."""
+        assert not loop.is_closed()
+        self.released = True
+        tasks = asyncio.all_tasks(loop)
+        for task in tasks:
+            task.cancel()
+        loop.run_until_complete(asyncio.wait(tasks))
+        loop.close()
+
+
+async def _first(generator: AsyncIterator[int]) -> None:
+    # Started on the running loop, so that the loop tracks it for shutdown_asyncgens.
+    await anext(generator)
+
+
+def test_async_generator_ignoring_cancellation_does_not_hold_the_exit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    loops: list[asyncio.AbstractEventLoop] = []
+    new_event_loop = asyncio.new_event_loop
+
+    def capture() -> asyncio.AbstractEventLoop:
+        loops.append(new_event_loop())
+        return loops[-1]
+
+    monkeypatch.setattr(asyncio, "new_event_loop", capture)
+    stubborn = _Stubborn()
+    generators: list[AsyncIterator[int]] = []
+
+    async def build(supervisor: Supervisor) -> None:
+        generators.append(stubborn.generator())
+        await anext(generators[0])  # suspended inside its try: finalized at the teardown
+        supervisor.request_stop()
+
+    supervisor = Supervisor(1)
+    began = time.monotonic()
+    assert run_supervised(supervisor, build, teardown_seconds=0.05) == 1
+    assert time.monotonic() - began < 1
+    assert supervisor.abandoned
+    assert ("worker.teardown_abandoned", {"count": 1}) in actions(caplog)
+    stubborn.finish(loops[0])
+
+
+def test_teardown_and_async_generators_share_one_deadline(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    loop = asyncio.new_event_loop()
+    stubborn = _Stubborn()
+
+    async def slow_to_cancel() -> None:
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(0.2)  # unwinds in time, but uses most of the teardown
+
+    generator = stubborn.generator()
+    loop.run_until_complete(_first(generator))
+    unwinding = loop.create_task(slow_to_cancel())
+    loop.run_until_complete(asyncio.sleep(0))
+    assert not unwinding.done()
+    began = time.monotonic()
+    assert shutdown._teardown(loop, 0.3, shutdown.log) == 1
+    assert 0.2 <= time.monotonic() - began < 0.3 + 0.1  # one deadline for both steps
+    assert ("worker.teardown_abandoned", {"count": 1}) in actions(caplog)
+    stubborn.finish(loop)
+
+
+def test_teardown_finalizes_well_behaved_async_generators() -> None:
+    loop = asyncio.new_event_loop()
+    finalized: list[str] = []
+
+    async def generator() -> AsyncIterator[int]:
+        try:
+            yield 1
+        finally:
+            await asyncio.sleep(0)
+            finalized.append("finally")
+
+    suspended = generator()
+    loop.run_until_complete(_first(suspended))
+    assert shutdown._teardown(loop, 1.0, shutdown.log) == 0
+    assert finalized == ["finally"]
+    loop.close()
+
+
 class Exited(Exception):
     def __init__(self, code: int) -> None:
         super().__init__(code)
@@ -821,6 +966,139 @@ def test_run_worker_failure_code(exits: list[str]) -> None:
     with pytest.raises(Exited) as exited:
         run_worker(Supervisor(1), build)
     assert exited.value.code == 1
+
+
+@pytest.mark.parametrize("error", [SystemExit(0), SystemExit(3), KeyboardInterrupt()])
+def test_base_exception_from_a_component_is_a_failure(
+    exits: list[str], caplog: pytest.LogCaptureFixture, error: BaseException
+) -> None:
+    # SystemExit used to skip os._exit (the interpreter then joined busy executor threads)
+    # and KeyboardInterrupt used to pass for a clean stop.
+    async def crash() -> None:
+        raise error
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.add("subscriber", crash)
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 1
+    assert exits == ["flush", "exit 1"]
+    assert (
+        "worker.crashed",
+        {"error_code": type(error).__name__, "exit_code": 1},
+    ) in actions(caplog)
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["clean_stop", "failed_run"])
+def test_sigint_after_the_run_keeps_its_exit_code(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fail: bool
+) -> None:
+    # Ctrl-C right after the handlers are removed: the default handler raises there.
+    removed = Supervisor._remove_signals
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def interrupted(loop: asyncio.AbstractEventLoop) -> None:
+        removed(loop)
+        loops.append(loop)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Supervisor, "_remove_signals", staticmethod(interrupted))
+
+    async def build(supervisor: Supervisor) -> None:
+        if fail:
+            raise RuntimeError("boom")
+        supervisor.request_stop()
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    loops[0].close()  # the interrupt skipped it, as it would in the process
+    assert exited.value.code == int(fail)
+    assert "worker.crashed" not in [action for action, _ in actions(caplog)]
+
+
+def test_keyboard_interrupt_from_the_teardown_is_a_crash(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The run itself stopped cleanly; a task left on the loop raises on its cancellation.
+    removed = Supervisor._remove_signals
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def remove(loop: asyncio.AbstractEventLoop) -> None:
+        removed(loop)
+        loops.append(loop)
+
+    monkeypatch.setattr(Supervisor, "_remove_signals", staticmethod(remove))
+
+    async def stray() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise KeyboardInterrupt from None
+
+    strays: list[asyncio.Task[None]] = []
+
+    async def build(supervisor: Supervisor) -> None:
+        strays.append(asyncio.get_running_loop().create_task(stray()))
+        supervisor.request_stop()
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert len(loops) == 1  # the handlers are removed even so
+    # The process would end here; the test finishes what the interrupt left on the loop.
+    [loop] = loops
+    left = asyncio.all_tasks(loop)
+    for task in left:
+        task.cancel()
+    loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+    loop.close()
+    assert isinstance(strays[0].exception(), KeyboardInterrupt)
+    assert exited.value.code == 1
+    assert (
+        "worker.crashed",
+        {"error_code": "KeyboardInterrupt", "exit_code": 1},
+    ) in actions(caplog)
+
+
+def test_exit_happens_even_if_the_exit_code_cannot_be_found(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A SIGINT that lands while the escaped exception is being looked at.
+    def interrupted(*_args: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shutdown, "_escaped", interrupted)
+
+    async def crash() -> None:
+        raise SystemExit(0)  # leaves run_supervised, so its code goes through _escaped
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.add("subscriber", crash)
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 1
+    assert exits == ["flush", "exit 1"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("broken handler"), KeyboardInterrupt()])
+def test_exit_happens_even_if_flushing_fails(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    # A log handler that fails, or a SIGINT after the signal handlers were removed.
+    def interrupted() -> None:
+        exits.append("flush")
+        raise error
+
+    monkeypatch.setattr(logging, "shutdown", interrupted)
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.request_stop()
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 0
+    assert exits == ["flush", "exit 0"]
 
 
 def test_sigint_before_the_handlers_is_a_quiet_stop(

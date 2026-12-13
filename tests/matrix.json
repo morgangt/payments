@@ -482,7 +482,7 @@
    "tier": "P1",
    "level": "Integration",
    "what": "Несуществующая запись при доступной БД, изменённый payload, номер попытки больше ожидаемого",
-   "expected": "Карантин `inconsistent_state`, нет внешнего вызова"
+   "expected": "Карантин: отсутствующая запись — `unknown_message` (§6.1), изменённый payload и лишняя попытка — `inconsistent_state`; нет внешнего вызова"
   },
   {
    "id": "MQ-06",

@@ -9,8 +9,13 @@
 4. otherwise runs the stage (``payment.process`` or ``webhook.send``), which commits its
    decision before returning.
 
-It never raises for a business result. Database trouble is ``RETRY`` (never a quarantine: an
-unreachable database says nothing about the message, MQ-08); an unexpected error is
+It never raises for a business result. A body or properties that fail step 1 are quarantined
+at once (``invalid_envelope``, ``unsupported_version`` or ``oversize``, without any id). So is
+a body on which the validator itself breaks (``MemoryError``, a bug in the parser): such a body
+has no trusted ``message_id`` to count failures by, and a retry would block the queue head;
+it goes to the DLQ as ``invalid_envelope`` with its hash, not through the poison counter as
+``handler_error``. Database trouble is ``RETRY`` (never a quarantine: an unreachable database
+says nothing about the message, MQ-08); an unexpected error after validation is
 ``HANDLER_ERROR`` and left to the subscriber's poison counter. See
 :class:`~payments.application.tasks.Disposition` for what each outcome requires.
 """

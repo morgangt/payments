@@ -23,6 +23,10 @@ class FakeDelivery:
     acks: int = 0
     releases: int = 0
 
+    @property
+    def body(self) -> bytes:
+        return self.message.body
+
     async def ack(self) -> None:
         self.acks += 1
         self.events.append("ack")

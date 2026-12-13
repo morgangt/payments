@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID, uuid7
 
 import aio_pika
+import aiormq
 import pytest
 from aio_pika.abc import DeliveryMode, ExchangeType
 from aiormq.abc import DeliveredMessage
@@ -29,6 +30,7 @@ from hypothesis import strategies as st
 from pamqp.commands import Basic, Queue
 from pamqp.header import ContentHeader
 from pydantic import SecretStr
+from yarl import URL
 
 from payments.adapters import rabbit
 from payments.adapters.rabbit import (
@@ -240,7 +242,7 @@ def test_quarantine_message_properties(raw: bytes, reason: QuarantineReason) -> 
 
 def test_body_size_limit_boundary() -> None:
     assert rabbit._checked_body(b"x" * MAX_ENVELOPE_BYTES) == b"x" * MAX_ENVELOPE_BYTES
-    with pytest.raises(ValueError, match="size limit"):
+    with pytest.raises(rabbit.InvalidMessage, match="size limit"):
         rabbit._checked_body(b"x" * (MAX_ENVELOPE_BYTES + 1))
 
 
@@ -280,11 +282,44 @@ async def test_connect_passes_credentials_as_keywords(monkeypatch: pytest.Monkey
     assert captured["timeout"] == rabbit.CONNECT_TIMEOUT_SECONDS
 
 
-def test_broker_url_has_no_credentials() -> None:
+async def test_publishing_connection_announces_its_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_socket(self: aio_pika.RobustConnection, **_: object) -> None:
+        return None
+
+    monkeypatch.setattr(aio_pika.RobustConnection, "connect", no_socket)
     settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
+    connection: Any = await rabbit.connect(settings, SecretStr("e" * 64), name="payments-pub")
+    assert _announced_name(connection.url, connection.kwargs["client_properties"]) == (
+        "payments-pub"
+    )
+
+
+def test_broker_url_has_no_credentials() -> None:
+    # FastStream drops a user from the URL it shows anyway: check the URL that is passed in.
+    settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
+    url = settings.amqp_url()
+    assert url == "amqp://rabbitmq:5672/payments"
+    assert "worker" not in url
+    assert "@" not in url
     broker = rabbit.create_broker(settings, SecretStr("e" * 64))
     assert isinstance(broker, RabbitBroker)
-    assert broker.specification.url == ["amqp://rabbitmq:5672/payments"]
+
+
+def _announced_name(url: object, client_properties: dict[str, Any] | None = None) -> object:
+    """The ``connection_name`` aiormq sends in Connection.StartOk; needs a running loop."""
+    connection = aiormq.Connection(URL(str(url)), client_properties=client_properties)
+    return connection._client_properties(**(client_properties or {})).get("connection_name")
+
+
+async def test_broker_connection_is_named_and_bounded() -> None:
+    settings = WorkerSettings(app_env=AppEnv.TEST, amqp_user="worker")
+    broker: Any = rabbit.create_broker(settings, SecretStr("e" * 64), connect_timeout=3.5)
+    connection = broker._connection_kwargs
+    assert connection["timeout"] == 3.5
+    # FastStream hands aio-pika only the URL: the name must survive that way.
+    assert _announced_name(connection["url"]) == rabbit.SUBSCRIBER_CONNECTION_NAME
+    default: Any = rabbit.create_broker(settings, SecretStr("e" * 64))
+    assert default._connection_kwargs["timeout"] == rabbit.CONNECT_TIMEOUT_SECONDS
 
 
 def test_work_queue_subscription() -> None:
@@ -577,7 +612,7 @@ async def test_ack_is_success_and_publish_is_mandatory() -> None:
         (ChannelInvalidStateError("closed"), PublishErrorCode.UNAVAILABLE),
         (ConnectionClosed(320, "forced"), PublishErrorCode.UNAVAILABLE),
         (AMQPConnectionError("gone"), PublishErrorCode.UNAVAILABLE),
-        (ChannelAccessRefused("denied"), PublishErrorCode.UNAVAILABLE),
+        (ChannelAccessRefused("denied"), PublishErrorCode.ACCESS_REFUSED),
         (ConnectionResetError(), PublishErrorCode.UNAVAILABLE),
         (OSError("unreachable"), PublishErrorCode.UNAVAILABLE),
         # A returned message as a value or no confirmation at all is never success.
@@ -601,11 +636,51 @@ async def test_cancellation_propagates() -> None:
         await publisher.publish(rabbit.WORK_ROUTE, _message())
 
 
-async def test_message_id_is_required() -> None:
+def _with(**changes: Any) -> aio_pika.Message:
+    properties: dict[str, Any] = {
+        "content_type": rabbit.CONTENT_TYPE,
+        "delivery_mode": DeliveryMode.PERSISTENT,
+        "message_id": str(uuid7()),
+        "type": TaskKind.PAYMENT_PROCESS.value,
+    }
+    body = changes.pop("body", b"{}")
+    return aio_pika.Message(body, **{**properties, **changes})
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"message_id": None}, "message_id"),
+        ({"delivery_mode": DeliveryMode.NOT_PERSISTENT}, "persistent"),
+        ({"delivery_mode": None}, "persistent"),
+        ({"content_type": "text/plain"}, "content_type"),
+        ({"content_type": None}, "content_type"),
+        ({"type": None}, "type"),
+        ({"type": ""}, "type"),
+        ({"body": b"x" * (MAX_ENVELOPE_BYTES + 1)}, "size limit"),
+    ],
+    ids=[
+        "no_message_id",
+        "transient",
+        "no_delivery_mode",
+        "other_content_type",
+        "no_content_type",
+        "no_type",
+        "empty_type",
+        "oversize",
+    ],
+)
+async def test_incomplete_message_is_never_sent(changes: dict[str, Any], match: str) -> None:
     publisher, channel = _publisher(Basic.Ack(delivery_tag=1))
-    with pytest.raises(ValueError, match="message_id"):
-        await publisher.publish(rabbit.WORK_ROUTE, aio_pika.Message(b"{}"))
+    with pytest.raises(rabbit.InvalidMessage, match=match):
+        await publisher.publish(rabbit.WORK_ROUTE, _with(**changes))
     assert channel.exchange.calls == []
+
+
+async def test_complete_message_at_the_size_limit_is_sent() -> None:
+    publisher, channel = _publisher(Basic.Ack(delivery_tag=1))
+    await publisher.publish(rabbit.WORK_ROUTE, _with(body=b"x" * MAX_ENVELOPE_BYTES))
+    assert len(channel.exchange.calls) == 1
 
 
 @pytest.mark.parametrize("timeout", [0, -1, -0.5])
@@ -681,6 +756,39 @@ def test_subscription_is_not_ready(state: dict[str, bool]) -> None:
 def test_new_subscription_is_not_ready() -> None:
     broker = RabbitBroker("amqp://localhost/")
     assert not rabbit.subscription_ready(rabbit.subscribe_work_queue(broker, _noop))
+
+
+def test_faststream_keeps_the_attributes_this_adapter_reads() -> None:
+    """stop_broker and subscription_ready read FastStream internals; an upgrade must not
+    drop them silently (faststream[rabbit] >= 0.7.9, < 0.8)."""
+    broker = rabbit.create_broker(WorkerSettings(), SecretStr("x" * 64))
+    subscription: Any = rabbit.subscribe_work_queue(broker, _noop)
+    assert subscription._queue_obj is None
+    assert subscription._consumer_tag is None
+    assert isinstance(subscription.running, bool)
+    config: Any = broker.config.broker_config
+    assert config.graceful_timeout == WorkerSettings().shutdown_seconds
+
+
+async def test_stop_broker_without_the_private_config_still_stops(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    stopped: list[str] = []
+
+    class Moved:
+        """A FastStream release that moved its configuration."""
+
+        config = object()
+
+        async def stop(self) -> None:
+            stopped.append("stop")
+
+    caplog.set_level(logging.WARNING, logger=rabbit.__name__)
+    await rabbit.stop_broker(Moved(), 0.1)  # type: ignore[arg-type]
+    assert stopped == ["stop"]
+    (record,) = [r for r in caplog.records if r.name == rabbit.__name__]
+    assert record.getMessage() == "rabbit.broker_stop_unbounded"
+    assert getattr(record, "fields", {}) == {"component": "broker", "reason": "no_config"}
 
 
 async def test_stop_broker_shortens_the_graceful_wait(monkeypatch: pytest.MonkeyPatch) -> None:
