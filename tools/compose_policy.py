@@ -51,11 +51,9 @@ STOP_GRACE: Final = "30s"
 TMP: Final = "/tmp"  # noqa: S108 - the tmpfs mount point every container needs
 NO_NEW_PRIVILEGES: Final = "no-new-privileges:true"
 BOOTSTRAP_CAPS: Final = frozenset({"CHOWN", "SETUID", "SETGID"})
-# The binds of each bootstrap service, in order: the secrets directory, and for the test stack
-# also the run directory of `qa` (handed to uid 10001 like the secrets, spec §8.3).
 BOOTSTRAP_TARGET: Final = "/secrets"
 # service -> (directory, target) of each bind, in order: the secrets, and for the test stack
-# the qa run directory the entrypoint hands to uid 10001.
+# also the run directory of `qa` (handed to uid 10001 like the secrets, spec §8.3).
 BOOTSTRAP_DIRS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
     "bootstrap": ((".secrets", BOOTSTRAP_TARGET),),
     "bootstrap-test": ((".secrets-test", BOOTSTRAP_TARGET), ("artifacts", "/artifacts")),

@@ -123,23 +123,24 @@ async def outbox_database(server: PgServer) -> AsyncIterator[OutboxDatabase]:
         _quote(database.migrator),
         _quote(database.worker),
     )
-    admin = await server.connect()
+    # Whatever setup step fails, the cleanup below drops what exists (IF EXISTS).
     try:
-        await create_login_role(
-            admin, database.migrator, database.migrator_password.get_secret_value()
-        )
-        await create_login_role(
-            admin,
-            database.worker,
-            database.worker_password.get_secret_value(),
-            WORKER_ROLE_SETTINGS,
-        )
-        await admin.execute(f"CREATE DATABASE {db} OWNER {migrator}")
-        await admin.execute(f"REVOKE ALL ON DATABASE {db} FROM PUBLIC")
-        await admin.execute(f"GRANT CONNECT ON DATABASE {db} TO {worker}")
-    finally:
-        await admin.close()
-    try:
+        admin = await server.connect()
+        try:
+            await create_login_role(
+                admin, database.migrator, database.migrator_password.get_secret_value()
+            )
+            await create_login_role(
+                admin,
+                database.worker,
+                database.worker_password.get_secret_value(),
+                WORKER_ROLE_SETTINGS,
+            )
+            await admin.execute(f"CREATE DATABASE {db} OWNER {migrator}")
+            await admin.execute(f"REVOKE ALL ON DATABASE {db} FROM PUBLIC")
+            await admin.execute(f"GRANT CONNECT ON DATABASE {db} TO {worker}")
+        finally:
+            await admin.close()
         owner = await server.connect(database.name)
         try:
             await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")

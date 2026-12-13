@@ -192,17 +192,29 @@ async def _wait_ready(account: PgAccount) -> None:
         return
 
 
+# Server-side large-object writers, revoked from PUBLIC as tools/init-db.sh does.
+_LO_WRITERS: Final = (
+    "lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea), lo_import(text), "
+    "lo_import(text, oid), lo_open(oid, integer), lo_put(oid, bigint, bytea), "
+    "lowrite(integer, bytea), lo_truncate(integer, integer), lo_truncate64(integer, bigint), "
+    "lo_unlink(oid)"
+)
+
+
 async def _create_test_account(superuser: PgAccount, account: PgAccount) -> None:
-    """``payments_test`` and its group exactly as ``tools/init-db.sh`` creates them."""
+    """``payments_test`` and its group exactly as ``tools/init-db.sh`` creates them, and the
+    large-object writers revoked from PUBLIC in ``postgres`` and ``template1`` (every database
+    the suites create is a copy of it)."""
     connection = await superuser.connect()
     try:
         await connection.execute(
             f"CREATE ROLE {TEST_GROUP} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
             "NOREPLICATION NOBYPASSRLS"
         )
+        verifier = scram_verifier(account.password.get_secret_value())
         await connection.execute(
             f"CREATE ROLE {account.user} LOGIN CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION "
-            f"NOBYPASSRLS PASSWORD {literal(account.password.get_secret_value())}"
+            f"NOBYPASSRLS PASSWORD {literal(verifier)}"
         )
         for statement in (
             f"GRANT {TEST_GROUP} TO {account.user} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
@@ -217,6 +229,12 @@ async def _create_test_account(superuser: PgAccount, account: PgAccount) -> None
             await connection.execute(statement)
     finally:
         await connection.close()
+    for database in ("postgres", "template1"):
+        connection = await superuser.connect(database)
+        try:
+            await connection.execute(f"REVOKE EXECUTE ON FUNCTION {_LO_WRITERS} FROM PUBLIC")
+        finally:
+            await connection.close()
 
 
 @asynccontextmanager
