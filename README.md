@@ -10,9 +10,34 @@
 |---|---|---|
 | 0.1 | FastStream + ручной ACK | Одна подписка FastStream: `AckPolicy.MANUAL`, сырое `RabbitMessage`, `prefetch=1`, `no_reply=True`, очередь проверяется пассивно (`payments.adapters.rabbit.subscribe_work_queue`). Невалидное тело доходит до обработчика без авто-ACK/nack. Исключение в обработчике не подтверждает и не возвращает сообщение: оно остаётся unacked и держит prefetch до закрытия канала, после чего возвращается в очередь с `redelivered=true`. `nack(requeue=False)` удаляет сообщение без DLX. Повторный `ack()` игнорируется aio-pika. После разрыва соединения подписка восстанавливается сама |
 | 0.2 | aio-pika `basic.return` | Публикация через aio-pika напрямую, отдельное соединение, канал с `publisher_confirms=True` и `on_return_raises=True`, `mandatory=True` (`ConfirmedPublisher`). Немаршрутизируемая публикация поднимает `PublishError` (подкласс `DeliveryError`), хотя брокер присылает `basic.ack`; канал остаётся открытым. Без `on_return_raises` — и через FastStream с каналом по умолчанию — return приходит значением, а не ошибкой, поэтому FastStream для публикации не используется. Nack брокера — `DeliveryError`. Тайм-аут confirm — неизвестный исход: сообщение может попасть в очередь позже. aiormq сопоставляет return с публикацией по `message_id`, поэтому публикации в одном канале идут последовательно. Публикация в отсутствующий exchange закрывает канал (404), robust-канал открывается заново сам |
+| 0.5 | Compose `up --wait` + one-shot | `migrate` с `restart: "no"`, `api` и `consumer` зависят от него через `service_completed_successfully`. `up -d --wait` ждёт кода 0 миграции и здоровья остальных; при ненулевом коде команда падает, зависимые сервисы не стартуют. `up --wait migrate` (сам one-shot без healthcheck) не ждёт выхода и возвращает 0 даже при упавшей миграции, поэтому отдельно миграции запускаются только через `run --rm --no-deps migrate`. Повторный `up` перезапускает завершившийся `migrate` (`upgrade head` идемпотентен). Минимум: Docker Engine ≥ 25, Compose ≥ 2.24; проверено на Engine 29.1.3, Compose 5.8.1 |
 
 Интеграционные тесты по умолчанию не выбираются. Запуск с одноразовым брокером в Docker (случайный порт на 127.0.0.1, контейнер удаляется после прогона):
 
 ```bash
 .venv/bin/pytest -m integration tests/integration
 ```
+
+## Требования к хосту
+
+Docker Engine ≥ 25 и Docker Compose ≥ 2.24 (проверено на Engine 29.1 и Compose 5.8). Python,
+PostgreSQL и RabbitMQ на хосте не нужны.
+
+```bash
+docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # секреты в .secrets/
+docker compose --profile demo up --build -d --wait
+docker compose --profile demo run --rm --no-deps smoke
+docker compose --profile demo down                                    # тома сохраняются
+```
+
+`up --wait` дожидается одноразового `migrate` (код 0) и здоровья остальных сервисов; если
+миграция упала, команда завершается с ошибкой, а `api` и `consumer` не стартуют. Саму миграцию
+отдельно запускать через `run --rm --no-deps migrate`, а не `up --wait migrate`: у сервиса без
+healthcheck `--wait` считает работающий контейнер готовым и не ждёт его кода выхода.
+
+Файлы секретов принадлежат uid 10001 (от него работают все контейнеры) и имеют режим 0600, так
+что пользователь хоста их не читает; удалить каталог — `sudo rm -r .secrets`. Bootstrap
+существующие файлы не перезаписывает, повторный запуск безопасен.
+
+Проверка изоляции на живых контейнерах (роли и права PostgreSQL, учётки RabbitMQ, порты,
+сети, hardening): `tools/stack_check.sh`. Работает в отдельных проектах и удаляет их тома.

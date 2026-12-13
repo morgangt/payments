@@ -1,0 +1,304 @@
+# Local stack (spec §8.1–§8.3). Needs Docker Engine >= 25 and Compose >= 2.24.
+#
+#   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap   # secrets in .secrets/
+#   docker compose --profile demo up --build -d --wait                    # + webhook-mock
+#   docker compose --profile demo run --rm --no-deps smoke
+#   docker compose --profile demo down                                    # keeps the volumes
+#
+# Networks: `data` (PostgreSQL, RabbitMQ, migrate, api, consumer) and `delivery` (consumer,
+# webhook-mock, smoke, qa) are internal, without any route out of Docker. `ingress` carries
+# only the API port, published on 127.0.0.1. `egress` is the consumer's way to external
+# webhook receivers; it is closed (internal) unless EGRESS_INTERNAL=false (see .env.example).
+# Nothing else is published: no database, AMQP, management or mock port.
+#
+# Every service runs as uid:gid 10001:10001, owner of the 0600 secret files written by the
+# bootstrap service; each one sees only the secrets listed for it, under /run/secrets.
+
+name: payments
+
+x-hardening: &hardening
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m
+
+x-runtime-build: &runtime-build
+  context: .
+  target: runtime
+
+services:
+  postgres:
+    <<: *hardening
+    # PostgreSQL 17 (spec §2.1), pinned by tag and digest.
+    image: postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - listen_addresses=*
+    environment:
+      POSTGRES_USER: payments_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+      POSTGRES_DB: payments
+      # A subdirectory, so that initdb (running as 10001) creates and owns it.
+      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+    secrets:
+      - db_admin_password
+      - db_migrator_password
+      - db_api_password
+      - db_worker_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./tools/init-db.sh:/docker-entrypoint-initdb.d/10-init-db.sh:ro
+      - ./tools/init-db.sql:/etc/postgresql/init-db.sql:ro
+      - ./tools/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=1m,uid=10001,gid=10001,mode=0700
+    networks: [data]
+    shm_size: 128m
+    mem_limit: 512m
+    pids_limit: 256
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      # Over loopback TCP: the temporary server of the init phase listens on the socket only,
+      # so the check cannot pass before init-db.sh has finished.
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -q -h 127.0.0.1 -U payments_admin -d payments &&
+          PGPASSWORD="$$(cat /run/secrets/db_admin_password)"
+          psql -X -q -At -h 127.0.0.1 -U payments_admin -d payments
+          -c "SELECT 1 FROM pg_namespace WHERE nspname = 'app'" | grep -qx 1
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 1s
+      retries: 10
+
+  rabbitmq:
+    <<: *hardening
+    # RabbitMQ 4.x with the management plugin (spec §2.1), pinned by tag and digest.
+    image: rabbitmq:4.4.1-management@sha256:73dca939cbad888a3111f3db20800f1d30d6c66cae55339423bbfa4e7a425fb7
+    hostname: rabbitmq
+    entrypoint: ["bash", "/usr/local/bin/payments-rabbitmq-entrypoint"]
+    command: ["rabbitmq-server"]
+    environment:
+      RABBITMQ_NODENAME: rabbit@rabbitmq
+      HOME: /var/lib/rabbitmq
+    secrets:
+      - amqp_password
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./tools/rabbitmq-entrypoint.sh:/usr/local/bin/payments-rabbitmq-entrypoint:ro
+      - ./tools/rabbitmq.conf:/etc/rabbitmq/conf.d/90-payments.conf:ro
+      - ./tools/rabbitmq-definitions.json:/etc/rabbitmq/payments/definitions.json:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /run/rabbitmq-init:rw,noexec,nosuid,nodev,size=1m,uid=10001,gid=10001,mode=0700
+    networks: [data]
+    mem_limit: 512m
+    pids_limit: 512
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - rabbitmq-diagnostics -q ping && rabbitmq-diagnostics -q check_port_connectivity
+      interval: 10s
+      timeout: 15s
+      start_period: 60s
+      start_interval: 2s
+      retries: 6
+
+  migrate:
+    <<: *hardening
+    build: *runtime-build
+    image: payments-runtime:local
+    command: ["alembic", "-c", "migrations/alembic.ini", "upgrade", "head"]
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    secrets:
+      - db_migrator_password
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 256m
+    pids_limit: 64
+    restart: "no"
+
+  api:
+    <<: *hardening
+    # Built by `migrate` (one build per image); `up` and `build` build it first.
+    image: payments-runtime:local
+    pull_policy: never
+    command: ["python", "-m", "payments.api"]
+    environment:
+      API_HOST: 0.0.0.0
+      APP_ENV: ${APP_ENV:-local}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DB_POOL_SIZE: "10"
+      DB_POOL_MAX_OVERFLOW: "10"
+    secrets:
+      - api_key
+      - db_api_password
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    networks: [data, ingress]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    mem_limit: 256m
+    pids_limit: 128
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "payments.tools.health", "api"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      start_interval: 1s
+      retries: 3
+
+  consumer:
+    <<: *hardening
+    # Built by `migrate` (one build per image); `up` and `build` build it first.
+    image: payments-runtime:local
+    pull_policy: never
+    command: ["python", "-m", "payments.worker.main"]
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DB_POOL_SIZE: "4"
+      DB_POOL_MAX_OVERFLOW: "0"
+      SHUTDOWN_SECONDS: "20"
+    secrets:
+      - webhook_key
+      - db_worker_password
+      - amqp_password
+    networks: [data, delivery, egress]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    mem_limit: 256m
+    pids_limit: 128
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "payments.tools.health", "worker"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      start_interval: 1s
+      retries: 3
+
+  webhook-mock:
+    <<: *hardening
+    profiles: [demo]
+    build:
+      context: .
+      target: mock
+    image: payments-mock:local
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    secrets:
+      - webhook_key
+    volumes:
+      - mock-data:/data
+    networks: [delivery]
+    mem_limit: 128m
+    pids_limit: 64
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "webhook_mock.cli", "health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      start_interval: 1s
+      retries: 5
+
+  smoke:
+    <<: *hardening
+    profiles: [demo]
+    build:
+      context: .
+      target: qa
+    # Defaults of tools/smoke.py: http://api:8000, http://webhook-mock:8080, the api_key secret.
+    entrypoint: ["python", "tools/smoke.py"]
+    secrets:
+      - api_key
+    networks: [ingress, delivery]
+    depends_on:
+      api:
+        condition: service_healthy
+      webhook-mock:
+        condition: service_healthy
+    mem_limit: 256m
+    pids_limit: 64
+    restart: "no"
+
+  # Development helper (spec §8.5): `docker compose -f compose.yaml -f compose.dev.yaml run
+  # --rm qa ...`. The full suite with the test roles runs in compose.test.yaml.
+  qa:
+    <<: *hardening
+    profiles: [qa]
+    build:
+      context: .
+      target: qa
+    image: payments-qa:local
+    environment:
+      APP_ENV: test
+    volumes:
+      - ./artifacts:/app/artifacts
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+      - /app/mutants:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
+    networks: [data, delivery]
+    mem_limit: 2g
+    pids_limit: 512
+    restart: "no"
+
+networks:
+  data:
+    internal: true
+  delivery:
+    internal: true
+  ingress: {}
+  egress:
+    internal: ${EGRESS_INTERNAL:-true}
+
+volumes:
+  pgdata:
+  rabbitmq-data:
+  mock-data:
+
+# File-based secrets from `bootstrap` (64 hex characters, mode 0600, owner 10001).
+secrets:
+  api_key:
+    file: ./.secrets/api_key
+  webhook_key:
+    file: ./.secrets/webhook_key
+  db_admin_password:
+    file: ./.secrets/db_admin_password
+  db_migrator_password:
+    file: ./.secrets/db_migrator_password
+  db_api_password:
+    file: ./.secrets/db_api_password
+  db_worker_password:
+    file: ./.secrets/db_worker_password
+  amqp_password:
+    file: ./.secrets/amqp_password
