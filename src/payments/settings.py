@@ -22,6 +22,10 @@ from payments.observability import register_secret
 
 _SECRET_FORMAT = re.compile(r"[0-9a-fA-F]{64}")
 _FORBIDDEN_DB_USERS = frozenset({"postgres", "migrator", "payments_test"})
+# The schema owner must not be the superuser, the test role or one of the runtime roles.
+_FORBIDDEN_MIGRATOR_USERS = frozenset(
+    {"postgres", "payments_test", "payments_api", "payments_worker"}
+)
 
 
 class ConfigError(RuntimeError):
@@ -204,3 +208,26 @@ class WorkerSettings(_Base):
                 path="/" + self.amqp_vhost,
             )
         )
+
+
+class MigratorSettings(_Base):
+    """Connection settings of the one-shot ``migrate`` service (spec §7.3, §8.1).
+
+    Migrations run as the schema owner (role ``migrator``), never as the superuser or as a
+    runtime role. Only the DB part of the configuration matters here; the password is read
+    from ``db_migrator_password``.
+    """
+
+    db_user: str = "migrator"
+
+    # Same name as the base validator: replaces it, because ``migrator`` is the one role that
+    # is allowed here while the runtime roles are not.
+    @field_validator("db_user")
+    @classmethod
+    def _no_shared_db_role(cls, value: str) -> str:
+        if value in _FORBIDDEN_MIGRATOR_USERS:
+            raise ConfigError("DB_USER of migrations must be the schema owner role")
+        return value
+
+    def load_db_password(self) -> SecretStr:
+        return read_secret(self.secrets_dir, "db_migrator_password")
