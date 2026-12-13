@@ -22,7 +22,9 @@ import uvicorn
 from hypothesis import given
 from hypothesis import strategies as st
 
+from payments import observability
 from payments.adapters.signing import decode_secret, sign
+from payments.observability import ALLOWED_FIELDS, JsonFormatter
 from tests.vectors import APPENDIX_B
 from webhook_mock import cli
 from webhook_mock.app import create_app
@@ -47,6 +49,7 @@ EVENT_ID: str = B2["event"]["event_id"]
 PAYMENT_ID: str = B2["event"]["payment_id"]
 OTHER_ID = "0b6a3c1e-5f2d-4e8a-9c7b-1d2e3f4a5b6c"
 URL = "/hooks/payments"
+LOG_KEYS = {"ts", "level", "service", "logger", "action", *ALLOWED_FIELDS, "error_type", "frames"}
 HEADER_NAMES = ("X-Webhook-Id", "X-Webhook-Timestamp", "X-Webhook-Attempt", "X-Webhook-Signature")
 
 
@@ -154,6 +157,16 @@ async def _stats(client: httpx.AsyncClient) -> dict[str, Any]:
     assert response.status_code == 200
     payload: dict[str, Any] = response.json()
     return payload
+
+
+def _json_logs(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    """Records as the production formatter emits them (allowlisted fields only)."""
+    formatter = JsonFormatter("webhook-mock")
+    return [
+        json.loads(formatter.format(record))
+        for record in caplog.records
+        if record.name == "webhook_mock"
+    ]
 
 
 async def _assert_rejected(response: httpx.Response, status: int, reason: Reason) -> None:
@@ -478,10 +491,66 @@ async def test_responses_and_logs_never_contain_secrets(
         await client.get("/internal/stats"),
     ]
     forbidden = [SECRET_HEX, B2["signature"], B2["signature"][3:], sign(bytes(32), TS, BODY)]
-    for text in [*(r.text for r in responses), caplog.text]:
+    logged = _json_logs(caplog)
+    for text in [*(r.text for r in responses), *map(json.dumps, logged)]:
         for value in forbidden:
             assert value not in text
-    assert "body" not in caplog.text.lower()
+    assert all(set(entry) <= LOG_KEYS for entry in logged)
+
+
+async def test_deliveries_are_logged_with_allowed_fields(
+    client: httpx.AsyncClient, store: Store, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="webhook_mock")
+    store.push_scripted(Scripted(Mode.RESPOND, 503))
+    await _post(client)
+    await _post(client, headers=_headers(attempt="2"))
+    await _post(client, headers=_headers(attempt="3"))
+    await _post(client, headers=_headers(secret=bytes(32)))
+    body = _body(data={"amount": "1.00"})
+    await _post(client, body, _headers(body))
+    entries = [
+        {k: v for k, v in entry.items() if k not in {"ts", "service", "logger"}}
+        for entry in _json_logs(caplog)
+    ]
+    common = {"event_id": EVENT_ID}
+    assert entries == [
+        {
+            "level": "INFO",
+            "action": "mock.delivery.scripted",
+            **common,
+            "attempt": 1,
+            "kind": "respond",
+            "http_status": 503,
+        },
+        {
+            "level": "INFO",
+            "action": "mock.delivery.recorded",
+            **common,
+            "attempt": 2,
+            "http_status": 200,
+        },
+        {
+            "level": "INFO",
+            "action": "mock.delivery.duplicate",
+            **common,
+            "attempt": 3,
+            "http_status": 200,
+        },
+        {
+            "level": "WARNING",
+            "action": "mock.delivery.rejected",
+            "reason": "bad_signature",
+            "http_status": 401,
+        },
+        {
+            "level": "WARNING",
+            "action": "mock.delivery.rejected",
+            **common,
+            "reason": "event_conflict",
+            "http_status": 409,
+        },
+    ]
 
 
 # --- scripted responses -------------------------------------------------------------------
@@ -909,7 +978,10 @@ def test_cli_default_output_is_stdout(tmp_path: Path, capsys: pytest.CaptureFixt
 
 def test_main_module_starts_uvicorn_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    configured: list[tuple[str, str]] = []
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: calls.append((a, kw)))
+    monkeypatch.setattr(observability, "configure_logging", lambda *a: configured.append(a))
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     monkeypatch.setenv("MOCK_PORT", "18080")
     monkeypatch.delenv("MOCK_HOST", raising=False)
     runpy.run_module("webhook_mock", run_name="__main__")
@@ -923,9 +995,11 @@ def test_main_module_starts_uvicorn_factory(monkeypatch: pytest.MonkeyPatch) -> 
                 "proxy_headers": False,
                 "server_header": False,
                 "access_log": False,
+                "log_config": None,
             },
         )
     ]
+    assert configured == [("webhook-mock", "DEBUG")]
 
 
 # --- real server: connection drop and healthcheck -----------------------------------------
@@ -937,7 +1011,7 @@ async def server(settings: MockSettings, clock: Clock) -> AsyncIterator[int]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port: int = sock.getsockname()[1]
-    config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
+    config = uvicorn.Config(app, log_config=None, access_log=False, lifespan="on")
     instance = uvicorn.Server(config)
     task = asyncio.create_task(instance.serve(sockets=[sock]))
     try:
@@ -971,3 +1045,114 @@ def test_cli_health_probe_fails_without_server() -> None:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     assert cli.main(["health"], env={"MOCK_PORT": str(port)}) == 1
+
+
+@pytest.mark.parametrize("status", [204, 205, 304])
+async def test_scripted_bodiless_status_keeps_the_connection(
+    server: int, store: Store, status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+    store.push_scripted(Scripted(Mode.RESPOND, status))
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server}", trust_env=False) as c:
+        response = await _post(c)
+        assert response.status_code == status
+        assert response.content == b""
+        follow_up = await _post(c, headers=_headers(attempt="2"))
+        assert follow_up.status_code == 200
+        event = await _event(c)
+    assert (event["calls"], event["effects"]) == (2, 1)
+    # A body after 204/304 makes h11 fail inside uvicorn and tear the connection down.
+    assert not [r for r in caplog.records if r.levelname in {"ERROR", "CRITICAL"}]
+
+
+async def test_scripted_accept_then_fail_over_real_server(server: int, store: Store) -> None:
+    store.push_scripted(Scripted(Mode.ACCEPT_THEN_FAIL, 502))
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server}", trust_env=False) as c:
+        lost = await _post(c)
+        assert (lost.status_code, lost.json()) == (502, {"result": "recorded"})
+        assert (await _post(c, headers=_headers(attempt="2"))).json() == {"result": "duplicate"}
+
+
+# --- raw ASGI: client disconnect and declared length ---------------------------------------
+
+
+async def _call_raw(
+    app: Any, headers: list[tuple[bytes, bytes]], messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": URL,
+        "raw_path": URL.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    inbox = list(messages)
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        assert inbox, "the app read more than the test provided"
+        return inbox.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await app(scope, receive, send)
+    return sent
+
+
+def _raw_headers(**overrides: str) -> list[tuple[bytes, bytes]]:
+    headers = {k.lower(): v for k, v in _headers().items()} | overrides
+    return [(k.encode(), v.encode()) for k, v in headers.items()]
+
+
+async def test_client_disconnect_mid_body_is_quiet(
+    settings: MockSettings, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    app = create_app(settings, clock=clock)
+    messages: list[dict[str, Any]] = [
+        {"type": "http.request", "body": BODY[:100], "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+    await _call_raw(app, _raw_headers(**{"content-length": str(len(BODY))}), messages)
+    assert not [r for r in caplog.records if r.levelname in {"ERROR", "CRITICAL"}]
+    assert [e["action"] for e in _json_logs(caplog)] == ["mock.delivery.client_disconnected"]
+    stats = Store(settings.db_path).stats()
+    assert (stats.calls, stats.rejected) == (0, {})
+
+
+@pytest.mark.parametrize("declared", [str(DEFAULT_MAX_BODY_BYTES + 1), "9" * 13, "9" * 5000])
+async def test_declared_length_above_limit_is_rejected_unread(
+    settings: MockSettings, clock: Clock, declared: str
+) -> None:
+    app = create_app(settings, clock=clock)
+    sent = await _call_raw(app, _raw_headers(**{"content-length": declared}), [])
+    assert sent[0]["status"] == 413
+    assert json.loads(sent[1]["body"]) == {"error": "body_too_large"}
+
+
+@pytest.mark.parametrize("declared", ["abc", "-1", "١٢٣"])
+async def test_unusable_declared_length_falls_back_to_reading(
+    settings: MockSettings, clock: Clock, declared: str
+) -> None:
+    app = create_app(settings, clock=clock)
+    messages = [{"type": "http.request", "body": BODY, "more_body": False}]
+    sent = await _call_raw(app, _raw_headers(**{"content-length": declared}), messages)
+    assert sent[0]["status"] == 200
+
+
+async def test_duplicated_declared_length_falls_back_to_reading(
+    settings: MockSettings, clock: Clock
+) -> None:
+    app = create_app(settings, clock=clock)
+    headers = [*_raw_headers(), (b"content-length", b"1"), (b"content-length", b"999999")]
+    messages = [{"type": "http.request", "body": BODY, "more_body": False}]
+    sent = await _call_raw(app, headers, messages)
+    assert sent[0]["status"] == 200
