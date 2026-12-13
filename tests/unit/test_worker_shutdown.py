@@ -1017,6 +1017,70 @@ def test_sigint_after_the_run_keeps_its_exit_code(
     assert "worker.crashed" not in [action for action, _ in actions(caplog)]
 
 
+def test_keyboard_interrupt_from_the_teardown_is_a_crash(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The run itself stopped cleanly; a task left on the loop raises on its cancellation.
+    removed = Supervisor._remove_signals
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def remove(loop: asyncio.AbstractEventLoop) -> None:
+        removed(loop)
+        loops.append(loop)
+
+    monkeypatch.setattr(Supervisor, "_remove_signals", staticmethod(remove))
+
+    async def stray() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise KeyboardInterrupt from None
+
+    strays: list[asyncio.Task[None]] = []
+
+    async def build(supervisor: Supervisor) -> None:
+        strays.append(asyncio.get_running_loop().create_task(stray()))
+        supervisor.request_stop()
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert len(loops) == 1  # the handlers are removed even so
+    # The process would end here; the test finishes what the interrupt left on the loop.
+    [loop] = loops
+    left = asyncio.all_tasks(loop)
+    for task in left:
+        task.cancel()
+    loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+    loop.close()
+    assert isinstance(strays[0].exception(), KeyboardInterrupt)
+    assert exited.value.code == 1
+    assert (
+        "worker.crashed",
+        {"error_code": "KeyboardInterrupt", "exit_code": 1},
+    ) in actions(caplog)
+
+
+def test_exit_happens_even_if_the_exit_code_cannot_be_found(
+    exits: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A SIGINT that lands while the escaped exception is being looked at.
+    def interrupted(*_args: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shutdown, "_escaped", interrupted)
+
+    async def crash() -> None:
+        raise SystemExit(0)  # leaves run_supervised, so its code goes through _escaped
+
+    async def build(supervisor: Supervisor) -> None:
+        supervisor.add("subscriber", crash)
+
+    with pytest.raises(Exited) as exited:
+        run_worker(Supervisor(1), build)
+    assert exited.value.code == 1
+    assert exits == ["flush", "exit 1"]
+
+
 @pytest.mark.parametrize("error", [RuntimeError("broken handler"), KeyboardInterrupt()])
 def test_exit_happens_even_if_flushing_fails(
     exits: list[str], monkeypatch: pytest.MonkeyPatch, error: BaseException

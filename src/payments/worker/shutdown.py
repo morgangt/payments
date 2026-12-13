@@ -452,25 +452,30 @@ def run_supervised(
     loop is closed only if nothing is left running on it; otherwise the process must end
     through :func:`run_worker`'s ``os._exit``, and the code is :attr:`ExitCode.FAILED`.
     ``SystemExit`` and ``KeyboardInterrupt`` raised by a component leave the event loop at
-    once; they propagate after the same bounded teardown.
+    once; they propagate after the same bounded teardown. So does one raised during the
+    teardown itself, by a task or an async generator that is being finalized.
+
+    The exit code is settled only once the teardown is over, and before the handlers are
+    removed: a SIGINT after that cannot change it (see :func:`_escaped`).
     """
     loop = asyncio.new_event_loop()
     supervisor._install_signals(loop)
     supervisor._signals_owned = True
+    ended: int | None = None
     try:
-        code = int(loop.run_until_complete(_start_and_supervise(supervisor, build, logger)))
-        supervisor._exit_code = code
+        ended = int(loop.run_until_complete(_start_and_supervise(supervisor, build, logger)))
     finally:
-        stragglers = _teardown(loop, teardown_seconds, logger)
-        if stragglers:
-            supervisor._abandoned = True
-            if supervisor._exit_code is not None:
-                supervisor._exit_code = int(ExitCode.FAILED)
-        # The code is settled before the handlers go: a SIGINT from here on cannot change it.
-        supervisor._remove_signals(loop)
+        try:
+            stragglers = _teardown(loop, teardown_seconds, logger)
+            if stragglers:
+                supervisor._abandoned = True
+            if ended is not None:
+                supervisor._exit_code = int(ExitCode.FAILED) if stragglers else ended
+        finally:
+            supervisor._remove_signals(loop)
         if not stragglers:
             loop.close()
-    return int(ExitCode.FAILED) if stragglers else code
+    return int(ExitCode.FAILED) if stragglers else ended
 
 
 def _flush_and_exit(code: int) -> NoReturn:
@@ -511,8 +516,14 @@ def run_worker(
     only a SIGINT that lands before the handlers exist is a stop with exit code 0, and one
     that lands after the run has ended keeps the code of that run.
     """
+    code = int(ExitCode.FAILED)
+    # The outer finally also covers a SIGINT between the two blocks or inside _escaped.
     try:
-        code = run_supervised(supervisor, build, teardown_seconds=teardown_seconds, logger=logger)
-    except BaseException as error:  # noqa: BLE001 - nothing may skip os._exit
-        code = _escaped(supervisor, error, logger)
-    _flush_and_exit(code)
+        try:
+            code = run_supervised(
+                supervisor, build, teardown_seconds=teardown_seconds, logger=logger
+            )
+        except BaseException as error:  # noqa: BLE001 - nothing may skip os._exit
+            code = _escaped(supervisor, error, logger)
+    finally:
+        _flush_and_exit(code)
