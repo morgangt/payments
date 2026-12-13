@@ -36,7 +36,7 @@ from payments.application.ports import WebhookSender
 from payments.db import listen
 from payments.domain.constants import AppEnv, GatewayFailureMode, WebhookUrlPolicy
 from payments.observability import JsonFormatter, configure_logging
-from payments.settings import WorkerSecrets, WorkerSettings
+from payments.settings import ConfigError, WorkerSecrets, WorkerSettings
 from payments.tools.health import check_worker
 from payments.worker import main
 from payments.worker.heartbeat import max_age
@@ -615,7 +615,7 @@ def test_main_hands_the_build_to_the_entry_helper(
 @pytest.mark.parametrize(
     "case",
     [
-        ({}, False, "ConfigError", None),
+        ({}, False, "ConfigError", "webhook_key"),  # the first secret read; its name only
         ({"AMQP_PORT": "70000"}, True, "ValidationError", "amqp_port"),
         ({"AMQP_USER": "guest"}, True, "ConfigError", None),
         ({"APP_ENV": "production"}, True, "ConfigError", None),
@@ -662,6 +662,37 @@ def test_setting_name_is_the_first_named_field_only() -> None:
     assert main._setting_name(_validation_error(port="x")) == "port"
     assert main._setting_name(_validation_error()) is None  # no field to name
     assert main._setting_name(RuntimeError("not a validation error")) is None
+    assert main._setting_name(ConfigError("secret 'x' is missing", secret="x")) == "x"
+    assert main._setting_name(ConfigError("AMQP_USER must not be guest")) is None
+
+
+@pytest.mark.usefixtures("restore_logging")
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"tooshortsecret", b"\xff\xfe" * 40],
+    ids=["empty", "malformed", "unreadable"],
+)
+def test_main_names_the_secret_it_rejects_never_its_value(
+    environment: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: bytes,
+) -> None:
+    write_secrets(environment)
+    (environment / "db_worker_password").write_bytes(content)
+    monkeypatch.setattr(main, "run_worker", lambda *a, **kw: pytest.fail("worker started"))
+
+    assert main.main() == ExitCode.FAILED
+
+    [line] = capsys.readouterr().out.splitlines()
+    entry = json.loads(line)
+    assert (entry["action"], entry["error_code"], entry["component"]) == (
+        "worker.config_error",
+        "ConfigError",
+        "db_worker_password",
+    )
+    for value in (WEBHOOK_KEY, DB_PASSWORD, AMQP_PASSWORD, "tooshortsecret"):
+        assert value not in line
 
 
 @pytest.mark.usefixtures("restore_logging")

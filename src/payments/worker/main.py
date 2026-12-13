@@ -7,8 +7,9 @@ loop with its LISTEN connection and the heartbeat (§2, §8.1).
 **Configuration** — :class:`~payments.settings.WorkerSettings` from the environment, then every
 secret file (:meth:`~payments.settings.WorkerSettings.load_secrets`), before anything connects.
 A failure is one JSON line ``worker.config_error`` with the error class as ``error_code`` (the
-message could quote a value), the name of the first invalid setting as ``component`` when the
-settings validation names one, and exit code 1.
+message could quote a value), as ``component`` the name of the first invalid setting when the
+settings validation names one, or of the secret file that is missing, unreadable or malformed
+(never its value), and exit code 1.
 
 **Start** — :func:`build`, run by :func:`~payments.worker.shutdown.run_worker` after the
 SIGTERM/SIGINT handlers are installed and bounded by :data:`START_TIMEOUT_SECONDS`:
@@ -73,7 +74,7 @@ from payments.db.outbox import OutboxStore
 from payments.db.session import WORKER_COMMAND_TIMEOUT_SECONDS
 from payments.db.worker_storage import PgWorkerStorage, worker_engine
 from payments.observability import configure_logging, get_logger
-from payments.settings import WorkerSecrets, WorkerSettings
+from payments.settings import ConfigError, WorkerSecrets, WorkerSettings
 from payments.worker.heartbeat import Heartbeat, max_age
 from payments.worker.publisher import (
     PUBLISH_DEADLINE_GRACE_SECONDS,
@@ -236,7 +237,13 @@ async def build(
 
 
 def _setting_name(error: Exception) -> str | None:
-    """The first invalid setting of a validation error: a field name, never its value."""
+    """What a configuration error is about: a field or secret file name, never its value.
+
+    The first invalid setting of a validation error, or the secret of a ``ConfigError`` that
+    names one (missing, unreadable, malformed).
+    """
+    if isinstance(error, ConfigError):
+        return error.secret
     if not isinstance(error, ValidationError):
         return None
     for detail in error.errors(include_input=False, include_url=False):
