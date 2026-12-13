@@ -592,9 +592,10 @@ def test_allowed_settings_are_the_ones_the_repository_uses() -> None:
     assert set(table) == ALLOWED_MUTMUT_KEYS
 
 
-# Never part of a copy: version control, local environments and the run's own outputs. Tests
-# may name them (to skip them, mostly) but must not need them to pass.
-NOT_COPIED = frozenset({".git", ".venv", "artifacts"})
+# Never part of a copy: version control, local environments, the run's own outputs and the
+# secrets bootstrap writes (gitignored, present after a run of §8.3). Tests may name them (to
+# skip or check them) but must not need them to pass.
+NOT_COPIED = frozenset({".git", ".venv", "artifacts", ".secrets", ".secrets-test"})
 
 
 # Separators around a path inside a longer string: a shell command, an option, a message.
@@ -637,18 +638,34 @@ def test_every_root_file_the_tests_name_is_copied_for_mutmut(tmp_path: Path) -> 
     ``iterdir``, a string built from variables) are not seen; the clean baseline run of the
     selection in the copy catches those.
     """
+    _check_root_files(REPO, tmp_path / "copy")
+
+
+@pytest.mark.parametrize("directory", [".secrets", ".secrets-test"])
+def test_a_secrets_directory_beside_the_code_is_never_copied(
+    tmp_path: Path, directory: str
+) -> None:
+    """After ``bootstrap``/``bootstrap-test`` the checkout has them; tests name them."""
+    repo = tmp_path / "repo"
+    copy_project(REPO, repo)
+    (repo / directory).mkdir()
+    _check_root_files(repo, tmp_path / "copy")
+    assert not (tmp_path / "copy" / directory).exists()
+
+
+def _check_root_files(repo: Path, copy: Path) -> None:
     words: set[str] = set()
-    for path in (REPO / "tests").rglob("*.py"):
+    for path in (repo / "tests").rglob("*.py"):
         words |= path_words(path.read_text(encoding="utf-8"))
-    entries = {path.name for path in REPO.iterdir()} - mutation_gate._SKIP_NAMES
+    entries = {path.name for path in repo.iterdir()} - mutation_gate._SKIP_NAMES
     named = {
         name for name in entries if name in words or any(w.startswith(f"{name}/") for w in words)
     }
     assert {"Dockerfile", "compose.yaml", ".dockerignore", "README.md"} <= named
-    copy_project(REPO, tmp_path / "copy")
-    copied = {path.name for path in (tmp_path / "copy").iterdir()}
+    copy_project(repo, copy)
+    copied = {path.name for path in copy.iterdir()}
     assert named - NOT_COPIED <= copied, sorted(named - NOT_COPIED - copied)
-    with (REPO / "pyproject.toml").open("rb") as stream:
+    with (repo / "pyproject.toml").open("rb") as stream:
         table = tomllib.load(stream)["tool"]["mutmut"]
     in_mutmut = {entry.rstrip("/") for entry in table["also_copy"]} | mutation_gate.MUTMUT_COPIES
     assert named - NOT_COPIED <= in_mutmut, sorted(named - NOT_COPIED - in_mutmut)
