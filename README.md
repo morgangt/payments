@@ -1,3 +1,18 @@
 # Payments
 
 Асинхронный сервис обработки платежей. Документация — в `docs/`.
+
+## Технические решения (этап 0)
+
+Проверено на RabbitMQ 4.2.9, FastStream 0.7.9, aio-pika 10.2.4, aiormq 7.2.6; подтверждено интеграционными тестами `tests/integration/test_rabbit_*.py`.
+
+| # | Вопрос | Решение |
+|---|---|---|
+| 0.1 | FastStream + ручной ACK | Одна подписка FastStream: `AckPolicy.MANUAL`, сырое `RabbitMessage`, `prefetch=1`, `no_reply=True`, очередь проверяется пассивно (`payments.adapters.rabbit.subscribe_work_queue`). Невалидное тело доходит до обработчика без авто-ACK/nack. Исключение в обработчике не подтверждает и не возвращает сообщение: оно остаётся unacked и держит prefetch до закрытия канала, после чего возвращается в очередь с `redelivered=true`. `nack(requeue=False)` удаляет сообщение без DLX. Повторный `ack()` игнорируется aio-pika. После разрыва соединения подписка восстанавливается сама |
+| 0.2 | aio-pika `basic.return` | Публикация через aio-pika напрямую, отдельное соединение, канал с `publisher_confirms=True` и `on_return_raises=True`, `mandatory=True` (`ConfirmedPublisher`). Немаршрутизируемая публикация поднимает `PublishError` (подкласс `DeliveryError`), хотя брокер присылает `basic.ack`; канал остаётся открытым. Без `on_return_raises` — и через FastStream с каналом по умолчанию — return приходит значением, а не ошибкой, поэтому FastStream для публикации не используется. Nack брокера — `DeliveryError`. Тайм-аут confirm — неизвестный исход: сообщение может попасть в очередь позже. aiormq сопоставляет return с публикацией по `message_id`, поэтому публикации в одном канале идут последовательно. Публикация в отсутствующий exchange закрывает канал (404), robust-канал открывается заново сам |
+
+Интеграционные тесты по умолчанию не выбираются. Запуск с одноразовым брокером в Docker (случайный порт на 127.0.0.1, контейнер удаляется после прогона):
+
+```bash
+.venv/bin/pytest -m integration tests/integration
+```
