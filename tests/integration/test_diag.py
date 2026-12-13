@@ -114,7 +114,7 @@ async def db(database: OutboxDatabase, tmp_path: Path) -> AsyncIterator[Db]:
 async def summarize(db: Db, *, stuck_limit: int = 20, window_seconds: int = 3600) -> diag.DbSummary:
     engine = db.engine()
     try:
-        return await diag.PostgresDatabase(engine).summary(
+        return await diag.PostgresDatabase(engine, worker_role=db.database.worker).summary(
             stuck_limit=stuck_limit, window_seconds=window_seconds
         )
     finally:
@@ -485,9 +485,9 @@ async def test_the_publisher_listener_is_counted_between_probes(db: Db) -> None:
         async with db.select_only_role() as role:
             engine = db.engine(db_user=role, db_password_secret="db_diag_password")
             try:
-                as_other_role = await diag.PostgresDatabase(engine).summary(
-                    stuck_limit=1, window_seconds=60
-                )
+                as_other_role = await diag.PostgresDatabase(
+                    engine, worker_role=db.database.worker
+                ).summary(stuck_limit=1, window_seconds=60)
             finally:
                 await engine.dispose()
         still_probing = await _listen_statements(db)
@@ -518,6 +518,59 @@ async def test_no_listener(db: Db) -> None:
         await worker.close()
     assert summary.connections.listening == 0
     assert summary.connections.total >= 2
+
+
+async def test_the_listener_name_from_another_role_is_not_counted(db: Db) -> None:
+    """Any client may call itself the Publisher's listener; only the worker's role counts."""
+    impostor = await db.database.admin()
+    try:
+        await impostor.execute(f"SET application_name = '{listen.APPLICATION_NAME}'")
+        await impostor.add_listener(listen.CHANNEL, lambda *_: None)
+        summary = await summarize(db)
+    finally:
+        await impostor.close()
+    assert summary.connections.listening == 0
+    assert summary.connections.total >= 2
+
+
+def _table_scans(node: dict[str, Any]) -> Iterator[tuple[str, bool]]:
+    """``(table, selective)`` for every scan of a table in an ``EXPLAIN (FORMAT JSON)`` plan.
+
+    A scan is selective when an index condition picks its rows; a sequential scan, or an
+    index walked whole with only a filter, reads the entire table.
+    """
+    if "Relation Name" in node:
+        yield node["Relation Name"], "Index Cond" in node or "Recheck Cond" in node
+    for child in node.get("Plans", []):
+        yield from _table_scans(child)
+
+
+async def test_lookups_by_indexed_ids_never_scan_a_whole_table(db: Db) -> None:
+    """Only a request_id, which has no index, reads the whole outbox; the other IDs do not.
+
+    Sequential scans are priced out, so the planner uses an index wherever one applies; the
+    small test tables would otherwise be read whole whatever the query.
+    """
+    ident = uuid.uuid4()
+    engine = db.engine()
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text("SET enable_seqscan = off"))
+
+            async def scans(statement: Any) -> set[tuple[str, bool]]:
+                explained = await connection.execute(
+                    text(f"EXPLAIN (FORMAT JSON) {statement.text}"),
+                    {"ident": ident, "limit": diag.MAX_MATCHES + 1},
+                )
+                [document] = explained.scalar_one()
+                return set(_table_scans(document["Plan"]))
+
+            indexed = await scans(diag._FIND_PAYMENTS)
+            by_request = await scans(diag._FIND_BY_REQUEST)
+    finally:
+        await engine.dispose()
+    assert indexed == {("payments", True), ("outbox", True)}
+    assert by_request == {("outbox", False)}
 
 
 # --- read-only session ---------------------------------------------------------------------
@@ -565,13 +618,13 @@ async def test_payment_found_by_any_of_its_ids(db: Db) -> None:
     try:
         database = diag.PostgresDatabase(engine)
         found = [
-            await database.payments(ident)
+            (await database.payments(ident)).reports
             for ident in (seeded.dead_payment, seeded.dead_event, seeded.dead_rows[1], request_id)
         ]
         missing = await database.payments(uuid.uuid4())
     finally:
         await engine.dispose()
-    assert missing == ()
+    assert missing == diag.Matches((), truncated=False)
     assert [len(reports) for reports in found] == [1, 1, 1, 1]
     report = found[0][0]
     for (other,) in found[1:]:  # a separate transaction each: only now() differs
@@ -612,11 +665,22 @@ async def test_a_request_id_shared_by_several_payments(db: Db) -> None:
         payments.append(payment)
     engine = db.engine()
     try:
-        reports = await diag.PostgresDatabase(engine).payments(request_id)
+        database = diag.PostgresDatabase(engine)
+        matches = await database.payments(request_id)
+        # exactly MAX_MATCHES payments: everything is shown, nothing was cut
+        for other in payments[:2]:
+            await db.admin.execute(
+                "UPDATE outbox SET request_id = $1 WHERE payment_id = $2", uuid.uuid4(), other
+            )
+        full = await database.payments(request_id)
     finally:
         await engine.dispose()
+    reports = matches.reports
     assert [report.payment.payment_id for report in reports] == sorted(payments)[: diag.MAX_MATCHES]
     assert all(len(report.rows) == 2 for report in reports)
+    assert matches.truncated
+    assert len(full.reports) == diag.MAX_MATCHES
+    assert not full.truncated
 
 
 # --- orphaned payments ---------------------------------------------------------------------
@@ -660,7 +724,7 @@ async def test_orphaned_payments(db: Db) -> None:
     try:
         database = diag.PostgresDatabase(engine)
         missing = {
-            payment: diag.missing_tasks((await database.payments(payment))[0])
+            payment: diag.missing_tasks((await database.payments(payment)).reports[0])
             for payment in (lost, unsent, retry, waiting, stuck)
         }
     finally:

@@ -16,8 +16,12 @@ service code (``src/payments`` and the webhook mock) during that test are checke
   still handed to the logger.
 
 A violation fails the test it happened in (at teardown), with the call site and action.
-Calls made by the tests themselves (e.g. deliberately logging a forbidden field to check the
-formatter) are not the service's and are ignored.
+Calls made after the last test's teardown — session fixtures shutting the service down, tasks
+still running — are checked when the session ends: a violation there fails the run (exit code
+and a summary section). A call from a task that outlives its test is checked with the next
+test and fails that one; the message still names the call site. Calls made by the tests
+themselves (e.g. deliberately logging a forbidden field to check the formatter) are not the
+service's and are ignored.
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ class LogCall:
 
 
 _calls: list[LogCall] = []
+_late: list[str] = []  # problems of the calls made after the last test
 _patch = pytest.MonkeyPatch()
 
 
@@ -71,6 +76,7 @@ def _observe(original: Any) -> Any:
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    _late.clear()
     _patch.setattr(Logger, "_log", _observe(Logger._log))
 
 
@@ -128,11 +134,35 @@ def call_problems(call: LogCall, sentinels: Iterable[str] = SENTINELS) -> list[s
     return problems
 
 
+def drained_problems() -> list[str]:
+    """Problems of the service's calls observed since the last drain, sorted and unique."""
+    return sorted(
+        {problem for call in drain() if from_service(call) for problem in call_problems(call)}
+    )
+
+
 @pytest.fixture(autouse=True)
 def sec08_log_guard() -> Iterator[None]:
     yield
-    problems = sorted(
-        {problem for call in drain() if from_service(call) for problem in call_problems(call)}
-    )
+    problems = drained_problems()
     if problems:
         pytest.fail("log calls break spec §7.3:\n" + "\n".join(problems), pytrace=False)
+
+
+# Last: the runner tears the session fixtures down in its own pytest_sessionfinish.
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    _late[:] = drained_problems()
+    if _late and session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    if _late:
+        terminalreporter.section("log calls after the last test break spec §7.3", red=True)
+        for line in _late:
+            terminalreporter.line(line)
+
+
+def late_problems() -> list[str]:
+    return list(_late)

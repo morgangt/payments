@@ -312,13 +312,14 @@ async def test_connect_failures_back_off_and_recover(caplog: pytest.LogCaptureFi
         connection,
     )
     wakeup = Wakeup(60)
-    listener = _listener(script, wakeup)
+    listener = _listener(script, wakeup, probe_interval=0.01)
     caplog.set_level(logging.INFO, logger="payments.db.listen")
     task = asyncio.create_task(listener.run())
     await until(lambda: listener.connected)
     assert script.delays == [1.0, 2.0, 4.0, 8.0]
     assert pending(wakeup)
-    # After a successful session the next pause starts from 1 s again.
+    # After a session that answered a probe the next pause starts from 1 s again.
+    await until(lambda: connection.probes >= 1)
     connection.drop()
     await until(lambda: len(script.delays) >= 7)
     assert script.delays[4:7] == [1.0, 2.0, 4.0]
@@ -327,6 +328,27 @@ async def test_connect_failures_back_off_and_recover(caplog: pytest.LogCaptureFi
     assert "ConnectionRefusedError" in codes
     assert "CannotConnectNowError" in codes
     assert "refused" not in caplog.text
+
+
+async def _connected_as(script: Script, listener: OutboxListener, number: int) -> None:
+    await until(lambda: script.connects == number and listener.connected)
+
+
+@pytest.mark.case("OB-13")
+async def test_flapping_server_keeps_backing_off() -> None:
+    # Every connection is accepted and lost before its first probe, or refuses LISTEN: none
+    # proves the server is back, so the pause keeps growing instead of restarting at 1 s.
+    flapping = [FakeConnection() for _ in range(3)]
+    refusing = FakeConnection(listen_error=ConnectionResetError("reset"))
+    script = Script(flapping[0], refusing, flapping[1], flapping[2])
+    listener = _listener(script, Wakeup(60), probe_interval=60)
+    task = asyncio.create_task(listener.run())
+    for number, connection in zip((1, 3, 4), flapping, strict=True):
+        await _connected_as(script, listener, number)
+        connection.drop()
+    await until(lambda: len(script.delays) >= 5)
+    assert script.delays[:5] == [1.0, 2.0, 4.0, 8.0, 16.0]
+    await _stop(task)
 
 
 async def test_failed_listen_command_reconnects() -> None:

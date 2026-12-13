@@ -7,12 +7,11 @@ compared with the same list in ``tests/integration/test_db_checks.py``.
 
 from __future__ import annotations
 
-import re
 from collections import Counter
-from pathlib import Path
 
 import pytest
 
+from tests.appendix_d import APPENDIX_HEADING, Check, parse, spec_checks
 from tests.integration.check_cases import (
     CHECK_CASES,
     TYPE_CASES,
@@ -27,31 +26,15 @@ from tests.integration.pg import API_ROLE, WORKER_ROLE
 
 pytestmark = [pytest.mark.unit, pytest.mark.case("DB-04")]
 
-SPEC = Path(__file__).resolve().parents[2] / "docs" / "payments-spec-v1.2.md"
-APPENDIX_HEADING = "## Приложение D. CHECK-ограничения"
-_TABLE_RE = re.compile(r"^\*\*`(\w+)`\*\*$")
-_CHECK_RE = re.compile(r"^(ck_\w+)\s+CHECK\b")
-
 
 def appendix_d(text: str) -> list[tuple[str, str]]:
     """``(table, constraint)`` for every CHECK line of Appendix D, in the order written."""
-    _, found, rest = text.partition(f"\n{APPENDIX_HEADING}\n")
-    assert found, "Appendix D is missing from the spec"
-    section = rest.split("\n## ", 1)[0]
-    rows: list[tuple[str, str]] = []
-    table: str | None = None
-    for line in section.splitlines():
-        if heading := _TABLE_RE.match(line.strip()):
-            table = heading.group(1)
-        elif check := _CHECK_RE.match(line):
-            assert table is not None, f"{check.group(1)} before a table heading"
-            rows.append((table, check.group(1)))
-    return rows
+    return [(row.table, row.name) for row in parse(text)]
 
 
 @pytest.fixture(scope="module")
 def spec_rows() -> list[tuple[str, str]]:
-    return appendix_d(SPEC.read_text(encoding="utf-8"))
+    return [(row.table, row.name) for row in spec_checks()]
 
 
 def test_appendix_is_parsed(spec_rows: list[tuple[str, str]]) -> None:
@@ -88,18 +71,40 @@ def test_parser_reads_tables_and_ignores_prose() -> None:
     text = (
         "intro\n"
         f"{APPENDIX_HEADING}\n\n"
-        "ck_x CHECK in prose is not a row\n"
+        "ck_x CHECK (in prose)\n"
         "**`a`**\n\n```sql\nck_one CHECK (x > 0)\nck_two   CHECK (y)\n```\n"
-        "**`b`**\n```sql\nck_three CHECK (z)\n                ck_cont AND more\n```\n"
+        "**`b`**\n```sql\nck_three CHECK ((z = 1)\n                AND w IN (2,3))\n```\n"
         "## Next\nck_after CHECK (w)\n"
     )
     with pytest.raises(AssertionError, match="before a table heading"):
         appendix_d(text)
-    assert appendix_d(text.replace("ck_x CHECK", "ck_x is")) == [
-        ("a", "ck_one"),
-        ("a", "ck_two"),
-        ("b", "ck_three"),
+    assert parse(text.replace("ck_x CHECK", "ck_x is")) == [
+        Check("a", "ck_one", "x > 0"),
+        Check("a", "ck_two", "y"),
+        Check("b", "ck_three", "(z = 1) AND w IN (2,3)"),
     ]
+
+
+def test_parser_joins_the_spec_rows_written_on_two_lines() -> None:
+    """``ck_payload_ids`` spans two lines in the spec: one row, the whole expression."""
+    (row,) = [row for row in spec_checks() if row.name == "ck_payload_ids"]
+    assert row.table == "outbox"
+    assert row.expression.startswith("(payload->>'message_id')::uuid = id AND")
+    assert row.expression.endswith("AND (payload->>'attempt')::int = attempt")
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        ("ck_one CHECK (x)\nck_one CHECK (y)\n", "listed twice"),
+        ("ck_one CHECK x > 0\n", "without"),
+        ("ck_one CHECK (x) OR y\n", "without"),
+    ],
+    ids=["duplicate", "no-parentheses", "unclosed"],
+)
+def test_parser_rejects_malformed_rows(rows: str, message: str) -> None:
+    with pytest.raises(AssertionError, match=message):
+        parse(f"\n{APPENDIX_HEADING}\n**`a`**\n{rows}")
 
 
 def test_parser_requires_the_appendix() -> None:

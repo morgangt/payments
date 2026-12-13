@@ -6,10 +6,15 @@ the table owner, so the rejection cannot be a missing privilege. Both must fail 
 ``check_violation`` naming the expected constraint and leave the table as it was. As the owner
 the same write is then repeated in a rolled-back transaction with only that constraint
 dropped: it succeeds, so the case breaks this constraint and nothing else.
+
+The session is the superuser's, so no role's ``lock_timeout`` applies to it: every transaction
+sets its own, and a lock held elsewhere fails the case in seconds instead of hanging the run.
 """
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
@@ -38,6 +43,7 @@ CHECK_VIOLATION = "23514"
 OWNER = pg.MIGRATOR_ROLE
 LEGS = ("writer", "owner")
 TABLES = frozenset({"payments", "outbox"})
+LOCK_TIMEOUT = "2s"
 
 
 @pytest.fixture
@@ -118,6 +124,7 @@ async def _write_as(conn: asyncpg.Connection, role: str, sql: str, args: list[Ce
     tx = conn.transaction()
     await tx.start()
     try:
+        await conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
         await conn.execute(f"SET LOCAL ROLE {role}")
         with pytest.raises(asyncpg.PostgresError) as caught:
             await conn.execute(sql, *args)
@@ -133,6 +140,7 @@ async def _passes_without(
     tx = conn.transaction()
     await tx.start()
     try:
+        await conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
         await conn.execute(f"SET LOCAL ROLE {OWNER}")
         await conn.execute(f"ALTER TABLE {table} DROP CONSTRAINT {constraint}")
         status: str = await conn.execute(sql, *args)
@@ -240,6 +248,24 @@ async def test_worker_transitions_are_accepted(
     async with admin_conn.transaction():
         await admin_conn.execute(f"SET LOCAL ROLE {pg.WORKER_ROLE}")
         assert await admin_conn.execute(sql, *args) == "UPDATE 1"
+
+
+async def test_dropping_a_constraint_gives_up_on_a_lock_held_elsewhere(
+    pg_server: pg.PgServer, admin_conn: asyncpg.Connection
+) -> None:
+    """An idle transaction holding a lock on the table fails the case fast, never hangs it."""
+    other = await pg_server.connect()
+    try:
+        async with other.transaction():
+            await other.execute("SELECT 1 FROM payments LIMIT 1")  # ACCESS SHARE until the end
+            started = time.monotonic()
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                await asyncio.wait_for(
+                    _passes_without(admin_conn, "payments", "ck_amount", "SELECT 1", []), 10
+                )
+            assert time.monotonic() - started < 5
+    finally:
+        await other.close()
 
 
 async def test_cases_cover_every_check_in_the_database(admin_conn: asyncpg.Connection) -> None:

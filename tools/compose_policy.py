@@ -8,6 +8,15 @@ service keys, build options, network and secret specs, mounts (named volumes and
 binds of the ``tools/`` files listed below), tmpfs paths, profiles. A key nobody uses today is
 a violation, whatever it would do.
 
+Three rule sets: ``local`` (``compose.yaml``), ``test`` (``compose.test.yaml``) and ``dev``
+(``compose.yaml`` with the ``compose.dev.yaml`` overlay, spec §8.5). ``dev`` is ``local`` with
+exactly the deviations the overlay is for and nothing more: PostgreSQL (5432) and the RabbitMQ
+management UI (15672) published on 127.0.0.1 through the non-internal ``dev-host`` network,
+which only those two join; read-only binds of ``src/`` (and ``migrations/``, ``tests/``,
+``mock/``, ``tools/`` where the overlay mounts them); a writable root filesystem for migrate,
+api, consumer and qa. Everything else — secrets, hardening, the API forwarder, egress — is held
+to the ``local`` rules. Note that ``dev-host``, like ``edge``, has a route out of Docker.
+
 The model is either the raw YAML of the compose files (unit tests) or the resolved JSON of
 ``docker compose config --format json`` (``tools/stack_check.sh``); both short and long
 syntaxes are understood. Resolved sources are absolute and names project-scoped: pass the
@@ -16,6 +25,8 @@ in any image::
 
     docker compose -f compose.test.yaml --profile '*' config --format json \\
         | python tools/compose_policy.py test "$PWD"
+    docker compose -f compose.yaml -f compose.dev.yaml --profile '*' config --format json \\
+        | python tools/compose_policy.py dev "$PWD"
 
 prints one line per violation and exits 1 if there is any.
 """
@@ -28,7 +39,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-Stack = Literal["local", "test"]
+Stack = Literal["local", "test", "dev"]
+STACKS: Final[Mapping[str, Stack]] = {"local": "local", "test": "test", "dev": "dev"}
 
 APP_USER: Final = "10001:10001"
 API_PORT_TARGET: Final = 8000
@@ -44,7 +56,11 @@ BOOTSTRAP_DIRS: Final[Mapping[str, tuple[str, ...]]] = {
     "bootstrap-test": (".secrets-test", "artifacts"),
 }
 PUBLISHER: Final = "api-proxy"
-SECRETS_DIRS: Final[Mapping[str, str]] = {"local": ".secrets", "test": ".secrets-test"}
+SECRETS_DIRS: Final[Mapping[str, str]] = {
+    "local": ".secrets",
+    "test": ".secrets-test",
+    "dev": ".secrets",
+}
 
 LONG_RUNNING: Final = frozenset(
     {"postgres", "rabbitmq", "api", "api-proxy", "consumer", "webhook-mock"}
@@ -66,13 +82,18 @@ _COMMON_SECRETS: Final[Mapping[str, frozenset[str]]] = {
 
 # Exactly these secrets per service (spec §7.3: the API has no broker password and no signing
 # key, the worker no client API key, the mock nothing but the signing key).
+# The read-only diagnostics role exists in the local stack only: PostgreSQL creates it, the
+# consumer container is where payments.tools.diag runs.
+_LOCAL_SECRETS: Final[Mapping[str, frozenset[str]]] = {
+    **_COMMON_SECRETS,
+    "postgres": _DB_ROLES | {"db_admin_password", "db_diag_password"},
+    "consumer": _COMMON_SECRETS["consumer"] | {"db_diag_password"},
+    "api-proxy": frozenset(),
+    "qa": frozenset(),
+}
 SECRETS: Final[Mapping[Stack, Mapping[str, frozenset[str]]]] = {
-    "local": {
-        **_COMMON_SECRETS,
-        "postgres": _DB_ROLES | {"db_admin_password"},
-        "api-proxy": frozenset(),
-        "qa": frozenset(),
-    },
+    "local": _LOCAL_SECRETS,
+    "dev": _LOCAL_SECRETS,
     "test": {
         **_COMMON_SECRETS,
         "postgres": _DB_ROLES | {"db_admin_password", "db_test_password"},
@@ -90,14 +111,28 @@ _COMMON_NETWORKS: Final[Mapping[str, frozenset[str]]] = {
     "smoke": frozenset({"ingress", "delivery"}),
     "qa": frozenset({"data", "delivery"}),
 }
-NETWORKS: Final[Mapping[Stack, Mapping[str, frozenset[str]]]] = {
-    "local": {
-        **_COMMON_NETWORKS,
-        "consumer": frozenset({"data", "delivery", "egress"}),
-        PUBLISHER: frozenset({"ingress", "edge"}),
-    },
-    "test": {**_COMMON_NETWORKS, "consumer": frozenset({"data", "delivery"})},
+DEV_HOST: Final = "dev-host"  # compose.dev.yaml: publishes PostgreSQL and the management UI
+_LOCAL_NETWORKS: Final[Mapping[str, frozenset[str]]] = {
+    **_COMMON_NETWORKS,
+    "consumer": frozenset({"data", "delivery", "egress"}),
+    PUBLISHER: frozenset({"ingress", "edge"}),
 }
+NETWORKS: Final[Mapping[Stack, Mapping[str, frozenset[str]]]] = {
+    "local": _LOCAL_NETWORKS,
+    "test": {**_COMMON_NETWORKS, "consumer": frozenset({"data", "delivery"})},
+    "dev": {
+        **_LOCAL_NETWORKS,
+        "postgres": frozenset({"data", DEV_HOST}),
+        "rabbitmq": frozenset({"data", DEV_HOST}),
+    },
+}
+# compose.dev.yaml: what each service may publish on loopback, and which containers may run
+# with a writable root filesystem (the image copies of the code are overlaid by binds).
+DEV_PORTS: Final[Mapping[str, list[tuple[str, int]]]] = {
+    "postgres": [(LOOPBACK, 5432)],
+    "rabbitmq": [(LOOPBACK, 15672)],
+}
+DEV_WRITABLE_ROOT: Final = frozenset({"migrate", "api", "consumer", "qa"})
 
 # Named volumes per service.
 VOLUMES: Final[Mapping[str, frozenset[str]]] = {
@@ -116,12 +151,27 @@ _RABBIT_BINDS: Final[Mapping[str, bool]] = {
     "tools/rabbitmq.conf": False,
 }
 # Bind mounts per service: project-relative source -> may be writable.
+_LOCAL_BINDS: Final[Mapping[str, Mapping[str, bool]]] = {
+    "postgres": _POSTGRES_BINDS,
+    "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions.json": False},
+    PUBLISHER: {"tools/nginx-api-proxy.conf": False},
+    "qa": {"artifacts": True},
+}
 BINDS: Final[Mapping[Stack, Mapping[str, Mapping[str, bool]]]] = {
-    "local": {
-        "postgres": _POSTGRES_BINDS,
-        "rabbitmq": {**_RABBIT_BINDS, "tools/rabbitmq-definitions.json": False},
-        PUBLISHER: {"tools/nginx-api-proxy.conf": False},
-        "qa": {"artifacts": True},
+    "local": _LOCAL_BINDS,
+    # The overlay mounts the code read-only over the image copies.
+    "dev": {
+        **_LOCAL_BINDS,
+        "migrate": {"src": False, "migrations": False},
+        "api": {"src": False},
+        "consumer": {"src": False},
+        "qa": {
+            **_LOCAL_BINDS["qa"],
+            "src": False,
+            "tests": False,
+            "mock": False,
+            "tools": False,
+        },
     },
     "test": {
         "postgres": _POSTGRES_BINDS,
@@ -222,6 +272,7 @@ TMPFS: Final[Mapping[str, frozenset[str]]] = {
 # egress true or the EGRESS_INTERNAL interpolation defaulting to true, edge never internal.
 NETWORK_SET: Final[Mapping[Stack, frozenset[str]]] = {
     "local": frozenset({"data", "delivery", "ingress", "egress", "edge"}),
+    "dev": frozenset({"data", "delivery", "ingress", "egress", "edge", DEV_HOST}),
     "test": frozenset({"data", "delivery", "ingress"}),
 }
 EGRESS_INTERNAL: Final = "${EGRESS_INTERNAL:-true}"
@@ -324,7 +375,9 @@ def _unknown(where: str, spec: Mapping[str, Any], allowed: frozenset[str]) -> li
     ]
 
 
-def _isolation(name: str, service: Mapping[str, Any], allowed: frozenset[str]) -> list[str]:
+def _isolation(
+    name: str, service: Mapping[str, Any], allowed: frozenset[str], *, writable_root: bool = False
+) -> list[str]:
     """Rules for every container, the one-shot bootstrap included."""
     problems = _unknown(name, service, allowed)
     options = set(map(str, _as_list(service.get("security_opt"))))
@@ -332,7 +385,7 @@ def _isolation(name: str, service: Mapping[str, Any], allowed: frozenset[str]) -
         problems.append(f"{name}: needs no-new-privileges")
     if options - {NO_NEW_PRIVILEGES}:
         problems.append(f"{name}: security_opt beyond no-new-privileges: {sorted(options)}")
-    if service.get("read_only") is not True:
+    if service.get("read_only") is not True and not writable_root:
         problems.append(f"{name}: root filesystem must be read-only")
     if "ALL" not in _as_list(service.get("cap_drop")):
         problems.append(f"{name}: must drop all capabilities")
@@ -496,8 +549,13 @@ def _top_level(
     return problems
 
 
-def _hardening(name: str, service: Mapping[str, Any]) -> list[str]:
-    problems = _isolation(name, service, SERVICE_KEYS | SERVICE_EXTRA_KEYS.get(name, frozenset()))
+def _hardening(stack: Stack, name: str, service: Mapping[str, Any]) -> list[str]:
+    problems = _isolation(
+        name,
+        service,
+        SERVICE_KEYS | SERVICE_EXTRA_KEYS.get(name, frozenset()),
+        writable_root=stack == "dev" and name in DEV_WRITABLE_ROOT,
+    )
     if service.get("user") != APP_USER:
         problems.append(f"{name}: must run as {APP_USER}, got {service.get('user')!r}")
     if not any(str(item).split(":", 1)[0] == TMP for item in _as_list(service.get("tmpfs"))):
@@ -531,12 +589,15 @@ def _ports(stack: Stack, services: Mapping[str, Mapping[str, Any]]) -> list[str]
     problems: list[str] = []
     for name, service in services.items():
         ports = published_ports(service)
-        if stack == "local" and name == PUBLISHER:
+        if stack != "test" and name == PUBLISHER:
             if ports != [(LOOPBACK, API_PORT_TARGET)]:
                 problems.append(f"{name}: must publish only {LOOPBACK}:...:8000, got {ports}")
+        elif stack == "dev" and name in DEV_PORTS:
+            if ports != DEV_PORTS[name]:
+                problems.append(f"{name}: must publish only {DEV_PORTS[name]}, got {ports}")
         elif ports:
             problems.append(f"{name}: must not publish ports, got {ports}")
-    if stack == "local" and PUBLISHER not in services:
+    if stack != "test" and PUBLISHER not in services:
         problems.append(f"{PUBLISHER}: missing, nothing publishes the API")
     return problems
 
@@ -553,7 +614,11 @@ def _networks(
         f"network {net}: not part of the {stack} stack"
         for net in sorted(set(networks) - NETWORK_SET[stack])
     )
-    if stack == "local":
+    if stack == "dev":
+        dev_host = networks.get(DEV_HOST)
+        if dev_host is None or (dev_host or {}).get("internal") not in (None, False):
+            problems.append(f"network {DEV_HOST}: must exist and not be internal (it publishes)")
+    if stack != "test":
         egress = networks.get("egress")
         if egress is None:
             problems.append("network egress: missing")
@@ -569,8 +634,11 @@ def _networks(
             problems.append(
                 f"{name}: networks must be {sorted(expected[name])}, got {sorted(actual)}"
             )
-        if name not in expected and actual & {"egress", "edge"}:
-            problems.append(f"{name}: only the consumer may use egress, only {PUBLISHER} edge")
+        if name not in expected and actual & {"egress", "edge", DEV_HOST}:
+            problems.append(
+                f"{name}: only the consumer may use egress, only {PUBLISHER} edge,"
+                f" only postgres and rabbitmq {DEV_HOST}"
+            )
     return problems
 
 
@@ -612,13 +680,14 @@ def _lifecycle(services: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 
 def check_stack(model: Mapping[str, Any], stack: Stack, root: str | None = None) -> list[str]:
-    """Violations of the isolation policy in a model of ``compose.yaml`` / ``.test.yaml``."""
+    """Violations of the isolation policy in a model of ``compose.yaml`` / ``.test.yaml``
+    (``compose.yaml`` with ``compose.dev.yaml`` for ``dev``)."""
     services: Mapping[str, Mapping[str, Any]] = model.get("services") or {}
     networks: Mapping[str, Any] = model.get("networks") or {}
     declared: Mapping[str, Any] = model.get("volumes") or {}
     problems = _top_level(model, root, SECRETS_DIRS[stack])
     for name in sorted(services):
-        problems += _hardening(name, services[name])
+        problems += _hardening(stack, name, services[name])
         problems += _shape(name, services[name])
         problems += _context(name, services[name], root)
         problems += _mounts(stack, name, services[name], set(declared), root)
@@ -660,9 +729,9 @@ def check_bootstrap(model: Mapping[str, Any], root: str | None = None) -> list[s
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) not in (1, 2) or args[0] not in {"local", "test", "bootstrap"}:
+    if len(args) not in (1, 2) or args[0] not in {*STACKS, "bootstrap"}:
         print(
-            "usage: compose_policy.py local|test|bootstrap [PROJECT_DIR] < model.json",
+            "usage: compose_policy.py local|test|dev|bootstrap [PROJECT_DIR] < model.json",
             file=sys.stderr,
         )
         return 2
@@ -671,7 +740,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args[0] == "bootstrap":
         problems = check_bootstrap(model, root)
     else:
-        problems = check_stack(model, "local" if args[0] == "local" else "test", root)
+        problems = check_stack(model, STACKS[args[0]], root)
     for problem in problems:
         print(f"policy: {problem}")
     return 1 if problems else 0

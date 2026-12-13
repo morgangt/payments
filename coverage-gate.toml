@@ -29,6 +29,15 @@ critical = [
     "src/payments/worker/quarantine.py",            # quarantine confirm, poison counter
     "src/payments/worker/publisher.py",             # confirm / basic.return / lease
 ]
+# Deliberately not critical, though §9.1 names "confirm/return and lease handling":
+# - src/payments/db/outbox.py: the lease is SQL (claim with FOR UPDATE SKIP LOCKED, renew and
+#   release by lease token). What it guarantees is proved against PostgreSQL (OB-* integration
+#   tests); line coverage and mutants of the Python around the SQL prove nothing about it.
+# - src/payments/adapters/rabbit.py: topology, subscription and the transport of a publish.
+#   It turns a confirm, a nack, a basic.return or a timeout into an outcome; what to do with
+#   each outcome (mark published, back off, keep the lease) is decided in publisher.py above,
+#   and the transport itself is proved against RabbitMQ (MQ-01, MQ-02).
+# Both stay under the P1 thresholds for every module (90% / 85%).
 
 # Critical modules named by the plan that are not implemented yet. While a file is absent it is
 # reported as pending (and fails the gate with --strict); once it exists it is held to the same

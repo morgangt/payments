@@ -302,6 +302,8 @@ policy() {
 }
 check "policy: resolved compose.yaml (--profile '*')" policy local -f compose.yaml
 check "policy: resolved compose.test.yaml (--profile '*')" policy test -f compose.test.yaml
+check "policy: resolved compose.yaml + compose.dev.yaml, dev rules (--profile '*')" \
+    policy dev -f compose.yaml -f compose.dev.yaml
 check "policy: resolved compose.bootstrap.yaml (--profile '*')" policy bootstrap -f compose.bootstrap.yaml
 expect "qa image: the spec and the test plan are in the build context, the other docs are not" "spec-and-plan" \
     docker run --rm --network none --read-only --entrypoint sh "payments-qa:$IMAGE_TAG" -c '
@@ -451,8 +453,8 @@ expect "data and delivery networks are internal" "true true" \
 expect "test stack: no egress network" "" docker network ls -q --filter "name=^${PROJECT}_egress\$"
 
 section "Local stack: the API behind api-proxy, 127.0.0.1 only"
-note "payments.worker.main is not on main yet: the consumer is not started, only probed in"
-note "one-off containers of its service (same image, user, networks and hardening)."
+note "The consumer is started for the diagnostics checks below; its egress and PID 1 are"
+note "probed in one-off containers of its service (same image, user, networks and hardening)."
 check "local: up -d --wait api-proxy (postgres healthy -> migrate exit 0 -> api healthy -> proxy)" \
     "${LOCAL[@]}" up -d --wait --wait-timeout 180 api-proxy
 api_cid="$("${LOCAL[@]}" ps -q api)"
@@ -490,6 +492,45 @@ refused "api-proxy: cannot reach PostgreSQL (not on data)" 'bad address|timed ou
     docker exec "$proxy_cid" nc -z -w 2 postgres 5432
 expect "local postgres: healthy, default privileges of migrator in place" "1" \
     "${LOCAL[@]}" exec -T postgres sh -c 'PGPASSWORD="$(cat /run/secrets/db_admin_password)" psql -X -q -At -h 127.0.0.1 -U payments_admin -d payments -c "SELECT count(*) FROM pg_default_acl d JOIN pg_roles r ON r.oid = d.defaclrole WHERE r.rolname = '"'"'migrator'"'"' AND d.defaclobjtype = '"'"'r'"'"'"'
+
+section "Local stack: the read-only diagnostics role (payments_diag)"
+# local_psql_as ROLE SECRET HOST SQL: psql in the local postgres container.
+local_psql_as() {
+    "${LOCAL[@]}" exec -T postgres sh -c '
+        PGPASSWORD="$(cat "/run/secrets/$2")" PGCONNECT_TIMEOUT=5 \
+            exec psql -X -q -At -v ON_ERROR_STOP=1 -h "$3" -U "$1" -d payments -c "$4"' \
+        sh "$@"
+}
+local_admin() { local_psql_as payments_admin db_admin_password 127.0.0.1 "$1"; }
+diag_sql() { local_psql_as payments_diag db_diag_password postgres "$1"; }
+expect "payments_diag: login only, no superuser, createdb, createrole, replication or bypassrls" \
+    "t|f|f|f|f|f" local_admin "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname = 'payments_diag'"
+expect "payments_diag: SELECT on payments and outbox, nothing else" \
+    "$(printf '%s\n' 'outbox|SELECT' 'payments|SELECT')" \
+    local_admin "SELECT t, string_agg(p, ',' ORDER BY p) FROM (VALUES ('payments'), ('outbox'), ('alembic_version')) tt(t) CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) pp(p) WHERE has_table_privilege('payments_diag', 'app.' || t, p) GROUP BY 1 ORDER BY 1"
+expect "payments_diag session: read-only by default, 5s statement and lock timeouts, UTC, search_path app" \
+    "on|5s|5s|UTC|app" diag_sql "SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('TimeZone'), current_setting('search_path')"
+refused "payments_diag: cannot write, not even in a read-write transaction" "$DENIED" \
+    diag_sql "BEGIN READ WRITE; UPDATE payments SET updated_at = now(); COMMIT"
+check "local: up -d --wait consumer (rabbitmq healthy -> consumer healthy)" \
+    "${LOCAL[@]}" up -d --wait --wait-timeout 180 consumer
+# diag_as_role: the CLI in the consumer container as payments_diag, until it sees the
+# Publisher's LISTEN session (at most 30 s); prints its exit code and the LISTEN count.
+diag_as_role() {
+    "${LOCAL[@]}" exec -T -e DB_USER=payments_diag -e DB_PASSWORD_SECRET=db_diag_password \
+        consumer python -c '
+import json, subprocess, sys, time
+for _ in range(30):
+    done = subprocess.run([sys.executable, "-m", "payments.tools.diag", "--json"],
+                          capture_output=True, text=True, timeout=60)
+    listening = json.loads(done.stdout)["connections"]["listening"] if done.stdout else None
+    if (done.returncode, listening) == (0, 1):
+        break
+    time.sleep(1)
+print(done.returncode, listening)'
+}
+expect "diag as payments_diag: every check passes, exactly one LISTEN session of the worker" \
+    "0 1" diag_as_role
 
 section "Egress: no route out except the consumer with EGRESS_INTERNAL=false ($EGRESS_TARGET)"
 expect "api: no route out, no external DNS" "$NO_ROUTE" egress_exec_py "$api_cid"

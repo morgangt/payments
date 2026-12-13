@@ -55,11 +55,14 @@ services:
       # A subdirectory, so that initdb (running as 10001) creates and owns it.
       PGDATA: /var/lib/postgresql/data/pgdata
       POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+      # tools/init-db.sh: also create payments_diag, the read-only role of payments.tools.diag.
+      DB_DIAG_ROLE: "true"
     secrets:
       - db_admin_password
       - db_migrator_password
       - db_api_password
       - db_worker_password
+      - db_diag_password
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./tools/init-db.sh:/docker-entrypoint-initdb.d/10-init-db.sh:ro
@@ -222,9 +225,11 @@ services:
       DB_POOL_SIZE: "4"
       DB_POOL_MAX_OVERFLOW: "0"
       SHUTDOWN_SECONDS: "20"
+    # db_diag_password: diagnostics run here as the read-only role (README, "Диагностика").
     secrets:
       - webhook_key
       - db_worker_password
+      - db_diag_password
       - amqp_password
     networks: [data, delivery, egress]
     depends_on:
@@ -345,5 +350,7 @@ secrets:
     file: ./.secrets/db_api_password
   db_worker_password:
     file: ./.secrets/db_worker_password
+  db_diag_password:
+    file: ./.secrets/db_diag_password
   amqp_password:
     file: ./.secrets/amqp_password

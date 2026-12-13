@@ -4,7 +4,9 @@ The static check in ``tests/meta/test_hygiene.py`` forbids the usual spellings; 
 catches every other way a test can end up not run — a fixture that skips, a plugin, a dynamic
 marker, a module skipped while it is collected — by looking at the test and collection
 reports themselves. The test keeps its own outcome (the case report already counts a skipped
-ID as not passed); the session exits with ``TESTS_FAILED`` and the summary lists each one.
+ID as not passed); the session exits with ``TESTS_FAILED``, the summary lists each one, and a
+red line after pytest's own final line (``N passed, M skipped``, which pytest does not colour
+red for skips) states that the run failed.
 """
 
 from __future__ import annotations
@@ -52,6 +54,14 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         terminalreporter.section("skipped or xfailed tests are not allowed (§9.1)", red=True)
         for line in _SKIPPED:
             terminalreporter.line(line)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if _SKIPPED and reporter is not None:
+        reporter.write_sep(
+            "=", f"FAILED: {len(_SKIPPED)} skipped or xfailed (§9.1)", red=True, bold=True
+        )
 
 
 def offences() -> list[str]:

@@ -619,7 +619,8 @@ def test_default_exclusions_accept_type_checking_and_stubs() -> None:
 def test_default_exclusions_reject_lookalikes(source: str) -> None:
     lines = source.splitlines()
     blank = {n for n, text in enumerate(lines, 1) if not text.strip()} | {len(lines) + 1}
-    assert default_exclusions(source) == frozenset(blank)
+    docstring = {2} if lines[1].strip() == "'''Doc.'''" else set()  # harmless on its own
+    assert default_exclusions(source) == frozenset(blank | docstring)
 
 
 TC = "from typing import TYPE_CHECKING\n"
@@ -703,6 +704,18 @@ def _both_flags(extra: str) -> tuple[str, set[int]]:
         "vars().update(TYPE_CHECKING=True)",
         "globals().update({'TYPE_CHECKING': True})",
         "import builtins\nbuiltins.__dict__['TYPE_CHECKING'] = 1",
+        # A computed name, a namespace handed out, a substitute module by any means.
+        "setattr(typing, 'TYPE_' + 'CHECKING', True)",
+        "NAME = 'TYPE_CHECKING'\ndelattr(typing, NAME)",
+        "globals().update([('TYPE_' + 'CHECKING', True)])",
+        "namespace = vars()",
+        "locals().update(flags)",
+        "sys.modules.update(typing=object())",
+        "sys.modules.setdefault('typing', object())",
+        "sys.modules.__setitem__('typing', object())",
+        "sys.modules |= {'typing': object()}",
+        "sys.modules = {}",
+        "del sys.modules",
     ],
 )
 def test_patching_the_flag_distrusts_both_spellings(patch: str) -> None:
@@ -722,6 +735,8 @@ def test_patching_the_flag_distrusts_both_spellings(patch: str) -> None:
         "(lambda: 0)()",
         "sys.flags_seen = True",
         "print(sys.modules['typing'])",
+        "print(sys.modules.get('typing'))",
+        "print(sorted(sys.modules))",
     ],
 )
 def test_harmless_code_keeps_both_flags(harmless: str) -> None:
@@ -735,6 +750,57 @@ def test_genuine_flags_together() -> None:
         "if TYPE_CHECKING:\n    x = 1\nVALUE = 0\nif typing.TYPE_CHECKING:\n    y = 1\n"
     )
     assert {3, 4, 6, 7} <= default_exclusions(source)
+
+
+# A line of only ``...`` in a docstring makes coverage exclude the whole string.
+DOCSTRINGS = '''\
+"""Module doc.
+
+    ...
+"""
+
+
+def f(x):
+    """Example.
+
+    ...
+    """
+    if x:
+        return 1
+    return 2
+
+
+class C:
+    """Doc
+    ...
+    """
+
+    value = 1
+'''
+
+
+def test_default_exclusions_accept_docstrings() -> None:
+    allowed = default_exclusions(DOCSTRINGS)
+    assert {1, 2, 3, 4, 8, 9, 10, 11, 18, 19, 20} <= allowed
+    assert not allowed & {7, 12, 13, 14, 17, 22}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(x):\n    x = 1\n    '''\n    ...\n    '''\n",  # a string, not the docstring
+        "def f(x):\n    if x:\n        '''\n        ...\n        '''\n    return x\n",
+        "VALUE = 1\n'''\n...\n'''\n",
+    ],
+)
+def test_default_exclusions_reject_strings_that_are_not_docstrings(source: str) -> None:
+    lines = source.splitlines()
+    blank = {n for n, text in enumerate(lines, 1) if not text.strip()} | {len(lines) + 1}
+    assert default_exclusions(source) == frozenset(blank)
+
+
+def test_default_exclusions_of_an_empty_module() -> None:
+    assert default_exclusions("") == frozenset({1})
 
 
 def test_default_exclusions_need_valid_source() -> None:
@@ -851,6 +917,15 @@ def test_real_report_with_custom_exclusion_fails(root: Path) -> None:
     )
     result = evaluate(GateConfig("src/payments", (MONEY,)), files, "P0", root, None)
     assert result.problems == [f"critical module has excluded lines: {MONEY} (lines 39)"]
+
+
+@pytest.mark.case("QA-04")
+def test_real_report_with_an_ellipsis_line_in_docstrings_passes(root: Path) -> None:
+    files = _real_coverage(root, DOCSTRINGS, "f(1)\nf(0)")
+    assert files[MONEY].excluded == (1, 8, 18)
+    result = evaluate(GateConfig("src/payments", (MONEY,)), files, "P0", root, None)
+    assert result.problems == []
+    assert result.passed
 
 
 # Default exclusions that would delete a branch of the statement before them, or hide code that

@@ -100,7 +100,18 @@ def stream() -> Iterator[io.StringIO]:
         (wrapped(sa_exc.OperationalError, "58030"), "io_error"),
         (wrapped(sa_exc.OperationalError, "58000"), "system_error"),
         (wrapped(sa_exc.InternalError, "25006"), "read_only_transaction"),
+        (wrapped(sa_exc.OperationalError, "55006"), "object_in_use"),
         (wrapped(sa_exc.ProgrammingError, "3D000"), "database_missing"),
+        # A prepared statement a migration made stale: SQLAlchemy has cleared its caches.
+        (
+            wrapped(
+                sa_exc.NotSupportedError,
+                "0A000",
+                cause=asyncpg.InvalidCachedStatementError("cached plan must not change"),
+            ),
+            "stale_statement",
+        ),
+        (asyncpg.InvalidCachedStatementError("x"), "stale_statement"),
         # No SQLSTATE: decided by the type.
         (sa_exc.TimeoutError("QueuePool limit reached"), "pool_timeout"),
         (TimeoutError(), "client_timeout"),
@@ -152,13 +163,19 @@ def test_constraint_and_data_errors_are_conflicts(error: BaseException, expected
         (asyncpg.InterfaceError("another operation is in progress"), "InterfaceError"),
         (wrapped(sa_exc.InterfaceError, None), "InterfaceError"),
         (wrapped(sa_exc.OperationalError, None), "OperationalError"),
-        # A query argument the driver cannot encode: asyncpg's DataError is an InterfaceError.
-        (ClientDataError("invalid input for query argument $1"), "invalid_query_argument"),
+        # Another 0A000 than a stale statement repeats.
+        (wrapped(sa_exc.NotSupportedError, "0A000"), "NotSupportedError:0A000"),
+        # The internal error left after a migration changed a type is not told apart from a
+        # real one (that would mean reading the message): it stays a handler error.
         (
-            wrapped(sa_exc.InterfaceError, None, cause=ClientDataError("value out of int16 range")),
-            "invalid_query_argument",
+            wrapped(sa_exc.InternalError, "XX000", cause=asyncpg.InternalServerError("x")),
+            "InternalError:XX000",
         ),
-        (wrapped(sa_exc.DBAPIError, None, cause=ClientDataError("x")), "invalid_query_argument"),
+        # The client-side DataError of asyncpg is an InterfaceError without a SQLSTATE: it
+        # repeats like any other misuse of the driver (0.32 raises the 22000 one instead).
+        (ClientDataError("invalid input for query argument $1"), "DataError"),
+        (wrapped(sa_exc.InterfaceError, None, cause=ClientDataError("x")), "InterfaceError"),
+        (wrapped(sa_exc.DBAPIError, None, cause=ClientDataError("x")), "DBAPIError"),
     ],
 )
 def test_other_errors_are_neither_retried_nor_conflicts(
@@ -275,6 +292,43 @@ async def test_cancelled_read_drops_the_connection() -> None:
     with pytest.raises(asyncio.CancelledError):
         await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
     assert connection.calls == ["execution_options", "execute", "invalidate", "close"]
+
+
+async def test_cancelled_read_whose_invalidate_is_cancelled_still_closes() -> None:
+    connection = StubConnection(
+        execute=asyncio.CancelledError(), invalidate=asyncio.CancelledError()
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
+    assert connection.calls == ["execution_options", "execute", "invalidate", "close"]
+
+
+async def test_cancelled_rollback_drops_the_connection() -> None:
+    connection = StubConnection(
+        execute=wrapped(sa_exc.ProgrammingError, "42703"), rollback=asyncio.CancelledError()
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
+    assert connection.calls == ["execution_options", "execute", "rollback", "invalidate", "close"]
+
+
+async def test_cancelled_while_pinning_the_isolation_level_drops_the_connection() -> None:
+    connection = StubConnection(execution_options=asyncio.CancelledError())
+    storage = storage_on(StubEngine(connection))
+    with pytest.raises(asyncio.CancelledError):
+        await storage.load_task(uuid.uuid7())
+    assert connection.calls == ["execution_options", "invalidate", "close"]
+    connection.calls.clear()
+    with pytest.raises(asyncio.CancelledError):
+        await storage.transaction().__aenter__()
+    assert connection.calls == ["execution_options", "invalidate", "close"]
+
+
+async def test_cancelled_begin_drops_the_connection() -> None:
+    connection = StubConnection(begin=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await storage_on(StubEngine(connection)).transaction().__aenter__()
+    assert connection.calls == ["execution_options", "begin", "invalidate", "close"]
 
 
 async def test_connections_are_pinned_to_read_committed() -> None:
