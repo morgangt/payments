@@ -1,32 +1,73 @@
 """Fixtures of the E2E suite (test plan §9.2, plan tasks 7.2 and 7.3).
 
-Run from the repository root on a Linux Docker host (see ``tests/e2e/stack.py``)::
+**Host side** (the default; a Linux Docker Engine is required, see ``tests/e2e/stack.py``)::
 
     uv run pytest -m e2e tests/e2e
 
-``stack`` (session): a fresh project ``e2e-<random>`` from ``compose.test.yaml`` and the E2E
-overlay. Secrets come from ``bootstrap-test`` (``.secrets-test/``, existing keys are kept), the
-images are built for this run, then ``up -d --wait`` starts PostgreSQL, RabbitMQ, the webhook
-mock and the API; the API waits for ``migrate`` to complete. Teardown always runs
-``down -v --remove-orphans``, removes the run's images and fails if any container, volume or
-network of the project is left.
+Every scenario runs. The scenarios that start, stop and remove services (OPS-01, OPS-04,
+OPS-05, OPS-06, OPS-10) need Docker and therefore run only here, "from the CI side" (§8.4).
 
-``worker`` (session, on demand): ``up -d --wait consumer`` on the same stack, for the scenarios
-that need payments processed and delivered.
+**In the qa container** (§8.3, ``qa e2e`` against the running stack; ``E2E_API_URL`` is set by
+``compose.test.yaml``): only the scenarios that need nothing but the running services (OPS-12,
+through the ``target`` fixture) are selected; the Docker-driving ones are deselected and
+reported, never skipped.
 
-``summary`` (session): ``$ARTIFACTS_DIR/e2e-summary.json``, written at the end of the session.
+``session``: a fresh project ``e2e-<random>`` (or ``$E2E_PROJECT``) from ``compose.test.yaml``
+and the E2E overlay. Its name is printed first. Secrets come from ``bootstrap-test``
+(``.secrets-test/``, existing keys are kept), the images are built for this run, then
+``up -d --wait`` starts PostgreSQL, RabbitMQ, the webhook mock and the API (which waits for
+``migrate``). Teardown always runs ``down -v --remove-orphans``, also on Ctrl-C or SIGTERM,
+removes the run's images and fails if anything of the project or of its bootstrap project is
+left. ``worker`` adds the consumer on demand.
+
+``summary``: ``$ARTIFACTS_DIR/e2e-summary.json`` (``artifacts/`` by default), written at the
+start (with the project name) and again at the end of the session.
 """
 
 from __future__ import annotations
 
+import os
+import signal
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from types import FrameType
 
 import pytest
 
 from tests.e2e import stack as e2e
 from tests.e2e.summary import Summary, summary_path
+from tests.e2e.target import Target
+
+HOST_ONLY_FIXTURES = frozenset({"session", "stack", "worker", "project"})
+FIRST_MODULE = "test_cold_start.py"  # OPS-01 sees the stack exactly as the cold start left it
+
+
+def _network_target() -> Target | None:
+    return Target.from_env(os.environ)
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    e2e_items = [item for item in items if item.get_closest_marker("e2e") is not None]
+    if not e2e_items:
+        return
+    # Stable sort: the cold start checks first, everything else in file order.
+    items.sort(key=lambda item: item.path.name != FIRST_MODULE)
+    if os.environ.get("E2E_API_URL"):
+        host_only = [
+            item
+            for item in e2e_items
+            if HOST_ONLY_FIXTURES & set(getattr(item, "fixturenames", ()))
+        ]
+        if host_only:
+            config.hook.pytest_deselected(items=host_only)
+            items[:] = [item for item in items if item not in host_only]
+
+
+def pytest_report_header(config: pytest.Config) -> str | None:
+    if os.environ.get("E2E_API_URL"):
+        return "e2e: against the running stack (E2E_API_URL); Docker-driving scenarios deselected"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,19 +87,32 @@ class Session:
 
 
 @pytest.fixture(scope="session")
-def project() -> str:
-    return e2e.new_project_name()
+def project(request: pytest.FixtureRequest) -> str:
+    name = os.environ.get("E2E_PROJECT") or e2e.new_project_name()
+    e2e.check_project_name(name)
+    reporter = request.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(f"e2e: compose project {name}")
+    return name
 
 
 @pytest.fixture(scope="session")
-def summary(project: str) -> Iterator[Summary]:
-    report = Summary(summary_path(), project=project)
+def summary() -> Iterator[Summary]:
+    report = Summary(summary_path(), project="")
+    report.data["mode"] = "qa" if os.environ.get("E2E_API_URL") else "host"
     yield report
     report.write()
 
 
+def _interrupt(signum: int, frame: FrameType | None) -> None:
+    raise KeyboardInterrupt  # pytest then tears the session down, `down -v` included
+
+
 @pytest.fixture(scope="session")
 def session(project: str, summary: Summary) -> Iterator[Session]:
+    summary.data["project"] = project
+    summary.write()  # the project name is on disk before anything can hang
+    previous = signal.signal(signal.SIGTERM, _interrupt)
     compose = e2e.Compose(project, env={"E2E_IMAGE_TAG": project})
     started = time.monotonic()
     try:
@@ -71,13 +125,16 @@ def session(project: str, summary: Summary) -> Iterator[Session]:
         cold_start = ColdStart(
             bootstrap=bootstrap,
             fingerprints=fingerprints,
-            payments_at_start=int(stack.scalar("SELECT count(*) FROM payments")),
+            payments_at_start=int(stack.scalar("SELECT count(*) AS n FROM payments")),
             seconds=round(time.monotonic() - started, 1),
         )
-        summary.record("cold_start", {"seconds": cold_start.seconds})
+        summary.record("cold_start", {"case": "OPS-01", "seconds": cold_start.seconds})
         yield Session(stack, cold_start)
     finally:
-        _teardown(compose)
+        try:
+            _teardown(compose)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _teardown(compose: e2e.Compose) -> None:
@@ -85,9 +142,13 @@ def _teardown(compose: e2e.Compose) -> None:
         compose.down(volumes=True)
     finally:
         e2e.remove_images(compose.project)
-    left = e2e.project_resources(compose.project)
-    if not left.empty:
-        raise e2e.StackError(f"down -v left resources of {compose.project}: {left}")
+    left = {
+        name: resources
+        for name in (compose.project, e2e.bootstrap_compose(compose.project).project)
+        if not (resources := e2e.project_resources(name)).empty
+    }
+    if left:
+        raise e2e.StackError(f"down -v left resources: {left}")
 
 
 @pytest.fixture(scope="session")
@@ -105,3 +166,14 @@ def worker(stack: e2e.Stack) -> e2e.Stack:
         stack.compose.run("stop", e2e.WORKER, check=False)
         raise
     return stack
+
+
+@pytest.fixture
+def target(request: pytest.FixtureRequest) -> Target:
+    """The running stack over the network: from ``E2E_API_URL`` in the ``qa`` container, else
+    the host-side session with the worker (addresses looked up afresh for each test)."""
+    network = _network_target()
+    if network is not None:
+        return network
+    host: e2e.Stack = request.getfixturevalue("worker")
+    return host.target()

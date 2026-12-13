@@ -1,25 +1,28 @@
 """Compose control for the E2E suite (spec §8.3, §8.4; test plan §9.2 level E2E, plan task 7.2).
 
-The suite runs on the host that owns Docker (the CI side of §8.4), never inside the ``qa``
-container: it builds the images, starts a project of its own, stops and kills services and tears
-everything down. Code inside the containers still never sees the Docker socket.
+**Where it runs.** The scenarios that start, stop, kill and remove services (OPS-01, OPS-04,
+OPS-05, OPS-06, OPS-10) run on the host that owns Docker — "from the CI side" of §8.4 — never
+inside the ``qa`` container, whose scripts do not manage Docker (§8.3). The load sanity
+scenario (OPS-12) only needs the running services and also runs in ``qa e2e``
+(``tests/e2e/target.py``).
 
-Every run gets a unique project ``e2e-<8 hex>`` with ``compose.test.yaml`` plus
-``tests/e2e/compose.e2e.yaml`` (images tagged for this run only); resources are found by the
-``com.docker.compose.project`` label, so nothing of another project is ever touched.
+Every host-side run gets a unique project ``e2e-<8 hex>`` (or ``$E2E_PROJECT``, validated the
+same way) with ``compose.test.yaml`` plus ``tests/e2e/compose.e2e.yaml`` (images tagged for this
+run only); resources are found by the ``com.docker.compose.project`` label, so nothing of
+another project is ever touched.
 
-How the suite reaches the services, without publishing any port of the test stack:
+How the host reaches the services, without publishing any port of the test stack:
 
-* HTTP goes straight to the container addresses on the project's networks (``ingress`` for the
-  API, ``delivery`` for the mock). Docker Engine on Linux routes them from the host, internal
-  networks included; Docker Desktop does not, so the suite needs a Linux Docker host (CI is one);
-* the API key is read once from the ``api`` container (``/run/secrets/api_key`` is owned by uid
-  10001 and unreadable for the host user); it is kept in memory and never printed;
-* the database is read with ``psql`` inside the ``postgres`` container as ``payments_test``
-  (password read there from ``/run/secrets``), ``SET ROLE payments_worker`` and
-  ``default_transaction_read_only=on``: the suite can look, not write;
-* queue depths come from ``rabbitmqctl`` inside the broker container, deliveries from the mock's
-  read-only ``/internal`` routes.
+* HTTP, SQL and the RabbitMQ management API go straight to the container addresses on the
+  project's networks (``ingress`` for the API, ``delivery`` for the mock, ``data`` for the
+  database and the broker). Docker Engine on Linux routes them from the host, internal networks
+  included; Docker Desktop does not, so the host side needs a Linux Docker Engine (CI is one);
+* the secrets are owned by uid 10001 and unreadable for the host user: the API key and the test
+  account passwords are read once from the containers that hold them, kept in memory as
+  :class:`~tests.e2e.target.Secret` and never printed;
+* the database is read as ``payments_test`` with ``SET ROLE payments_worker`` in a read-only
+  session, queue depths come from the management API, deliveries from the mock's read-only
+  ``/internal`` routes.
 
 Failures name the command, its exit code and the tail of its error output; secrets never reach
 a command line, an environment variable of ``docker`` or a message.
@@ -39,6 +42,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+import asyncpg
+import httpx
+
+from tests.e2e.target import Secret, Target, secret_from_text
+
 ROOT: Final = Path(__file__).resolve().parents[2]
 TEST_FILE: Final = "compose.test.yaml"
 LOCAL_FILE: Final = "compose.yaml"
@@ -48,11 +56,11 @@ E2E_FILES: Final = (TEST_FILE, OVERLAY)
 
 PROJECT_LABEL: Final = "com.docker.compose.project"
 _PROJECT_RE: Final = re.compile(r"e2e-[0-9a-f]{8}(-[a-z]+)?")
-_HEX64_RE: Final = re.compile(r"[0-9a-f]{64}")
 
 API_PORT: Final = 8000
 MOCK_PORT: Final = 8080
-AMQP_VHOST: Final = "payments"
+DB_PORT: Final = 5432
+AMQP_API_PORT: Final = 15672
 WAIT_TIMEOUT_SECONDS: Final = 180
 COMMAND_TIMEOUT_SECONDS: Final = 300.0
 BUILD_TIMEOUT_SECONDS: Final = 1200.0
@@ -66,12 +74,6 @@ WORKER: Final = "consumer"
 BUILT: Final = ("migrate", "webhook-mock")  # runtime image (api, consumer too) and mock image
 IMAGE_REPOSITORIES: Final = ("payments-runtime", "payments-mock")
 
-# Read-only SQL as the test account: the password stays inside the postgres container.
-_PSQL: Final = (
-    'PGPASSWORD="$(cat /run/secrets/db_test_password)" PGCONNECT_TIMEOUT=5 '
-    "PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10s' "
-    "exec psql -X -q -At -v ON_ERROR_STOP=1 -h postgres -U payments_test -d payments -f -"
-)
 _ADMIN_PSQL: Final = (
     'PGPASSWORD="$(cat /run/secrets/db_admin_password)" PGCONNECT_TIMEOUT=5 '
     "exec psql -X -q -At -v ON_ERROR_STOP=1 -h 127.0.0.1 -U payments_admin -d payments -f -"
@@ -179,15 +181,21 @@ def network_address(networks: Mapping[str, Any], network: str) -> str:
     return address
 
 
-def parse_queue_depths(output: str) -> dict[str, int]:
-    """``rabbitmqctl -q list_queues name messages --no-table-headers``: tab-separated lines."""
-    depths: dict[str, int] = {}
-    for line in output.splitlines():
-        if not line.strip():
-            continue
-        name, messages = line.rsplit("\t", 1)
-        depths[name.strip()] = int(messages)
-    return depths
+_PROCESS_FORMAT: Final = "{{.Id}} {{.RestartCount}} {{.State.StartedAt}} {{.State.Pid}}"
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessInfo:
+    container: str
+    restarts: int
+    started_at: str
+    pid: int
+
+
+def parse_process(output: str) -> ProcessInfo:
+    """``docker inspect -f '{{.Id}} {{.RestartCount}} {{.State.StartedAt}} {{.State.Pid}}'``."""
+    container, restarts, started_at, pid = output.split()
+    return ProcessInfo(container, int(restarts), started_at, int(pid))
 
 
 # --- one Compose project --------------------------------------------------------------------
@@ -305,7 +313,7 @@ class Stack:
 
     def __init__(self, compose: Compose) -> None:
         self.compose = compose
-        self._api_key: str | None = None
+        self._secrets: dict[str, Secret] = {}
         self._addresses: dict[str, str] = {}
 
     @property
@@ -359,7 +367,13 @@ class Stack:
             raise StackError(f"{service} has no container in {self.project}")
         return states[service]
 
-    # addresses and the API key
+    def process(self, service: str) -> ProcessInfo:
+        """Identity of the service's process: a restart by Docker keeps the container ID but
+        changes the start time and the restart count."""
+        output = run_docker(["inspect", "-f", _PROCESS_FORMAT, self.compose.container(service)])
+        return parse_process(output.stdout)
+
+    # addresses, secrets and the network view
 
     def address(self, service: str, network: str) -> str:
         key = f"{service}/{network}"
@@ -370,47 +384,49 @@ class Stack:
             self._addresses[key] = network_address(networks, f"{self.project}_{network}")
         return self._addresses[key]
 
+    def secret(self, service: str, name: str) -> Secret:
+        """A secret read once from a container that mounts it, kept in memory only."""
+        if name not in self._secrets:
+            output = self.compose.run("exec", "-T", service, "cat", f"/run/secrets/{name}")
+            try:
+                self._secrets[name] = secret_from_text(output.stdout)
+            except ValueError:
+                raise StackError(f"the {name} secret is not 64 hex characters") from None
+        return self._secrets[name]
+
+    def target(self) -> Target:
+        """The stack seen over the network, as from the ``qa`` container; addresses are looked
+        up again after containers were recreated."""
+        return Target(
+            api=self.api_url(),
+            mock=self.mock_url(),
+            db_host=self.address("postgres", "data"),
+            db_port=DB_PORT,
+            amqp_api=f"http://{self.address('rabbitmq', 'data')}:{AMQP_API_PORT}",
+            key=self.api_key(),
+            db_password=self.secret("postgres", "db_test_password"),
+            amqp_password=self.secret("rabbitmq", "amqp_test_password"),
+        )
+
     def api_url(self) -> str:
         return f"http://{self.address('api', 'ingress')}:{API_PORT}"
 
     def mock_url(self) -> str:
         return f"http://{self.address('webhook-mock', 'delivery')}:{MOCK_PORT}"
 
-    def api_key(self) -> str:
-        """The API key of the stack, read once from the api container and kept in memory."""
-        if self._api_key is None:
-            output = self.compose.run("exec", "-T", "api", "cat", "/run/secrets/api_key").stdout
-            key = output.rstrip()
-            if _HEX64_RE.fullmatch(key) is None:
-                raise StackError("the api_key secret is not 64 hex characters")
-            self._api_key = key
-        return self._api_key
+    def api_key(self) -> Secret:
+        return self.secret("api", "api_key")
 
-    # read-only views
+    # read-only views over the network
 
     def sql(self, query: str) -> list[dict[str, Any]]:
-        """Rows of ``query`` as JSON objects, read-only, with the privileges of the worker."""
-        script = (
-            "SET ROLE payments_worker;\n"
-            f"SELECT coalesce(json_agg(row_to_json(r)), '[]'::json) FROM ({query}) r;\n"
-        )
-        output = self.compose.run("exec", "-T", "postgres", "sh", "-c", _PSQL, stdin=script)
-        rows: list[dict[str, Any]] = json.loads(output.stdout)
-        return rows
+        return self.target().sql(query)
 
     def scalar(self, query: str) -> Any:
-        rows = self.sql(query)
-        if len(rows) != 1 or len(rows[0]) != 1:
-            raise StackError(f"expected one value, got {len(rows)} rows")
-        return next(iter(rows[0].values()))
+        return self.target().scalar(query)
 
     def queue_depths(self) -> dict[str, int]:
-        """Ready plus unacknowledged messages of every queue in the application vhost."""
-        output = self.compose.run(
-            "exec", "-T", "rabbitmq", "rabbitmqctl", "-q", "list_queues", "-p", AMQP_VHOST,
-            "name", "messages", "--no-table-headers",
-        ).stdout  # fmt: skip
-        return parse_queue_depths(output)
+        return self.target().queue_depths()
 
     def resources(self) -> Resources:
         return project_resources(self.project)
@@ -487,6 +503,19 @@ def remove_images(project: str) -> None:
 # --- waiting ------------------------------------------------------------------------------------
 
 
+# Errors of a probe that only mean "not yet": a service restarting, a connection refused, a
+# docker command racing a container start. Anything else (a bad query, a failed assertion) fails
+# at once.
+TRANSIENT: Final[tuple[type[BaseException], ...]] = (
+    httpx.TransportError,
+    CommandFailed,
+    OSError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.CannotConnectNowError,
+    asyncpg.InterfaceError,
+)
+
+
 def wait_for[T](
     probe: Callable[[], T | None],
     *,
@@ -494,20 +523,35 @@ def wait_for[T](
     interval: float = 1.0,
     what: str,
     detail: Callable[[], str] | None = None,
+    transient: tuple[type[BaseException], ...] = TRANSIENT,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> T:
     """Call ``probe`` until it returns something other than ``None``; fail after ``timeout``.
 
-    The failure names ``what`` was awaited and, if given, the current ``detail``.
+    A ``transient`` error counts as "not yet". The failure names ``what`` was awaited, the last
+    transient error (its type only) and, if given, the current ``detail``.
     """
     deadline = clock() + timeout
+    last_error = ""
     while True:
-        result = probe()
+        try:
+            result = probe()
+        except transient as exc:
+            result, last_error = None, type(exc).__name__
+        else:
+            last_error = ""
         if result is not None:
             return result
         remaining = deadline - clock()
         if remaining <= 0:
-            suffix = f": {detail()}" if detail is not None else ""
-            raise AssertionError(f"no {what} within {timeout:g} s{suffix}")
+            parts = [f"no {what} within {timeout:g} s"]
+            if last_error:
+                parts.append(f"last error {last_error}")
+            if detail is not None:
+                try:
+                    parts.append(detail())
+                except transient as exc:
+                    parts.append(f"no detail ({type(exc).__name__})")
+            raise AssertionError(": ".join(parts))
         sleep(min(interval, remaining))

@@ -1,4 +1,8 @@
-"""HTTP and database views of one payment for the E2E scenarios (spec §3, §4.1)."""
+"""HTTP and database views of payments for the E2E scenarios (spec §3, §4.1).
+
+Every helper takes :class:`~tests.e2e.target.Endpoints`: the host-side
+:class:`~tests.e2e.stack.Stack` or a :class:`~tests.e2e.target.Target` of the ``qa`` container.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,8 @@ from typing import Any, Final
 import httpx
 from tools import smoke
 
-from tests.e2e.stack import Stack, wait_for
+from tests.e2e.stack import wait_for
+from tests.e2e.target import Endpoints
 
 REQUEST_SECONDS: Final = 10.0  # no request may hang longer (test plan OPS-06, OPS-11)
 CONNECT_SECONDS: Final = 2.0
@@ -41,12 +46,12 @@ def _timeout() -> httpx.Timeout:
 
 
 @contextlib.contextmanager
-def api_client(stack: Stack) -> Iterator[httpx.Client]:
+def api_client(stack: Endpoints) -> Iterator[httpx.Client]:
     """A client of the stack's API with its key; the address is looked up now (it changes
     when containers are recreated)."""
     with httpx.Client(
         base_url=stack.api_url(),
-        headers={"X-API-Key": stack.api_key()},
+        headers={"X-API-Key": stack.api_key().reveal()},
         timeout=_timeout(),
         trust_env=False,
         follow_redirects=False,
@@ -55,7 +60,7 @@ def api_client(stack: Stack) -> Iterator[httpx.Client]:
 
 
 @contextlib.contextmanager
-def mock_client(stack: Stack) -> Iterator[httpx.Client]:
+def mock_client(stack: Endpoints) -> Iterator[httpx.Client]:
     """A client of the mock's read-only routes; the API key is never sent there."""
     with httpx.Client(
         base_url=stack.mock_url(), timeout=_timeout(), trust_env=False, follow_redirects=False
@@ -110,7 +115,7 @@ def uuid_list(ids: Sequence[str]) -> str:
     return ", ".join(f"'{uuid.UUID(value)}'::uuid" for value in ids)
 
 
-def payment_rows(stack: Stack, ids: Sequence[str]) -> list[dict[str, Any]]:
+def payment_rows(stack: Endpoints, ids: Sequence[str]) -> list[dict[str, Any]]:
     """Status, delivery and timing of the payments, latency in seconds (§9.7)."""
     return stack.sql(
         "SELECT id::text AS id, status, webhook_status, event_id::text AS event_id,"  # noqa: S608 - parsed UUIDs only
@@ -120,12 +125,24 @@ def payment_rows(stack: Stack, ids: Sequence[str]) -> list[dict[str, Any]]:
     )
 
 
-def outbox_rows(stack: Stack, ids: Sequence[str]) -> list[dict[str, Any]]:
+def outbox_rows(stack: Endpoints, ids: Sequence[str]) -> list[dict[str, Any]]:
     return stack.sql(
         "SELECT id::text AS id, payment_id::text AS payment_id, kind, attempt,"  # noqa: S608 - parsed UUIDs only
-        " published_at IS NOT NULL AS published, handled_at IS NOT NULL AS handled"
+        " publish_attempts, published_at IS NOT NULL AS published,"
+        " handled_at IS NOT NULL AS handled"
         f" FROM outbox WHERE payment_id IN ({uuid_list(ids)}) ORDER BY created_at, id"
     )
+
+
+def settle_span_seconds(stack: Endpoints, ids: Sequence[str]) -> float:
+    """Database time from the first ``created_at`` to the last ``delivered_at`` (§9.7)."""
+    span = stack.sql(
+        "SELECT extract(epoch FROM max(delivered_at) - min(created_at))::float8 AS span"  # noqa: S608 - parsed UUIDs only
+        f" FROM payments WHERE id IN ({uuid_list(ids)})"
+    )[0]["span"]
+    if span is None:
+        raise AssertionError("no delivered payment to measure")
+    return float(span)
 
 
 def stuck_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -149,7 +166,7 @@ def describe(rows: Sequence[dict[str, Any]]) -> str:
     return ", ".join(f"{name}: {n}" for name, n in sorted(counts.items())) or "no rows"
 
 
-def wait_settled(stack: Stack, ids: Sequence[str], *, timeout: float) -> list[dict[str, Any]]:
+def wait_settled(stack: Endpoints, ids: Sequence[str], *, timeout: float) -> list[dict[str, Any]]:
     """Wait until every payment is final and its delivery settled; return their rows."""
 
     def probe() -> list[dict[str, Any]] | None:
@@ -165,7 +182,7 @@ def wait_settled(stack: Stack, ids: Sequence[str], *, timeout: float) -> list[di
     )
 
 
-def assert_delivered_once(stack: Stack, rows: Sequence[dict[str, Any]]) -> None:
+def assert_delivered_once(stack: Endpoints, rows: Sequence[dict[str, Any]]) -> None:
     """Every payment delivered, nothing stuck in the outbox, one effect per event at the mock."""
     assert [row["webhook_status"] for row in rows] == ["delivered"] * len(rows), describe(rows)
     assert stuck_rows(outbox_rows(stack, [row["id"] for row in rows])) == []

@@ -1,10 +1,14 @@
 """OPS-12: load sanity, a burst of 50 payments (test plan §9.7, spec §10.1).
 
 50 payments are posted at once, with different keys and the webhook mock as receiver. Within
-5 minutes every one must be final (``failed/declined`` is a valid outcome) and delivered, with
-no work row left unhandled in the outbox (quarantine) and an empty DLQ. p50/p95 of
-``created_at`` → ``delivered_at`` go to the E2E summary. Not a load test: it confirms the
-throughput estimate of one sequential consumer.
+5 minutes of database time (first ``created_at`` to last ``delivered_at``) every one must be
+final (``failed/declined`` is a valid outcome) and delivered, with no work row left unhandled in
+the outbox (quarantine), no dead rows and an empty DLQ. p50/p95 of ``created_at`` →
+``delivered_at`` go to the E2E summary. Not a load test: it confirms the throughput estimate of
+one sequential consumer.
+
+Runs in ``qa e2e`` against the running stack (§8.3) and host-side in the managed session; the
+``target`` fixture picks the endpoints, the code path is the same.
 """
 
 from __future__ import annotations
@@ -18,20 +22,22 @@ import httpx
 import pytest
 
 from tests.e2e import client as api
-from tests.e2e import stack as e2e
 from tests.e2e.summary import Summary, latency_stats
+from tests.e2e.target import Target
 
 pytestmark = pytest.mark.e2e
 
 PAYMENTS = 50
 DEADLINE_SECONDS = 300.0
+# Wall-clock patience on top of the database deadline: polling and statistics lag.
+WAIT_SLACK_SECONDS = 30.0
 
 
-async def _burst(base_url: str, key: str, count: int) -> list[httpx.Response]:
+async def _burst(target: Target, count: int) -> list[httpx.Response]:
     """POST ``count`` payments concurrently, one connection each."""
     async with httpx.AsyncClient(
-        base_url=base_url,
-        headers={"X-API-Key": key},
+        base_url=target.api_url(),
+        headers={"X-API-Key": target.api_key().reveal()},
         timeout=httpx.Timeout(api.REQUEST_SECONDS, connect=api.CONNECT_SECONDS),
         limits=httpx.Limits(max_connections=count),
         trust_env=False,
@@ -54,10 +60,10 @@ def _record(summary: Summary, values: dict[str, Any]) -> None:
 
 @pytest.mark.case("OPS-12")
 def test_burst_of_50_payments_is_final_and_delivered_within_5_minutes(
-    worker: e2e.Stack, summary: Summary
+    target: Target, summary: Summary
 ) -> None:
     started = time.monotonic()
-    responses = asyncio.run(_burst(worker.api_url(), worker.api_key(), PAYMENTS))
+    responses = asyncio.run(_burst(target, PAYMENTS))
     burst_seconds = time.monotonic() - started
     for response in responses:
         api.check_headers(response)
@@ -66,14 +72,13 @@ def test_burst_of_50_payments_is_final_and_delivered_within_5_minutes(
     assert len(set(ids)) == PAYMENTS
 
     try:
-        rows = api.wait_settled(worker, ids, timeout=DEADLINE_SECONDS - burst_seconds)
+        rows = api.wait_settled(target, ids, timeout=DEADLINE_SECONDS + WAIT_SLACK_SECONDS)
     except AssertionError:
-        rows = api.payment_rows(worker, ids)
-        _record(summary, {"settled": False, "states": api.describe(rows)})
+        _record(summary, {"settled": False, "states": api.describe(api.payment_rows(target, ids))})
         raise
-    settled_seconds = time.monotonic() - started
-    outbox = api.outbox_rows(worker, ids)
-    depths = worker.queue_depths()
+    span = api.settle_span_seconds(target, ids)
+    outbox = api.outbox_rows(target, ids)
+    depths = target.queue_depths()
     outcomes = Counter(row["status"] for row in rows)
     delivered = [row for row in rows if row["webhook_status"] == "delivered"]
     _record(
@@ -81,7 +86,7 @@ def test_burst_of_50_payments_is_final_and_delivered_within_5_minutes(
         {
             "settled": True,
             "burst_seconds": round(burst_seconds, 2),
-            "settled_seconds": round(settled_seconds, 1),
+            "created_to_last_delivery_seconds": round(span, 1),
             "deadline_seconds": DEADLINE_SECONDS,
             "outcomes": dict(sorted(outcomes.items())),
             "delivered": len(delivered),
@@ -94,8 +99,8 @@ def test_burst_of_50_payments_is_final_and_delivered_within_5_minutes(
         },
     )
 
-    assert settled_seconds <= DEADLINE_SECONDS
+    assert span <= DEADLINE_SECONDS
     assert set(outcomes) <= api.FINAL_STATUSES
     assert [row for row in outbox if row["kind"].endswith(".dead")] == []
     assert depths.get("payments.dlq") == 0
-    api.assert_delivered_once(worker, rows)  # all delivered, no quarantine, one effect each
+    api.assert_delivered_once(target, rows)  # all delivered, no quarantine, one effect each

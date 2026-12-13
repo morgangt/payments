@@ -224,6 +224,9 @@ services:
 
   # Linters, type checks and every test suite; integration tests use the test accounts.
   # Reports go to ./artifacts (the current run's directory, cleaned before `qa check`).
+  # `qa e2e` reaches the running stack by service name over `data` (api, postgres, the RabbitMQ
+  # management API) and `delivery` (webhook-mock); E2E_API_URL switches tests/e2e to that mode,
+  # in which the scenarios that drive Docker are deselected (they run host-side, spec §8.4).
   qa:
     <<: *hardening
     build:
@@ -232,6 +235,7 @@ services:
     image: payments-qa:qa
     environment:
       APP_ENV: test
+      E2E_API_URL: http://api:8000
     secrets:
       - api_key
       - webhook_key

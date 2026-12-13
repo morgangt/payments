@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from hypothesis import given
@@ -22,6 +23,7 @@ from hypothesis import strategies as st
 from tests.e2e import client as api
 from tests.e2e import stack as e2e
 from tests.e2e.summary import FILE_NAME, Summary, latency_stats, percentile, summary_path
+from tests.e2e.target import Secret, Target, parse_queues, read_secret, secret_from_text
 
 pytestmark = pytest.mark.unit
 
@@ -209,10 +211,123 @@ def test_network_address_requires_an_attached_container(networks: dict[str, Any]
         e2e.network_address(networks, "e2e-0123abcd_ingress")
 
 
-def test_parse_queue_depths() -> None:
-    output = "payments.new\t3\npayments.dlq\t0\n\n"
-    assert e2e.parse_queue_depths(output) == {"payments.new": 3, "payments.dlq": 0}
-    assert e2e.parse_queue_depths("") == {}
+def test_parse_queues_of_the_management_api() -> None:
+    payload = [
+        {"name": "payments.new", "messages": 3},
+        {"name": "payments.dlq", "messages": 0},
+        {"name": "payments.fresh"},  # no statistics yet
+        {"name": "payments.null", "messages": None},
+    ]
+    assert parse_queues(payload) == {
+        "payments.new": 3,
+        "payments.dlq": 0,
+        "payments.fresh": 0,
+        "payments.null": 0,
+    }
+    assert parse_queues([]) == {}
+
+
+def test_parse_queues_refuses_anything_but_a_list() -> None:
+    with pytest.raises(ValueError, match="list of queues"):
+        parse_queues({"error": "not_authorised"})
+
+
+def test_parse_process() -> None:
+    output = "abc123 2 2026-12-13T10:00:00.123Z 4242\n"
+    assert e2e.parse_process(output) == e2e.ProcessInfo(
+        "abc123", 2, "2026-12-13T10:00:00.123Z", 4242
+    )
+
+
+# --- secrets and the network target ---------------------------------------------------------------
+
+KEY = "0123456789abcdef" * 4
+OTHER = "fedcba9876543210" * 4
+
+
+def test_secret_never_shows_its_value() -> None:
+    secret = Secret(KEY)
+    for text in (repr(secret), str(secret), f"{secret}", repr([secret]), repr({"k": secret})):
+        assert KEY not in text
+        assert "redacted" in text
+    assert secret.reveal() == KEY
+    assert secret == Secret(KEY)
+    assert secret != Secret(OTHER)
+    assert secret != KEY
+    assert len({secret, Secret(KEY)}) == 1
+
+
+@pytest.mark.parametrize("value", ["", KEY[:-1], KEY + "0", KEY.upper(), KEY[:-1] + "g"])
+def test_secret_must_be_64_hex_characters(value: str) -> None:
+    with pytest.raises(ValueError, match="64 lowercase hex") as caught:
+        Secret(value)
+    assert value not in str(caught.value) or not value
+
+
+def test_secret_from_text_strips_trailing_whitespace_only() -> None:
+    assert secret_from_text(KEY + "\n").reveal() == KEY
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        secret_from_text(" " + KEY)
+
+
+def _secrets_dir(tmp_path: Path) -> Path:
+    for name, value in (("api_key", KEY), ("db_test_password", OTHER), ("amqp_test_password", KEY)):
+        (tmp_path / name).write_text(value + "\n", encoding="ascii")
+    return tmp_path
+
+
+def test_target_from_env_is_off_without_the_api_url(tmp_path: Path) -> None:
+    assert Target.from_env({}, secrets_dir=tmp_path) is None
+    assert Target.from_env({"E2E_API_URL": ""}, secrets_dir=tmp_path) is None
+
+
+def test_target_from_env_defaults_to_the_compose_service_names(tmp_path: Path) -> None:
+    env = {"E2E_API_URL": "http://api:8000/"}
+    target = Target.from_env(env, secrets_dir=_secrets_dir(tmp_path))
+    assert target == Target(
+        api="http://api:8000",
+        mock="http://webhook-mock:8080",
+        db_host="postgres",
+        db_port=5432,
+        amqp_api="http://rabbitmq:15672",
+        key=Secret(KEY),
+        db_password=Secret(OTHER),
+        amqp_password=Secret(KEY),
+    )
+    assert (target.api_url(), target.mock_url(), target.api_key()) == (
+        "http://api:8000",
+        "http://webhook-mock:8080",
+        Secret(KEY),
+    )
+    assert KEY not in repr(target)
+    assert OTHER not in repr(target)
+
+
+def test_target_from_env_takes_every_override(tmp_path: Path) -> None:
+    env = {
+        "E2E_API_URL": "http://10.0.0.2:8000",
+        "E2E_MOCK_URL": "http://10.0.0.3:8080/",
+        "E2E_DB_HOST": "10.0.0.4",
+        "E2E_DB_PORT": "6432",
+        "E2E_AMQP_API_URL": "http://10.0.0.5:15672",
+        "E2E_SECRETS_DIR": str(_secrets_dir(tmp_path)),
+    }
+    target = Target.from_env(env)
+    assert target is not None
+    assert (target.mock, target.db_host, target.db_port, target.amqp_api) == (
+        "http://10.0.0.3:8080",
+        "10.0.0.4",
+        6432,
+        "http://10.0.0.5:15672",
+    )
+
+
+def test_target_from_env_needs_readable_secrets(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        Target.from_env({"E2E_API_URL": "http://api:8000"}, secrets_dir=tmp_path)
+    (tmp_path / "api_key").write_text("x" * 2000, encoding="ascii")
+    with pytest.raises(ValueError, match="too large"):
+        read_secret(tmp_path / "api_key")
 
 
 def test_parse_bootstrap_takes_the_summary_line() -> None:
@@ -313,6 +428,69 @@ def test_wait_for_fails_at_the_deadline_with_the_detail() -> None:
     assert clock.sleeps == [2, 2, 1]  # never sleeps past the deadline
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ReadTimeout("slow"),
+        e2e.CommandFailed("docker compose exec: exit code 1"),
+        ConnectionRefusedError(),
+        TimeoutError(),
+    ],
+)
+def test_wait_for_treats_transient_errors_as_not_yet(error: Exception) -> None:
+    clock = _Clock()
+    attempts: list[int] = []
+
+    def probe() -> str | None:
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise error
+        return "up"
+
+    result = e2e.wait_for(probe, timeout=10, what="x", clock=clock, sleep=clock.sleep)
+    assert result == "up"
+
+
+def _raiser(error: Exception) -> Callable[[], str | None]:
+    def probe() -> str | None:
+        raise error
+
+    return probe
+
+
+def test_wait_for_names_the_last_transient_error_at_the_deadline() -> None:
+    clock = _Clock()
+    with pytest.raises(AssertionError, match=r"no ready API within 3 s: last error ConnectError"):
+        e2e.wait_for(
+            _raiser(httpx.ConnectError("refused")),
+            timeout=3,
+            what="ready API",
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+
+def test_wait_for_survives_a_failing_detail() -> None:
+    clock = _Clock()
+
+    def detail() -> str:
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(AssertionError, match=r"no x within 1 s: no detail \(ConnectError\)"):
+        e2e.wait_for(
+            lambda: None, timeout=1, what="x", detail=detail, clock=clock, sleep=clock.sleep
+        )
+
+
+@pytest.mark.parametrize("error", [KeyError("status"), ZeroDivisionError(), AssertionError("x")])
+def test_wait_for_fails_at_once_on_other_errors(error: Exception) -> None:
+    clock = _Clock()
+    with pytest.raises(type(error)):
+        e2e.wait_for(_raiser(error), timeout=10, what="x", clock=clock, sleep=clock.sleep)
+    assert clock.sleeps == []
+
+
 # --- the overlay only renames images --------------------------------------------------------------
 
 
@@ -336,6 +514,25 @@ def test_overlay_only_retags_the_images_of_the_test_stack() -> None:
     pinned = {"postgres", "rabbitmq"}
     assert set(overlay["services"]) == built - pinned
     assert e2e.runtime_image("e2e-0123abcd") == "payments-runtime:e2e-0123abcd"
+
+
+def test_demo_overlay_only_moves_the_local_secrets() -> None:
+    overlay = _load("tests/e2e/compose.e2e-demo.yaml")
+    local = _load(e2e.LOCAL_FILE)
+    assert set(overlay) == {"secrets"}
+    assert set(overlay["secrets"]) == set(local["secrets"])
+    for name, secret in overlay["secrets"].items():
+        assert secret == {
+            "file": f"${{E2E_SECRETS_DIR:?set by tests/e2e/test_project_cleanup.py}}/{name}"
+        }
+
+
+def test_qa_service_points_the_suite_at_the_api() -> None:
+    qa = _load(e2e.TEST_FILE)["services"]["qa"]
+    assert qa["environment"]["E2E_API_URL"] == "http://api:8000"
+    # by service name over `data`, plus the mock over `delivery`, with the test accounts
+    assert set(qa["networks"]) == {"data", "delivery"}
+    assert {"api_key", "db_test_password", "amqp_test_password"} <= set(qa["secrets"])
 
 
 def test_services_named_by_the_harness_exist() -> None:
