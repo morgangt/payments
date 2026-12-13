@@ -12,6 +12,7 @@ from typing import cast
 
 import pytest
 
+from payments.tools.qa import LEVEL_MARKERS
 from tests.plugins import levels
 from tests.plugins.levels import BASE_LEVELS, level_problem
 
@@ -21,6 +22,14 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize("level", sorted(BASE_LEVELS))
 def test_one_base_level_is_enough(level: str) -> None:
     assert level_problem([level, "case", "parametrize", "timeout"]) is None
+
+
+def test_base_levels_are_the_suites_of_qa() -> None:
+    """``mutation`` is a level of its own: only ``qa mutation`` runs the named mutants."""
+    assert {"unit", "property", "contract", "integration", "e2e", "mutation"} == BASE_LEVELS
+    assert set(LEVEL_MARKERS) >= BASE_LEVELS
+    assert level_problem(["mutation", "case"]) is None
+    assert level_problem(["mutation", "unit"]) == "several level markers: mutation, unit"
 
 
 @pytest.mark.parametrize("refinement", ["concurrency", "fault"])
