@@ -1,0 +1,797 @@
+from __future__ import annotations
+
+import json
+import runpy
+import sys
+import tomllib
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from payments.tools.coverage_gate import (
+    CRITICAL,
+    MODULE,
+    MODULE_MIN_STATEMENTS,
+    PACKAGE,
+    Counts,
+    GateConfig,
+    GateError,
+    GateResult,
+    evaluate,
+    load_config,
+    load_coverage,
+    main,
+    meets,
+    parse_config,
+    parse_coverage,
+    render_table,
+    to_json,
+)
+
+pytestmark = pytest.mark.unit
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MONEY = "src/payments/domain/money.py"
+SIGNING = "src/payments/adapters/signing.py"
+PENDING = "src/payments/worker/publisher.py"
+OTHER = "src/payments/api/routes.py"
+APP = "src/payments/api/app.py"
+CONFIG = GateConfig(
+    package="src/payments",
+    critical=(MONEY, SIGNING),
+    pending_critical=(PENDING,),
+    required_cases=("QA-03", "QA-04"),
+)
+CASES = {"QA-03": 2, "QA-04": 1}
+
+
+def _full(statements: int = 50, branches: int = 20) -> Counts:
+    return Counts(statements, statements, branches, branches)
+
+
+def _touch(root: Path, *paths: str) -> None:
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("", encoding="utf-8")
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    _touch(tmp_path, MONEY, SIGNING)
+    return tmp_path
+
+
+def _files(overrides: dict[str, Counts] | None = None) -> dict[str, Counts]:
+    """Critical files at 100% plus a big package file, so the package total is 100%."""
+    files = {MONEY: _full(), SIGNING: _full(), OTHER: _full(1000, 400)}
+    files.update(overrides or {})
+    return files
+
+
+def _evaluate(
+    root: Path,
+    files: dict[str, Counts],
+    tier: str = "P1",
+    *,
+    config: GateConfig = CONFIG,
+    cases: dict[str, int] | None = None,
+    strict: bool = False,
+) -> GateResult:
+    return evaluate(config, files, tier, root, CASES if cases is None else cases, strict=strict)
+
+
+def _statuses(result: GateResult, scope: str, target: str) -> dict[str, str]:
+    return {
+        check.metric: check.status
+        for check in result.checks
+        if check.scope == scope and check.target == target
+    }
+
+
+# --- exact comparison ---------------------------------------------------------------------
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize(
+    ("covered", "total", "threshold", "expected"),
+    [
+        (100, 100, Fraction(100), True),
+        (99, 100, Fraction(100), False),
+        (9999, 10000, Fraction(100), False),  # 99.99% prints as 100% when rounded
+        (999_999_999, 10**9, Fraction(100), False),
+        (98, 100, Fraction(98), True),
+        (9799, 10000, Fraction(98), False),  # 97.99%
+        (979_999, 10**6, Fraction(98), False),  # 97.9999%
+        (49, 50, Fraction(98), True),
+        (48, 50, Fraction(98), False),
+        (19, 20, Fraction(95), True),
+        (1899, 2000, Fraction(95), False),
+        (9, 10, Fraction(90), True),
+        (8999, 10000, Fraction(90), False),
+        (17, 20, Fraction(85), True),
+        (8499, 10000, Fraction(85), False),
+        (197, 200, Fraction(985, 10), True),  # a threshold with a denominator
+        (196, 200, Fraction(985, 10), False),
+        (1, 3, Fraction(100, 3), True),  # 33.333...% exactly
+        (0, 1, Fraction(0), True),
+        (0, 1, Fraction(1, 10**12), False),
+    ],
+)
+def test_meets_compares_without_rounding(
+    covered: int, total: int, threshold: Fraction, expected: bool
+) -> None:
+    assert meets(covered, total, threshold) is expected
+
+
+@pytest.mark.case("QA-03")
+def test_meets_does_not_suffer_from_float_precision() -> None:
+    total = 10**18
+    covered = total - 1
+    assert covered / total * 100 >= 100  # the float comparison is fooled
+    assert meets(covered, total, Fraction(100)) is False
+    assert meets(total, total, Fraction(100)) is True
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize("threshold", [Fraction(0), Fraction(85), Fraction(100)])
+def test_meets_zero_denominator_is_not_applicable(threshold: Fraction) -> None:
+    assert meets(0, 0, threshold) is None
+
+
+@pytest.mark.case("QA-03")
+@given(
+    st.integers(min_value=1, max_value=10**30).flatmap(
+        lambda total: st.tuples(st.integers(min_value=0, max_value=total), st.just(total))
+    ),
+    st.fractions(min_value=0, max_value=100),
+)
+def test_meets_matches_exact_rational(sample: tuple[int, int], threshold: Fraction) -> None:
+    covered, total = sample
+    assert meets(covered, total, threshold) is (Fraction(covered, total) * 100 >= threshold)
+
+
+def test_thresholds_follow_the_test_plan() -> None:
+    assert (CRITICAL.lines, CRITICAL.branches) == (Fraction(100), Fraction(100))
+    assert (PACKAGE.lines, PACKAGE.branches) == (Fraction(98), Fraction(95))
+    assert (MODULE.lines, MODULE.branches) == (Fraction(90), Fraction(85))
+    assert MODULE_MIN_STATEMENTS == 20
+
+
+# --- configuration ------------------------------------------------------------------------
+
+
+def test_repository_config_is_valid_and_critical_files_exist() -> None:
+    config = load_config(REPO_ROOT / "coverage-gate.toml")
+    assert config.package == "src/payments"
+    assert len(config.critical) >= 8
+    for path in config.critical:
+        assert (REPO_ROOT / path).is_file(), path
+    matrix = json.loads((REPO_ROOT / "tests" / "matrix.json").read_text(encoding="utf-8"))
+    known = {row["id"] for row in matrix["cases"]}
+    assert set(config.required_cases) <= known
+    assert {"QA-03", "QA-04"} <= set(config.required_cases)
+
+
+def test_parse_config_defaults() -> None:
+    config = parse_config({"package": "src/payments", "critical": [MONEY]})
+    assert config == GateConfig("src/payments", (MONEY,), (), ())
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ({"package": "src/payments", "critical": [MONEY], "critcal": []}, "unknown keys critcal"),
+        ({"critical": [MONEY]}, "'package'"),
+        ({"package": 1, "critical": [MONEY]}, "'package'"),
+        ({"package": "", "critical": [MONEY]}, "'package'"),
+        ({"package": ".", "critical": [MONEY]}, "'package'"),
+        ({"package": "/src/payments", "critical": [MONEY]}, "'package'"),
+        ({"package": "src/../payments", "critical": [MONEY]}, "'package'"),
+        ({"package": "src/payments/", "critical": [MONEY]}, "'package'"),
+        ({"package": "src\\payments", "critical": [MONEY]}, "'package'"),
+        ({"package": "src/payments"}, "at least one module"),
+        ({"package": "src/payments", "critical": []}, "at least one module"),
+        ({"package": "src/payments", "critical": MONEY}, "list of non-empty strings"),
+        ({"package": "src/payments", "critical": [MONEY, 1]}, "list of non-empty strings"),
+        ({"package": "src/payments", "critical": [""]}, "list of non-empty strings"),
+        ({"package": "src/payments", "critical": [MONEY, MONEY]}, "duplicates"),
+        ({"package": "src/payments", "critical": ["/" + MONEY]}, "not a .py path"),
+        ({"package": "src/payments", "critical": ["src/payments/../x.py"]}, "not a .py path"),
+        ({"package": "src/payments", "critical": ["src/payments//money.py"]}, "not a .py"),
+        ({"package": "src/payments", "critical": ["src/payments\\money.py"]}, "not a .py path"),
+        ({"package": "src/payments", "critical": ["src/payments/domain"]}, "not a .py path"),
+        ({"package": "src/payments", "critical": ["tools/smoke.py"]}, "not a .py path"),
+        ({"package": "src/payments", "critical": ["src/paymentsx/a.py"]}, "not a .py path"),
+        (
+            {"package": "src/payments", "critical": [MONEY], "pending_critical": ["x.py"]},
+            "pending_critical",
+        ),
+        (
+            {"package": "src/payments", "critical": [MONEY], "pending_critical": [MONEY]},
+            "both critical and pending",
+        ),
+        (
+            {"package": "src/payments", "critical": [MONEY], "required_cases": "QA-03"},
+            "'required_cases'",
+        ),
+        (
+            {"package": "src/payments", "critical": [MONEY], "required_cases": ["QA-03", ""]},
+            "'required_cases'",
+        ),
+    ],
+)
+def test_parse_config_rejects_invalid(data: dict[str, Any], message: str) -> None:
+    with pytest.raises(GateError, match=message):
+        parse_config(data)
+
+
+def test_load_config_reads_toml(tmp_path: Path) -> None:
+    path = tmp_path / "gate.toml"
+    path.write_text(
+        'package = "src/payments"\ncritical = ["src/payments/domain/money.py"]\n'
+        'pending_critical = ["src/payments/worker/publisher.py"]\nrequired_cases = ["QA-03"]\n',
+        encoding="utf-8",
+    )
+    assert load_config(path) == GateConfig("src/payments", (MONEY,), (PENDING,), ("QA-03",))
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize("content", [None, "package = ", "package = 'a'\npackage = 'b'\n"])
+def test_load_config_rejects_unreadable(tmp_path: Path, content: str | None) -> None:
+    path = tmp_path / "gate.toml"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    with pytest.raises(GateError, match="cannot read config"):
+        load_config(path)
+
+
+# --- coverage.json parsing ----------------------------------------------------------------
+
+
+def _summary(counts: Counts) -> dict[str, Any]:
+    return {
+        "covered_lines": counts.covered_lines,
+        "num_statements": counts.num_statements,
+        "percent_covered": 99.99,
+        "missing_lines": counts.num_statements - counts.covered_lines,
+        "excluded_lines": 0,
+        "num_branches": counts.num_branches,
+        "num_partial_branches": 0,
+        "covered_branches": counts.covered_branches,
+        "missing_branches": counts.num_branches - counts.covered_branches,
+    }
+
+
+def _report(files: dict[str, Counts], *, branch: bool = True) -> dict[str, Any]:
+    return {
+        "meta": {"format": 3, "version": "7.18.0", "branch_coverage": branch},
+        "files": {name: {"summary": _summary(counts)} for name, counts in files.items()},
+        "totals": {},
+    }
+
+
+def test_parse_coverage_reads_counters(tmp_path: Path) -> None:
+    counts = Counts(10, 9, 4, 3)
+    assert parse_coverage(_report({MONEY: counts}), tmp_path) == {MONEY: counts}
+
+
+def test_parse_coverage_normalizes_paths(tmp_path: Path) -> None:
+    report = _report(
+        {
+            str(tmp_path.resolve() / MONEY): _full(),
+            "./" + SIGNING: _full(),
+            "/elsewhere/src/payments/x.py": _full(),
+        }
+    )
+    assert sorted(parse_coverage(report, tmp_path)) == sorted(
+        [MONEY, SIGNING, "/elsewhere/src/payments/x.py"]
+    )
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ([], "with 'files'"),
+        ({"meta": {"branch_coverage": True}}, "with 'files'"),
+        ({"meta": {"branch_coverage": True}, "files": []}, "with 'files'"),
+        ({"files": {}}, "branch data is missing"),
+        ({"meta": [], "files": {}}, "branch data is missing"),
+        ({"meta": {}, "files": {}}, "branch data is missing"),
+        ({"meta": {"branch_coverage": False}, "files": {}}, "branch data is missing"),
+        ({"meta": {"branch_coverage": 1}, "files": {}}, "branch data is missing"),
+        ({"meta": {"branch_coverage": True}, "files": {}}, "report is empty"),
+        ({"meta": {"branch_coverage": True}, "files": {MONEY: []}}, "no summary"),
+        ({"meta": {"branch_coverage": True}, "files": {MONEY: {}}}, "no summary"),
+        ({"meta": {"branch_coverage": True}, "files": {MONEY: {"summary": 1}}}, "no summary"),
+    ],
+)
+def test_parse_coverage_rejects_incomplete_report(data: object, message: str) -> None:
+    with pytest.raises(GateError, match=message):
+        parse_coverage(data, Path())
+
+
+@pytest.mark.case("QA-04")
+def test_report_without_branches_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(GateError, match="branch data is missing"):
+        parse_coverage(_report({MONEY: _full()}, branch=False), tmp_path)
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize("key", ["num_branches", "covered_branches"])
+def test_file_without_branch_counters_is_rejected(tmp_path: Path, key: str) -> None:
+    report = _report({MONEY: _full()})
+    del report["files"][MONEY]["summary"][key]
+    with pytest.raises(GateError, match="no branch data"):
+        parse_coverage(report, tmp_path)
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize(
+    "key", ["num_statements", "covered_lines", "num_branches", "covered_branches"]
+)
+@pytest.mark.parametrize("value", [None, -1, 1.0, "1", True])
+def test_invalid_counters_are_rejected(tmp_path: Path, key: str, value: object) -> None:
+    report = _report({MONEY: _full()})
+    if value is None:
+        report["files"][MONEY]["summary"].pop(key)
+    else:
+        report["files"][MONEY]["summary"][key] = value
+    with pytest.raises(GateError, match=r"no branch data|invalid"):
+        parse_coverage(report, tmp_path)
+
+
+@pytest.mark.case("QA-04")
+@pytest.mark.parametrize("counts", [Counts(10, 11, 4, 4), Counts(10, 10, 4, 5)])
+def test_covered_above_total_is_rejected(tmp_path: Path, counts: Counts) -> None:
+    with pytest.raises(GateError, match="covers more than it has"):
+        parse_coverage(_report({MONEY: counts}), tmp_path)
+
+
+@pytest.mark.case("QA-04")
+def test_same_file_twice_is_rejected(tmp_path: Path) -> None:
+    report = _report({MONEY: _full(), "./" + MONEY: _full()})
+    with pytest.raises(GateError, match="appears twice"):
+        parse_coverage(report, tmp_path)
+
+
+@pytest.mark.parametrize("payload", [b"{", b"\xff", b"[1, 2"])
+def test_load_coverage_rejects_broken_json(tmp_path: Path, payload: bytes) -> None:
+    path = tmp_path / "coverage.json"
+    path.write_bytes(payload)
+    with pytest.raises(GateError, match="cannot read JSON"):
+        load_coverage(path, tmp_path)
+
+
+def test_load_coverage_requires_file(tmp_path: Path) -> None:
+    with pytest.raises(GateError, match="cannot read JSON"):
+        load_coverage(tmp_path / "coverage.json", tmp_path)
+
+
+# --- critical set (P0) --------------------------------------------------------------------
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize("tier", ["P0", "P1", "P2"])
+def test_complete_coverage_passes(root: Path, tier: str) -> None:
+    result = _evaluate(root, _files(), tier)
+    assert result.passed, result.problems
+    assert result.problems == []
+    assert result.pending == [PENDING]
+    assert result.required_cases == CASES
+    assert _statuses(result, "critical", MONEY) == {"lines": "pass", "branches": "pass"}
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize(
+    ("counts", "failed"),
+    [
+        (Counts(50, 49, 20, 20), {"lines": "fail", "branches": "pass"}),
+        (Counts(50, 50, 20, 19), {"lines": "pass", "branches": "fail"}),
+        (Counts(10000, 9999, 20, 20), {"lines": "fail", "branches": "pass"}),
+        (Counts(50, 50, 10000, 9999), {"lines": "pass", "branches": "fail"}),
+    ],
+)
+@pytest.mark.parametrize("tier", ["P0", "P1"])
+def test_one_uncovered_element_in_critical_module_fails(
+    root: Path, counts: Counts, failed: dict[str, str], tier: str
+) -> None:
+    result = _evaluate(root, _files({MONEY: counts}), tier)
+    assert _statuses(result, "critical", MONEY) == failed
+    assert not result.passed
+
+
+@pytest.mark.case("QA-03")
+def test_critical_module_without_branches_is_not_applicable(root: Path) -> None:
+    result = _evaluate(root, _files({MONEY: Counts(12, 12, 0, 0)}), "P0")
+    assert _statuses(result, "critical", MONEY) == {"lines": "pass", "branches": "n/a"}
+    assert result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_critical_module_without_statements_is_a_problem(root: Path) -> None:
+    result = _evaluate(root, _files({MONEY: Counts(0, 0, 0, 0)}), "P0")
+    assert result.problems == [f"critical module has no statements: {MONEY}"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_missing_critical_file_fails(tmp_path: Path) -> None:
+    _touch(tmp_path, SIGNING)
+    result = _evaluate(tmp_path, _files(), "P0")
+    assert result.problems == [f"critical module is missing: {MONEY}"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_critical_file_absent_from_report_fails(root: Path) -> None:
+    files = _files()
+    del files[SIGNING]
+    result = _evaluate(root, files, "P0")
+    assert result.problems == [f"critical module is not in the coverage report: {SIGNING}"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_pending_module_only_fails_in_strict_mode(root: Path) -> None:
+    assert _evaluate(root, _files(), "P0").passed
+    strict = _evaluate(root, _files(), "P0", strict=True)
+    assert strict.pending == [PENDING]
+    assert strict.problems == [f"pending critical module is not implemented: {PENDING}"]
+    assert not strict.passed
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize("strict", [False, True])
+def test_implemented_pending_module_is_held_to_critical_thresholds(
+    root: Path, strict: bool
+) -> None:
+    _touch(root, PENDING)
+    files = _files({PENDING: _full(30, 10)})
+    result = _evaluate(root, files, "P0", strict=strict)
+    assert result.pending == []
+    assert result.passed
+    assert _statuses(result, "critical", PENDING) == {"lines": "pass", "branches": "pass"}
+
+    almost = _evaluate(root, _files({PENDING: Counts(30, 29, 10, 10)}))
+    assert _statuses(almost, "critical", PENDING) == {"lines": "fail", "branches": "pass"}
+    assert _statuses(almost, "module", PENDING) == {}
+    assert not almost.passed
+
+    del files[PENDING]
+    unmeasured = _evaluate(root, files, "P0")
+    assert unmeasured.problems == [f"critical module is not in the coverage report: {PENDING}"]
+
+
+@pytest.mark.case("QA-04")
+def test_report_without_package_files_fails(root: Path) -> None:
+    result = _evaluate(root, {"tests/unit/test_money.py": _full()}, "P1")
+    assert result.problems[0] == "no measured files under src/payments"
+    assert all(check.scope != "package" for check in result.checks)
+    assert not result.passed
+
+
+def test_files_outside_package_are_ignored(root: Path) -> None:
+    files = _files({"tests/unit/test_x.py": Counts(100, 0, 50, 0)})
+    files["/usr/lib/python3.14/json/__init__.py"] = Counts(100, 0, 50, 0)
+    result = _evaluate(root, files, "P1")
+    assert result.passed
+    assert {check.target for check in result.checks} == {MONEY, SIGNING, OTHER, "src/payments"}
+
+
+# --- whole package and other modules (P1) -------------------------------------------------
+
+
+def _package_files(lines: tuple[int, int], branches: tuple[int, int]) -> dict[str, Counts]:
+    """Two 100% critical modules (50 statements / 20 branches each) and small leftovers."""
+    files = _files()
+    del files[OTHER]
+    rest_statements = lines[1] - 100
+    rest_branches = branches[1] - 40
+    files["src/payments/settings.py"] = Counts(
+        rest_statements, lines[0] - 100, rest_branches, branches[0] - 40
+    )
+    return files
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize(
+    ("lines", "branches", "expected"),
+    [
+        ((9800, 10000), (9500, 10000), {"lines": "pass", "branches": "pass"}),
+        ((9799, 10000), (9500, 10000), {"lines": "fail", "branches": "pass"}),
+        ((9800, 10000), (9499, 10000), {"lines": "pass", "branches": "fail"}),
+        ((979_999, 10**6), (9500, 10000), {"lines": "fail", "branches": "pass"}),
+        ((9800, 10000), (949_999, 10**6), {"lines": "pass", "branches": "fail"}),
+    ],
+)
+def test_package_thresholds_on_and_below_boundary(
+    root: Path, lines: tuple[int, int], branches: tuple[int, int], expected: dict[str, str]
+) -> None:
+    files = _package_files(lines, branches)
+    result = _evaluate(root, files, "P1")
+    assert _statuses(result, "package", "src/payments") == expected
+    assert result.passed is (expected == {"lines": "pass", "branches": "pass"})
+    assert _statuses(_evaluate(root, files, "P0"), "package", "src/payments") == {}
+
+
+@pytest.mark.case("QA-03")
+def test_package_totals_are_summed_exactly(root: Path) -> None:
+    # The package ratio comes from summed counters, not from per-file percentages.
+    files = _files()
+    del files[OTHER]
+    files["src/payments/a.py"] = Counts(4950, 4900, 0, 0)
+    files["src/payments/b.py"] = Counts(4950, 4799, 9960, 9960)
+    result = _evaluate(root, files, "P1")
+    package = next(c for c in result.checks if c.scope == "package" and c.metric == "lines")
+    assert (package.covered, package.total, package.status) == (9799, 10000, "fail")
+
+
+@pytest.mark.case("QA-03")
+def test_package_without_branches_is_a_problem(root: Path) -> None:
+    files = {MONEY: Counts(50, 50, 0, 0), SIGNING: Counts(50, 50, 0, 0)}
+    result = _evaluate(root, files, "P1")
+    assert result.problems == ["src/payments has no statements or no branches"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-03")
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        (Counts(20, 18, 20, 17), {"lines": "pass", "branches": "pass"}),
+        (Counts(20, 17, 20, 17), {"lines": "fail", "branches": "pass"}),
+        (Counts(20, 18, 20, 16), {"lines": "pass", "branches": "fail"}),
+        (Counts(10000, 8999, 100, 85), {"lines": "fail", "branches": "pass"}),
+        (Counts(100, 90, 10000, 8499), {"lines": "pass", "branches": "fail"}),
+        (Counts(20, 18, 0, 0), {"lines": "pass", "branches": "n/a"}),
+    ],
+)
+def test_module_thresholds_on_and_below_boundary(
+    root: Path, counts: Counts, expected: dict[str, str]
+) -> None:
+    files = _files({APP: counts})
+    result = _evaluate(root, files, "P1")
+    assert _statuses(result, "module", "src/payments/api/app.py") == expected
+    assert result.passed is ("fail" not in expected.values())
+
+
+@pytest.mark.case("QA-03")
+def test_modules_below_twenty_statements_are_not_checked_alone(root: Path) -> None:
+    files = _files({APP: Counts(MODULE_MIN_STATEMENTS - 1, 0, 6, 0)})
+    result = _evaluate(root, files, "P1")
+    assert _statuses(result, "module", "src/payments/api/app.py") == {}
+    package = [c for c in result.checks if c.scope == "package"]
+    assert [c.covered for c in package] == [1100, 440]  # still counted in the total
+    assert [c.total for c in package] == [1119, 446]
+
+
+# --- required test groups -----------------------------------------------------------------
+
+
+@pytest.mark.case("QA-04")
+def test_required_case_without_tests_fails(root: Path) -> None:
+    result = _evaluate(root, _files(), "P0", cases={"QA-03": 1, "QA-04": 0})
+    assert result.problems == ["required case QA-04 has no tests"]
+    assert result.required_cases == {"QA-03": 1, "QA-04": 0}
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_required_case_absent_from_report_fails(root: Path) -> None:
+    result = _evaluate(root, _files(), "P0", cases={"QA-03": 3})
+    assert result.problems == ["required case QA-04 is not in the cases report"]
+    assert not result.passed
+
+
+@pytest.mark.case("QA-04")
+def test_missing_cases_report_fails_when_cases_are_required(root: Path) -> None:
+    result = evaluate(CONFIG, _files(), "P0", root, None)
+    assert result.problems == ["cases report is missing; required tests cannot be checked"]
+    without_required = GateConfig("src/payments", (MONEY, SIGNING))
+    assert evaluate(without_required, _files(), "P0", root, None).passed
+
+
+# --- rendering ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("covered", "total", "text"),
+    [
+        (9999, 10000, "99.99%"),
+        (99999, 100000, "99.99%"),
+        (2, 3, "66.66%"),
+        (1, 1, "100.00%"),
+        (0, 7, "0.00%"),
+        (0, 0, "-"),
+    ],
+)
+def test_percent_is_rounded_down(root: Path, covered: int, total: int, text: str) -> None:
+    files = _files({APP: Counts(20, 20, total, covered)})
+    table = render_table(_evaluate(root, files, "P1"))
+    rows = [line.split() for line in table.splitlines() if line.endswith(APP)]
+    assert rows[0][:4] == ["module", "lines", "20/20", "100.00%"]
+    assert rows[1][:4] == ["module", "branches", f"{covered}/{total}", text]
+
+
+def test_render_table_lists_checks_problems_and_verdict(root: Path) -> None:
+    result = _evaluate(root, _files({MONEY: Counts(50, 49, 0, 0)}), "P1")
+    result.problems.append("example problem")
+    lines = render_table(result).splitlines()
+    assert lines[0].split() == [
+        "scope",
+        "metric",
+        "covered/total",
+        "percent",
+        "required",
+        "result",
+        "target",
+    ]
+    assert lines[1].split() == ["critical", "lines", "49/50", "98.00%", ">=100%", "FAIL", MONEY]
+    assert lines[2].split() == ["critical", "branches", "0/0", "-", ">=100%", "N/A", MONEY]
+    assert f"pending critical module: {PENDING}" in lines
+    assert "problem: example problem" in lines
+    assert lines[-1] == "coverage gate P1: FAILED"
+    assert render_table(_evaluate(root, _files(), "P0")).endswith("coverage gate P0: PASSED")
+
+
+def test_to_json_is_machine_readable(root: Path) -> None:
+    payload = to_json(_evaluate(root, _files(), "P1"))
+    assert json.loads(json.dumps(payload)) == payload
+    assert payload["tier"] == "P1"
+    assert payload["passed"] is True
+    assert payload["strict"] is False
+    assert payload["pending_critical"] == [PENDING]
+    assert payload["required_cases"] == CASES
+    assert payload["checks"][0] == {
+        "scope": "critical",
+        "target": MONEY,
+        "metric": "lines",
+        "covered": 50,
+        "total": 50,
+        "threshold": "100",
+        "status": "pass",
+    }
+    assert {check["scope"] for check in payload["checks"]} == {"critical", "package", "module"}
+
+
+# --- CLI ----------------------------------------------------------------------------------
+
+
+def _cli_inputs(root: Path, files: dict[str, Counts], cases: dict[str, int] | None) -> list[str]:
+    config = root / "coverage-gate.toml"
+    config.write_text(
+        f'package = "src/payments"\ncritical = ["{MONEY}", "{SIGNING}"]\n'
+        f'pending_critical = ["{PENDING}"]\nrequired_cases = ["QA-03", "QA-04"]\n',
+        encoding="utf-8",
+    )
+    artifacts = root / "artifacts"
+    artifacts.mkdir()
+    coverage = artifacts / "coverage.json"
+    coverage.write_text(
+        json.dumps(_report({str(root.resolve() / name): counts for name, counts in files.items()})),
+        encoding="utf-8",
+    )
+    cases_json = artifacts / "cases.json"
+    if cases is not None:
+        rows = [
+            {"id": key, "tier": "P1", "tests": ["t"] * n, "status": "pass"}
+            for key, n in cases.items()
+        ]
+        cases_json.write_text(json.dumps({"cases": rows}), encoding="utf-8")
+    return [
+        "--coverage-json",
+        str(coverage),
+        "--config",
+        str(config),
+        "--cases-json",
+        str(cases_json),
+        "--out",
+        str(artifacts / "gate" / "coverage-gate.json"),
+    ]
+
+
+def _summary_file(root: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        (root / "artifacts" / "gate" / "coverage-gate.json").read_text(encoding="utf-8")
+    )
+    return data
+
+
+@pytest.mark.case("QA-03")
+def test_main_passes_and_writes_summary(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    args = _cli_inputs(root, _files(), CASES)
+    assert main([*args, "--tier", "P1"]) == 0
+    assert _summary_file(root)["passed"] is True
+    assert "coverage gate P1: PASSED" in capsys.readouterr().out
+
+
+@pytest.mark.case("QA-03")
+def test_main_fails_on_a_single_threshold(root: Path) -> None:
+    files = _files({APP: Counts(20, 17, 0, 0)})
+    args = _cli_inputs(root, files, CASES)
+    assert main([*args, "--tier", "P0"]) == 0
+    assert main([*args, "--tier", "P1"]) == 1
+    assert _summary_file(root)["passed"] is False
+
+
+@pytest.mark.case("QA-04")
+def test_main_strict_requires_pending_modules(root: Path) -> None:
+    args = _cli_inputs(root, _files(), CASES)
+    assert main([*args, "--tier", "P0", "--strict"]) == 1
+    assert _summary_file(root)["problems"] == [
+        f"pending critical module is not implemented: {PENDING}"
+    ]
+
+
+@pytest.mark.case("QA-04")
+def test_main_requires_cases_report(root: Path) -> None:
+    args = _cli_inputs(root, _files(), None)
+    assert main([*args, "--tier", "P0"]) == 1
+    assert _summary_file(root)["problems"] == [
+        "cases report is missing; required tests cannot be checked"
+    ]
+
+
+@pytest.mark.case("QA-04")
+def test_main_rejects_report_without_branches(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _cli_inputs(root, _files(), CASES)
+    coverage = Path(args[1])
+    coverage.write_text(json.dumps(_report({MONEY: _full()}, branch=False)), encoding="utf-8")
+    assert main([*args, "--tier", "P0"]) == 1
+    assert "branch data is missing" in capsys.readouterr().err
+    summary = _summary_file(root)
+    assert summary["passed"] is False
+    assert "branch data is missing" in summary["error"]
+
+
+@pytest.mark.case("QA-04")
+def test_main_rejects_malformed_cases_report(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _cli_inputs(root, _files(), CASES)
+    Path(args[5]).write_text('{"cases": [{"id": "QA-03"}]}', encoding="utf-8")
+    assert main([*args, "--tier", "P0"]) == 1
+    assert "'tests' list" in capsys.readouterr().err
+
+
+def test_main_rejects_broken_config(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    args = _cli_inputs(root, _files(), CASES)
+    Path(args[3]).write_text('package = "src/payments"\n', encoding="utf-8")
+    assert main([*args, "--tier", "P0"]) == 1
+    assert "at least one module" in capsys.readouterr().err
+
+
+def test_main_requires_tier(root: Path) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(_cli_inputs(root, _files(), CASES))
+    assert exit_info.value.code == 2
+
+
+def test_module_entry_point(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _cli_inputs(root, _files(), CASES)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate", *args, "--tier", "P0"])
+    monkeypatch.delitem(sys.modules, "payments.tools.coverage_gate")
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_module("payments.tools.coverage_gate", run_name="__main__")
+    assert exit_info.value.code == 0
+    assert "PASSED" in capsys.readouterr().out
+
+
+def test_repository_config_parses_as_toml() -> None:
+    with (REPO_ROOT / "coverage-gate.toml").open("rb") as stream:
+        assert set(tomllib.load(stream)) == {
+            "package",
+            "critical",
+            "pending_critical",
+            "required_cases",
+        }
