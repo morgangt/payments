@@ -83,6 +83,12 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
         openapi_version="3.1.0",
         summary="Асинхронный сервис обработки платежей",
         routes=app.routes,
+        servers=[
+            {
+                "url": "http://127.0.0.1:8000",
+                "description": "Локальный стенд (вне локального стенда нужен TLS)",
+            }
+        ],
     )
     components = doc.setdefault("components", {})
     schemas = components.setdefault("schemas", {})

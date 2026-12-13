@@ -96,11 +96,19 @@ type Timestamp = Annotated[
     str,
     Field(
         pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$",
-        json_schema_extra={"format": "date-time"},
+        json_schema_extra={"format": "date-time", "examples": ["2026-12-11T12:00:00.000000Z"]},
     ),
 ]
 type PaymentStatusLiteral = Literal["pending", "succeeded", "failed"]
-type Amount = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,11})\.[0-9]{2}$")]
+type Amount = Annotated[
+    str,
+    Field(pattern=r"^(0|[1-9][0-9]{0,11})\.[0-9]{2}$", json_schema_extra={"examples": ["1500.00"]}),
+]
+
+
+def _no_default(schema: dict[str, Any]) -> None:
+    # "absent" rather than "null by default": the key is omitted when there is nothing to say.
+    schema.pop("default", None)
 
 
 class _Out(BaseModel):
@@ -150,7 +158,7 @@ class Problem(_Out):
     status: int = Field(ge=400, le=599)
     code: str
     request_id: Uuid
-    errors: list[ProblemFieldError] | None = None
+    errors: list[ProblemFieldError] | None = Field(default=None, json_schema_extra=_no_default)
 
 
 def payment_view(record: PaymentRecord) -> Payment:

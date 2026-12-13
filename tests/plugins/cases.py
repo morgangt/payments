@@ -1,7 +1,8 @@
 """``@pytest.mark.case("ID", ...)``: links tests to the scenario matrix and records results.
 
-Each pytest process writes ``$ARTIFACTS_DIR/cases/<suite>-<pid>.json``; the report tool
-merges these partial files with ``tests/matrix.json`` into ``cases.json``.
+Each pytest process writes ``$ARTIFACTS_DIR/cases/<suite>-<pid>.json`` tagged with
+``$QA_RUN_ID`` (``local`` by default); the report tool merges the partial files of one run with
+``tests/matrix.json`` into ``cases.json`` and rejects files left over from other runs.
 """
 
 from __future__ import annotations
@@ -13,12 +14,19 @@ from typing import Any
 
 import pytest
 
+from payments.tools.cases_report import DEFAULT_RUN_ID, ReportError, validate_run_id
+
 MATRIX_PATH = Path(__file__).resolve().parent.parent / "matrix.json"
 _KNOWN = {row["id"] for row in json.loads(MATRIX_PATH.read_text(encoding="utf-8"))["cases"]}
 _RESULTS_KEY = pytest.StashKey[dict[str, dict[str, Any]]]()
+_RUN_ID_KEY = pytest.StashKey[str]()
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    try:
+        config.stash[_RUN_ID_KEY] = validate_run_id(os.environ.get("QA_RUN_ID", DEFAULT_RUN_ID))
+    except ReportError as exc:
+        raise pytest.UsageError(f"QA_RUN_ID: {exc}") from None
     config.stash[_RESULTS_KEY] = {}
 
 
@@ -61,7 +69,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     target = Path(os.environ.get("ARTIFACTS_DIR", "artifacts")) / "cases"
     target.mkdir(parents=True, exist_ok=True)
     suite = os.environ.get("QA_SUITE", "local")
-    payload = [{"nodeid": nodeid, **entry} for nodeid, entry in sorted(results.items())]
+    payload = {
+        "run_id": session.config.stash[_RUN_ID_KEY],
+        "results": [{"nodeid": nodeid, **entry} for nodeid, entry in sorted(results.items())],
+    }
     (target / f"{suite}-{os.getpid()}.json").write_text(
         json.dumps(payload, indent=1), encoding="utf-8"
     )

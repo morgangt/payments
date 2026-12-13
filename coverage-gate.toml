@@ -1,0 +1,39 @@
+# Coverage gate configuration (test plan §9.1, §9.3), read by payments.tools.coverage_gate.
+# Thresholds are fixed in the tool; this file only names what is critical and what must be tested.
+# Paths are relative to this file.
+
+package = "src/payments"
+
+# Every module here must have 100% lines and 100% branches on its own (tier P0).
+critical = [
+    "src/payments/application/create_payment.py",  # idempotency conflict
+    "src/payments/domain/money.py",        # money validation
+    "src/payments/domain/jsonparse.py",    # strict JSON input
+    "src/payments/domain/canonical.py",    # canonical form for idempotency
+    "src/payments/domain/transitions.py",  # payment and delivery transitions
+    "src/payments/domain/retry.py",        # retry schedule
+    "src/payments/domain/messages.py",     # message envelopes
+    "src/payments/adapters/signing.py",    # webhook signature
+    "src/payments/adapters/urlpolicy.py",  # URL policy, both modes
+]
+
+# Critical modules named by the plan that are not implemented yet. While a file is absent it is
+# reported as pending (and fails the gate with --strict); once it exists it is held to the same
+# 100%/100% as the list above and should be moved there.
+pending_critical = [
+    "src/payments/worker/subscriber.py",  # ACK conditions
+    "src/payments/worker/publisher.py",   # confirm / basic.return / lease
+]
+
+# Case IDs that must keep at least one passed test in cases.json; the tests guarding the
+# critical set and the gate itself. A removed test group fails the gate.
+required_cases = [
+    "VAL-01", "VAL-02", "VAL-05", "VAL-11",  # money, strict JSON
+    "IDE-03", "IDE-04",                      # canonical form
+    "ST-01", "ST-02", "ST-03",               # transitions
+    "RET-01", "OB-10",                       # retry schedule, publish backoff
+    "WH-02", "WH-03", "WH-04",               # signature
+    "SEC-01", "SEC-02", "SEC-03",            # URL policy
+    "QA-02",                                 # message schemas
+    "QA-03", "QA-04",                        # this gate
+]
