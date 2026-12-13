@@ -3,6 +3,12 @@
 ``$ARTIFACTS_DIR/e2e-summary.json`` (``artifacts/`` by default, next to ``cases.json``) holds
 what the scenarios measured: counts, durations and the p50/p95 latency of the load sanity run.
 It never holds payment or event IDs, keys, URLs or response bodies.
+
+qa checks the file before publishing it (``payments.tools.run_report``): inside a scenario only
+lowercase field names (``[a-z][a-z0-9_/]*``) and values that are ``null``, booleans, finite
+numbers below 10^12, case IDs (``OPS-12``), lowercase words (``succeeded/delivered``), short lists
+of those or objects of the same kind, three levels at most. Free text fails the run, so counts
+go in as objects, never as a sentence.
 """
 
 from __future__ import annotations
@@ -11,10 +17,13 @@ import json
 import math
 import os
 import platform
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
+
+from tests.e2e import client as api
 
 FILE_NAME: Final = "e2e-summary.json"
 
@@ -46,6 +55,39 @@ def latency_stats(seconds: Sequence[float]) -> dict[str, float | int]:
         "p95_seconds": round(percentile(seconds, 95), 3),
         "max_seconds": round(max(seconds), 3),
     }
+
+
+def burst_section(
+    *,
+    rows: Sequence[dict[str, Any]],
+    outbox: Sequence[dict[str, Any]],
+    dlq_messages: int | None,
+    burst_seconds: float,
+    span_seconds: float,
+    deadline_seconds: float,
+) -> dict[str, Any]:
+    """What OPS-12 measured once every payment settled."""
+    delivered = [row for row in rows if row["webhook_status"] == "delivered"]
+    outcomes = Counter(row["status"] for row in rows)
+    return {
+        "settled": True,
+        "burst_seconds": round(burst_seconds, 2),
+        "created_to_last_delivery_seconds": round(span_seconds, 1),
+        "deadline_seconds": deadline_seconds,
+        "outcomes": dict(sorted(outcomes.items())),
+        "delivered": len(delivered),
+        "dead_letter_rows": sum(row["kind"].endswith(".dead") for row in outbox),
+        "unhandled_work_rows": len(api.stuck_rows(outbox)),
+        "dlq_messages": dlq_messages,
+        "created_to_delivered": latency_stats([row["latency"] for row in delivered])
+        if delivered
+        else None,
+    }
+
+
+def unsettled_section(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Where OPS-12 stood when the wait ran out: payments by status and delivery state."""
+    return {"settled": False, "states": api.state_counts(rows)}
 
 
 class Summary:

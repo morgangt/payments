@@ -56,7 +56,8 @@ OVERLAY: Final = "tests/e2e/compose.e2e.yaml"
 E2E_FILES: Final = (TEST_FILE, OVERLAY)
 
 PROJECT_LABEL: Final = "com.docker.compose.project"
-_PROJECT_RE: Final = re.compile(r"e2e-[0-9a-f]{8}(-[a-z]+)?")
+# The suffix limit matches what qa accepts in the E2E summary (payments.tools.run_report).
+_PROJECT_RE: Final = re.compile(r"e2e-[0-9a-f]{8}(-[a-z]{1,16})?")
 
 API_PORT: Final = 8000
 MOCK_PORT: Final = 8080

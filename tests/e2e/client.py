@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from typing import Any, Final
 
@@ -158,13 +159,18 @@ def settled(rows: Sequence[dict[str, Any]], count: int) -> bool:
     )
 
 
+def state_counts(rows: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Payments by ``<status>/<delivery state>``, sorted; no identifiers.
+
+    Both parts are lowercase database enums, so the keys are field names the E2E summary allows.
+    """
+    counts = Counter(f"{row['status']}/{row['webhook_status']}" for row in rows)
+    return dict(sorted(counts.items()))
+
+
 def describe(rows: Sequence[dict[str, Any]]) -> str:
-    """Counts by status and delivery state, for wait diagnostics (no identifiers)."""
-    counts: dict[str, int] = {}
-    for row in rows:
-        name = f"{row['status']}/{row['webhook_status']}"
-        counts[name] = counts.get(name, 0) + 1
-    return ", ".join(f"{name}: {n}" for name, n in sorted(counts.items())) or "no rows"
+    """:func:`state_counts` as text, for wait diagnostics."""
+    return ", ".join(f"{name}: {n}" for name, n in state_counts(rows).items()) or "no rows"
 
 
 def wait_settled(stack: Endpoints, ids: Sequence[str], *, timeout: float) -> list[dict[str, Any]]:

@@ -25,7 +25,7 @@ from alembic.script import ScriptDirectory
 
 from tests.e2e import client as api
 from tests.e2e.stack import ROOT
-from tests.e2e.summary import Summary, latency_stats
+from tests.e2e.summary import Summary, burst_section, unsettled_section
 from tests.e2e.target import Target
 
 pytestmark = pytest.mark.e2e
@@ -101,30 +101,22 @@ def test_burst_of_50_payments_is_final_and_delivered_within_5_minutes(
     except AssertionError:
         # Best effort: the database may be the reason, and the wait's error must stay visible.
         with contextlib.suppress(Exception):
-            states = api.describe(api.payment_rows(target, ids))
-            _record(summary, {"settled": False, "states": states})
+            _record(summary, unsettled_section(api.payment_rows(target, ids)))
         raise
     span = api.settle_span_seconds(target, ids)
     outbox = api.outbox_rows(target, ids)
     depths = target.queue_depths()
     outcomes = Counter(row["status"] for row in rows)
-    delivered = [row for row in rows if row["webhook_status"] == "delivered"]
     _record(
         summary,
-        {
-            "settled": True,
-            "burst_seconds": round(burst_seconds, 2),
-            "created_to_last_delivery_seconds": round(span, 1),
-            "deadline_seconds": DEADLINE_SECONDS,
-            "outcomes": dict(sorted(outcomes.items())),
-            "delivered": len(delivered),
-            "dead_letter_rows": sum(row["kind"].endswith(".dead") for row in outbox),
-            "unhandled_work_rows": len(api.stuck_rows(outbox)),
-            "dlq_messages": depths.get("payments.dlq"),
-            "created_to_delivered": latency_stats([row["latency"] for row in delivered])
-            if delivered
-            else None,
-        },
+        burst_section(
+            rows=rows,
+            outbox=outbox,
+            dlq_messages=depths.get("payments.dlq"),
+            burst_seconds=burst_seconds,
+            span_seconds=span,
+            deadline_seconds=DEADLINE_SECONDS,
+        ),
     )
 
     assert span <= DEADLINE_SECONDS
