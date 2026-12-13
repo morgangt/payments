@@ -270,7 +270,14 @@ async def test_sigkill_after_the_dlq_commit_before_ack_creates_the_dead_task_onc
     async with fault_worker(
         stack, webhook, barriers, Point.GATEWAY, Point.T2_AFTER_COMMIT, gateway_mode=transient
     ) as child:
-        # Attempts 1 and 2 pass the gateway barrier untouched (another attempt).
+        # Both points are armed for every attempt: attempts 1 and 2 are let through each
+        # of them in turn (a hit of the other point is held until it is taken).
+        for attempt in (1, 2):
+            await published_then_charged(stack, barriers, child, payment_id, attempt)
+            failed = await barriers.hit(
+                Point.T2_AFTER_COMMIT, child.process, payment_id=str(payment_id), attempt=attempt
+            )
+            await failed.release()
         await published_then_charged(stack, barriers, child, payment_id, attempt=3)
         hit = await barriers.hit(
             Point.T2_AFTER_COMMIT, child.process, seconds=60, payment_id=str(payment_id), attempt=3
