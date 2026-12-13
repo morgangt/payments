@@ -13,6 +13,8 @@ Findings, enforced here so that a configuration change cannot silently undo them
 * data is written at interpreter exit: a graceful SIGTERM handler (uvicorn, the worker) keeps
   it, an unhandled SIGTERM and SIGKILL lose the whole process, so every branch reached only
   by a killed process must also run in a controlled test (test plan §9.1);
+* ``os._exit`` skips the interpreter exit; ``patch = ["_exit"]`` saves the data first, so the
+  worker, which always ends through ``os._exit``, is measured too;
 * the data file is absolute and every process adds ``<host>.pid<pid>.<random>``, so files of
   several containers can share one mounted directory;
 * ``relative_files`` stores paths relative to the working directory of the measured process,
@@ -58,6 +60,7 @@ for name, code, sig in (
     ("other-cwd", PROBE, None),
     ("root-cwd", PROBE, None),
     ("fresh-env", PROBE, None),
+    ("os-exit", PROBE + "; import os; os._exit(3)", None),
 ):
     env = os.environ if name != "fresh-env" else {"PATH": os.environ["PATH"]}
     cwd = None if name == "root-cwd" else child_cwd
@@ -144,6 +147,11 @@ def test_child_with_a_fresh_environment_is_not_measured(spike: Spike) -> None:
     assert spike.files_of("fresh-env") == []
 
 
+def test_os_exit_keeps_data(spike: Spike) -> None:
+    assert spike.children["os-exit"]["returncode"] == 3
+    assert any(path.endswith(PROBE_MODULE) for path in spike.measured("os-exit"))
+
+
 def test_graceful_sigterm_keeps_data(spike: Spike) -> None:
     assert spike.children["sigterm-handled"]["returncode"] == 0
     assert any(path.endswith(PROBE_MODULE) for path in spike.measured("sigterm-handled"))
@@ -160,7 +168,7 @@ def test_data_files_are_named_per_host_and_process(spike: Spike) -> None:
     matches = [_SUFFIX.fullmatch(name) for name in names]
     assert all(matches)
     assert {match["host"] for match in matches if match} == {socket.gethostname()}
-    assert len({match["pid"] for match in matches if match}) == len(names) == 4  # driver + 3
+    assert len({match["pid"] for match in matches if match}) == len(names) == 5  # driver + 4
 
 
 def _combine(root: Path, spike: Spike, target: Path) -> tuple[str, set[str]]:
