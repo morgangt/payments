@@ -20,8 +20,9 @@ exception type, never by message text, on top of :func:`payments.db.repo.classif
 * :class:`~payments.application.ports.StorageConflict` — a conditional UPDATE matched no row,
   a constraint or data error, or a write the adapter refused before sending it (a bug, never
   a race under the row locks);
-* :class:`~payments.application.ports.StorageError` — any other database error (a code or
-  deployment bug, e.g. a missing privilege).
+* :class:`~payments.application.ports.StorageError` — anything that would fail again the same
+  way: a missing privilege, a query argument the driver cannot encode, an internal error (a
+  code or deployment bug, left to the poison rule of §6.1).
 
 Each carries only a safe code and is raised outside the ``except`` block, so neither the
 message nor the exception chain holds SQL, parameters, server text or the DSN. The worker role
@@ -39,6 +40,7 @@ from uuid import UUID
 
 import asyncpg
 import sqlalchemy as sa
+from asyncpg.exceptions._base import DataError as ClientDataError
 from pydantic import SecretStr
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -77,6 +79,7 @@ from payments.settings import WorkerSettings
 log = get_logger("payments.db.worker_storage")
 
 APPLICATION_NAME: Final = "payments-worker"
+ISOLATION_LEVEL: Final = "READ COMMITTED"
 # The subscriber probes before it resumes consuming; a probe must answer fast either way.
 PROBE_TIMEOUT_SECONDS: Final = 2.0
 _PROBE: Final = sa.text("SELECT 1")
@@ -120,22 +123,29 @@ _PAYMENT_COLUMNS: Final = (
 
 # --- error mapping ------------------------------------------------------------------------
 
-# On top of the transient set of :func:`payments.db.repo.classify` (connection, pool, lock and
-# statement timeouts, deadlock, serialization failure, shutdown, resources, authentication),
-# the worker also waits out every other transaction rollback (40: 40002, 40003 completion
-# unknown), operator intervention (57), system and internal errors (58, XX), an object in use,
-# a read-only transaction (a standby after failover), the idle and transaction timeouts.
+# RETRY is for what waiting fixes (§6.1 step 6): a lost or refused link, an exhausted pool, a
+# timeout, a transaction PostgreSQL aborted to resolve contention, a server shutting down. A
+# failure that repeats on every delivery (a code or deployment bug) must not be retried: the
+# subscriber would pause, probe, resume and fetch the same message forever, and the poison rule
+# would never quarantine it. Everything else is a StorageConflict or a StorageError.
+#
+# With a SQLSTATE, the transient set of :func:`payments.db.repo.classify` (connection, pool,
+# lock and statement timeouts, deadlock, serialization failure, shutdown, resources,
+# authentication) is extended by every other transaction rollback (40: 40002, 40003 completion
+# unknown), operator intervention (57), an object in use, a read-only transaction (a standby
+# after failover), the idle and transaction timeouts and an I/O error. Internal errors (XX) and
+# missing files (58P01, 58P02) are not here: they repeat.
 _TRANSIENT_PREFIXES: Final = (
     ("40", "transaction_rollback"),
     ("57", "operator_intervention"),
-    ("58", "system_error"),
-    ("XX", "internal_error"),
 )
 _TRANSIENT_CODES: Final = {
     "55006": "object_in_use",
     "25006": "read_only_transaction",
     "25P03": "idle_in_transaction_timeout",
     "25P04": "transaction_timeout",
+    "58000": "system_error",
+    "58030": "io_error",
 }
 # 23 integrity constraint violation (CHECK, UNIQUE, FK, NOT NULL), 22 data exception.
 _CONFLICT_CLASSES: Final = ("23", "22")
@@ -148,68 +158,90 @@ _DB_ERRORS: Final = (
     OSError,
     TimeoutError,
 )
-# A connection that is gone or unusable, whatever the wrapper (no SQLSTATE involved).
-_LINK_ERRORS: Final = (
-    sa_exc.InterfaceError,
-    sa_exc.OperationalError,
-    sa_exc.DisconnectionError,
-    sa_exc.PendingRollbackError,
+# Without a SQLSTATE only these prove the link itself failed; any other client-side error
+# (asyncpg's InterfaceError family included) is a misuse of the driver and repeats.
+_LINK_ERRORS: Final = (sa_exc.DisconnectionError, sa_exc.PendingRollbackError)
+_LINK_CAUSES: Final = (
+    OSError,
+    asyncpg.ConnectionDoesNotExistError,
+    asyncpg.ConnectionFailureError,
 )
+# A query argument the driver cannot encode (out of range, wrong type). It subclasses
+# asyncpg's InterfaceError but is a bug in the caller, never a connection problem.
+_ARGUMENT_ERROR: Final = ClientDataError
 
 type StorageFailure = StorageUnavailable | StorageConflict | StorageError
 
 
-def _sqlstate(exc: BaseException) -> str | None:
+def _chain(exc: BaseException) -> tuple[BaseException, ...]:
     # SQLAlchemy wraps the adapter error (``orig``, which copies ``sqlstate``); the adapter
-    # error chains the asyncpg exception. Look at each level, never at the message.
+    # error chains the driver exception. Look at each level, never at the message.
     orig = getattr(exc, "orig", None)
-    for candidate in (exc, orig, getattr(orig, "__cause__", None), exc.__cause__):
-        state = getattr(candidate, "sqlstate", None)
+    links = (exc, orig, getattr(orig, "__cause__", None), exc.__cause__)
+    return tuple(link for link in links if isinstance(link, BaseException))
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    for link in _chain(exc):
+        state = getattr(link, "sqlstate", None)
         if isinstance(state, str) and state:
             return state
     return None
 
 
-def _worker_transient(exc: BaseException, state: str | None) -> str | None:
-    if state is not None:
-        if state in _TRANSIENT_CODES:
-            return _TRANSIENT_CODES[state]
-        for prefix, name in _TRANSIENT_PREFIXES:
-            if state.startswith(prefix):
-                return name
-        return None
-    orig = getattr(exc, "orig", None)
-    causes = (exc, orig, getattr(orig, "__cause__", None), exc.__cause__)
-    if isinstance(exc, _LINK_ERRORS) or any(
-        isinstance(cause, OSError | asyncpg.InterfaceError) for cause in causes
-    ):
+def _link_failure(exc: BaseException, chain: tuple[BaseException, ...]) -> str | None:
+    if getattr(exc, "connection_invalidated", False):
+        return "connection_failed"
+    if isinstance(exc, sa_exc.TimeoutError):
+        return "pool_timeout"
+    # Before OSError: TimeoutError is one. Raised by the client bound on a round trip.
+    if any(isinstance(link, TimeoutError) for link in chain):
+        return "client_timeout"
+    if isinstance(exc, _LINK_ERRORS) or any(isinstance(link, _LINK_CAUSES) for link in chain):
         return "connection_failed"
     return None
+
+
+def _transient(exc: BaseException) -> str | None:
+    chain = _chain(exc)
+    if any(isinstance(link, _ARGUMENT_ERROR) for link in chain):
+        return None
+    state = _sqlstate(exc)
+    if state is None:
+        return _link_failure(exc, chain)
+    transient, code = classify(exc)
+    if transient:
+        return code
+    if state in _TRANSIENT_CODES:
+        return _TRANSIENT_CODES[state]
+    for prefix, name in _TRANSIENT_PREFIXES:
+        if state.startswith(prefix):
+            return name
+    return None
+
+
+def _permanent_code(exc: BaseException) -> str:
+    if any(isinstance(link, _ARGUMENT_ERROR) for link in _chain(exc)):
+        return "invalid_query_argument"
+    name = type(exc).__name__
+    state = _sqlstate(exc)
+    return name if state is None else f"{name}:{state}"
 
 
 def translate_error(exc: BaseException) -> StorageFailure:
     """Map a driver, pool or SQLAlchemy exception to the port's vocabulary (see module doc).
 
-    The code is the one :func:`payments.db.repo.classify` would log (a transient name, or the
-    exception class and SQLSTATE), so API and worker logs read the same.
+    Codes read like those of :func:`payments.db.repo.classify` (a transient name, or the
+    exception class and SQLSTATE), so API and worker logs line up.
     """
-    transient, code = classify(exc)
-    if transient:
-        return StorageUnavailable(code)
+    transient = _transient(exc)
+    if transient is not None:
+        return StorageUnavailable(transient)
+    code = _permanent_code(exc)
     state = _sqlstate(exc)
-    worker_code = _worker_transient(exc, state)
-    if worker_code is not None:
-        return StorageUnavailable(worker_code)
     if state is not None and state.startswith(_CONFLICT_CLASSES):
         return StorageConflict(code)
     return StorageError(code)
-
-
-def _commit_code(exc: Exception) -> str:
-    transient, code = classify(exc)
-    if transient:
-        return code
-    return _worker_transient(exc, _sqlstate(exc)) or code
 
 
 def _report(error: StorageFailure) -> None:
@@ -594,7 +626,7 @@ class _TransactionScope:
             await connection.commit()
         except Exception as commit_error:  # noqa: BLE001
             # Whatever failed, the outcome of COMMIT is unknown: never acknowledge on it.
-            state = _commit_code(commit_error)
+            state = str(translate_error(commit_error))
         except BaseException:
             await _discard(connection)
             raise
@@ -608,10 +640,21 @@ class _TransactionScope:
 
 
 async def _connect(engine: AsyncEngine) -> AsyncConnection:
+    """A pooled connection pinned to READ COMMITTED, whatever the engine or server default.
+
+    The conditional UPDATEs re-read a row a concurrent COMMIT changed (§3.3); under
+    REPEATABLE READ they would fail with 40001 instead.
+    """
     try:
-        return await engine.connect()
+        connection = await engine.connect()
     except _DB_ERRORS as exc:
         error = translate_error(exc)
+    else:
+        try:
+            return await connection.execution_options(isolation_level=ISOLATION_LEVEL)
+        except _DB_ERRORS as exc:
+            error = translate_error(exc)
+        await _discard(connection)
     _report(error)
     raise error
 
@@ -661,8 +704,12 @@ class PgWorkerStorage:
         except StorageUnavailable:
             await _discard(connection)
             raise
-        except BaseException:
+        except Exception:
             await _rollback(connection)
+            raise
+        except BaseException:
+            # Cancelled mid-statement: the link's state is unknown, do not talk to it.
+            await _discard(connection)
             raise
         await _release(connection)
         return None if row is None else TaskSnapshot(_task_of(row), _payment_of(row))

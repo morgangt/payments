@@ -7,10 +7,12 @@ writes and the error vocabulary that decides RETRY versus HANDLER_ERROR upstream
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -29,8 +31,10 @@ from payments.application.ports import (
     StorageConflict,
     StorageUnavailable,
     TaskSnapshot,
+    WorkerStorage,
 )
 from payments.application.tasks import Disposition, TaskOutcome, new_row
+from payments.db import worker_storage
 from payments.db.worker_storage import APPLICATION_NAME, PgWorkerStorage, worker_engine
 from payments.domain.constants import (
     DeliveryError,
@@ -49,6 +53,7 @@ from payments.domain.transitions import (
     decide_delivery,
     decide_process,
 )
+from payments.observability import JsonFormatter
 from tests.fakes import OutboxRecord
 from tests.integration import pg as pg_support
 from tests.integration.outbox_pg import (
@@ -105,7 +110,7 @@ type Step = Callable[[], Awaitable[object]]
 
 
 async def record_success(
-    storage: PgWorkerStorage,
+    storage: WorkerStorage,
     row: OutboxRecord,
     event_id: UUID,
     *,
@@ -309,26 +314,52 @@ async def test_backend_killed_mid_transaction_fails_the_next_statement(pg: PgHar
     await unchanged(pg, row)
 
 
+@pytest.fixture
+def json_log() -> Iterator[io.StringIO]:
+    """Every log record of the run, rendered by the service's own JSON formatter."""
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(JsonFormatter("worker"))
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield buffer
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+
+
 async def test_failed_commit_never_leaks_sql_or_credentials(
-    worker_db: OutboxDatabase, pg: PgHarness, caplog: pytest.LogCaptureFixture
+    worker_db: OutboxDatabase, pg: PgHarness, json_log: io.StringIO
 ) -> None:
     row = await pg.add_payment()
-    caplog.set_level(logging.DEBUG)
     kill = lambda: terminate_own_backend(pg)  # noqa: E731
-    with pytest.raises(StorageUnavailable) as caught:
-        await record_success(pg.storage, row, uuid.uuid7(), before_write=kill)
+    # The writes went through; the backend dies before COMMIT is sent.
+    with pytest.raises(StorageUnavailable, match=r"^commit:") as caught:
+        await record_success(pg.storage, row, uuid.uuid7(), after_write=kill)
+    assert any(s.lstrip().startswith("UPDATE payments") for s in pg.log.statements)
+    await unchanged(pg, row)
+    entries = [json.loads(line) for line in json_log.getvalue().splitlines()]
+    [entry] = [e for e in entries if e.get("logger") == "payments.db.worker_storage"]
+    assert entry["action"] == "storage.unavailable"
+    assert entry["level"] == "WARNING"
+    assert entry["error_code"] == str(caught.value)
     rendered = "".join(traceback.format_exception(caught.value))
     for secret in (
         "SELECT",
+        "UPDATE",
         "FROM payments",
         worker_db.worker_password.get_secret_value(),
         worker_db.worker,
         worker_db.name,
         str(row.message_id),
+        str(row.payment_id),
         "postgresql",
     ):
         assert secret not in rendered
-        assert secret not in caplog.text
+        assert secret not in json_log.getvalue()
         assert secret not in repr(caught.value)
 
 
@@ -390,9 +421,39 @@ async def test_deadlock_is_unavailable_and_the_handler_retries(pg: PgHarness) ->
     assert (await worker.run(row)).disposition is Disposition.ACK
 
 
-async def test_serialization_failure_is_unavailable(pg: PgHarness) -> None:
+async def test_transactions_run_in_read_committed_whatever_the_engine_says(
+    pg: PgHarness,
+) -> None:
+    storage = PgWorkerStorage(pg.engine.execution_options(isolation_level="SERIALIZABLE"))
+    levels: list[str] = []
+
+    @event.listens_for(pg.engine.sync_engine, "before_cursor_execute")
+    def before_execute(conn: Connection, *_: Any, **__: Any) -> None:
+        if conn.info.pop("probing", False):
+            return
+        conn.info["probing"] = True
+        try:
+            levels.append(conn.exec_driver_sql("SHOW transaction_isolation").scalar_one())
+        finally:
+            conn.info.pop("probing", None)
+
+    try:
+        assert await storage.load_task(uuid.uuid7()) is None
+        async with storage.transaction() as tx:
+            assert await tx.lock_task(uuid.uuid7()) is None
+    finally:
+        event.remove(pg.engine.sync_engine, "before_cursor_execute", before_execute)
+    assert levels
+    assert set(levels) == {"read committed"}
+
+
+async def test_serialization_failure_is_unavailable(
+    pg: PgHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     row = await pg.add_payment()
-    storage = PgWorkerStorage(pg.engine.execution_options(isolation_level="REPEATABLE READ"))
+    # 40001 needs a snapshot older than the statement; the adapter itself never asks for one.
+    monkeypatch.setattr(worker_storage, "ISOLATION_LEVEL", "REPEATABLE READ")
+    storage = PgWorkerStorage(pg.engine)
     writer = await pg.database.admin()
     try:
         tx_writer = writer.transaction()
@@ -727,3 +788,39 @@ async def test_probe_follows_the_database(worker_db: OutboxDatabase) -> None:
             pg.proxy.stalled = False
         assert await pg.storage.probe() is True
         assert await pg.storage.load_task(uuid.uuid7()) is None
+
+
+@pytest.mark.case("MQ-08")
+async def test_argument_the_driver_cannot_encode_is_a_handler_error_not_a_retry(
+    pg: PgHarness, json_log: io.StringIO
+) -> None:
+    """asyncpg refuses the argument before sending anything: a bug that repeats on every
+    delivery. RETRY would pause, probe, resume and fetch it forever (§6.1); it has to reach the
+    poison counter instead. asyncpg 0.32 raises its 22000 DataError here (the client-side
+    DataError of older versions is an InterfaceError and is covered by the unit tests)."""
+    row = await pg.add_payment()
+    worker = make_worker(pg)
+
+    def overflow(
+        _conn: Connection, _cursor: Any, statement: str, parameters: Any, *_: Any
+    ) -> tuple[str, Any]:
+        if "FROM outbox JOIN payments" in statement:
+            # An integer far beyond any column where the task id goes.
+            parameters = (2**40, *tuple(parameters)[1:])
+        return statement, parameters
+
+    event.listen(pg.engine.sync_engine, "before_cursor_execute", overflow, retval=True)
+    try:
+        outcome = await worker.run(row)
+    finally:
+        event.remove(pg.engine.sync_engine, "before_cursor_execute", overflow)
+    assert outcome.disposition is Disposition.HANDLER_ERROR
+    entries = [json.loads(line) for line in json_log.getvalue().splitlines()]
+    [entry] = [e for e in entries if e.get("logger") == "payments.db.worker_storage"]
+    assert (entry["action"], entry["level"]) == ("storage.conflict", "ERROR")
+    assert entry["error_code"] == "DataError:22000"
+    assert not any(e.get("action") == "task.storage_unavailable" for e in entries)
+    assert str(2**40) not in json_log.getvalue()
+    # Nothing was written and the pooled connection is still usable.
+    await unchanged(pg, row)
+    assert (await worker.run(row)).disposition is Disposition.ACK

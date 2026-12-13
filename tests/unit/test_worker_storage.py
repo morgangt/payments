@@ -21,6 +21,7 @@ from typing import Any, cast
 
 import asyncpg
 import pytest
+from asyncpg.exceptions._base import DataError as ClientDataError
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import SecretStr
@@ -120,8 +121,8 @@ def stream() -> Iterator[io.StringIO]:
         (asyncpg.TooManyConnectionsError("x"), "insufficient_resources"),
         (asyncpg.OutOfMemoryError("x"), "insufficient_resources"),
         (asyncpg.InvalidPasswordError("x"), "auth_failed"),
-        (wrapped(sa_exc.OperationalError, "58030"), "system_error"),
-        (wrapped(sa_exc.InternalError, "XX000"), "internal_error"),
+        (wrapped(sa_exc.OperationalError, "58030"), "io_error"),
+        (wrapped(sa_exc.OperationalError, "58000"), "system_error"),
         (wrapped(sa_exc.InternalError, "25006"), "read_only_transaction"),
         (wrapped(sa_exc.ProgrammingError, "3D000"), "database_missing"),
         # No SQLSTATE: decided by the type.
@@ -129,9 +130,9 @@ def stream() -> Iterator[io.StringIO]:
         (TimeoutError(), "client_timeout"),
         (ConnectionRefusedError(111, "refused"), "connection_failed"),
         (OSError("network unreachable"), "connection_failed"),
-        (asyncpg.InterfaceError("connection is closed"), "connection_failed"),
-        (wrapped(sa_exc.InterfaceError, None), "connection_failed"),
-        (wrapped(sa_exc.OperationalError, None), "connection_failed"),
+        (wrapped(sa_exc.InterfaceError, None, invalidated=True), "connection_failed"),
+        (wrapped(sa_exc.InterfaceError, None, cause=ConnectionResetError()), "connection_failed"),
+        (wrapped(sa_exc.DatabaseError, None, cause=TimeoutError()), "client_timeout"),
         (wrapped(sa_exc.DatabaseError, None, cause=OSError()), "connection_failed"),
         (wrapped(sa_exc.DatabaseError, None, invalidated=True), "connection_failed"),
         (sa_exc.PendingRollbackError("rolled back"), "connection_failed"),
@@ -166,6 +167,22 @@ def test_constraint_and_data_errors_are_conflicts(error: BaseException, expected
         (asyncpg.exceptions.InternalClientError("x"), "InternalClientError"),
         (sa_exc.ArgumentError("bad statement"), "ArgumentError"),
         (wrapped(sa_exc.DatabaseError, None), "DatabaseError"),
+        # They fail the same way on every delivery: retrying would block the queue (§6.1).
+        (wrapped(sa_exc.InternalError, "XX000"), "InternalError:XX000"),
+        (wrapped(sa_exc.InternalError, "XX001"), "InternalError:XX001"),
+        (wrapped(sa_exc.OperationalError, "58P01"), "OperationalError:58P01"),
+        (wrapped(sa_exc.OperationalError, "58P02"), "OperationalError:58P02"),
+        # Client-side errors without a SQLSTATE that are not a lost link.
+        (asyncpg.InterfaceError("another operation is in progress"), "InterfaceError"),
+        (wrapped(sa_exc.InterfaceError, None), "InterfaceError"),
+        (wrapped(sa_exc.OperationalError, None), "OperationalError"),
+        # A query argument the driver cannot encode: asyncpg's DataError is an InterfaceError.
+        (ClientDataError("invalid input for query argument $1"), "invalid_query_argument"),
+        (
+            wrapped(sa_exc.InterfaceError, None, cause=ClientDataError("value out of int16 range")),
+            "invalid_query_argument",
+        ),
+        (wrapped(sa_exc.DBAPIError, None, cause=ClientDataError("x")), "invalid_query_argument"),
     ],
 )
 def test_other_errors_are_neither_retried_nor_conflicts(
@@ -182,13 +199,15 @@ def test_other_errors_are_neither_retried_nor_conflicts(
 def test_every_sqlstate_maps_by_class_only(state: str, kind: type[sa_exc.DBAPIError]) -> None:
     error = translate_error(wrapped(kind, state))
     assert re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", str(error))
-    retry = state[:2] in {"08", "28", "40", "53", "57", "58", "XX"} or state in {
+    retry = state[:2] in {"08", "28", "40", "53", "57"} or state in {
         "55P03",
         "55006",
         "25006",
         "25P03",
         "25P04",
         "3D000",
+        "58000",
+        "58030",
     }
     if retry:
         assert isinstance(error, StorageUnavailable)
@@ -224,12 +243,18 @@ class StubConnection:
     def __init__(self, **failures: BaseException) -> None:
         self.failures = failures
         self.calls: list[str] = []
+        self.options: dict[str, object] = {}
 
     async def _step(self, name: str) -> None:
         self.calls.append(name)
         failure = self.failures.get(name)
         if failure is not None:
             raise failure
+
+    async def execution_options(self, **options: object) -> StubConnection:
+        await self._step("execution_options")
+        self.options.update(options)
+        return self
 
     async def begin(self) -> None:
         await self._step("begin")
@@ -276,7 +301,7 @@ async def test_statement_errors_are_raised_without_their_chain(stream: io.String
     rendered = "".join(traceback.format_exception(caught.value)) + stream.getvalue()
     for secret in ("UPDATE", "hunter2", "secret-id", "server text"):
         assert secret not in rendered
-    assert connection.calls == ["execute", "invalidate", "close"]
+    assert connection.calls == ["execution_options", "execute", "invalidate", "close"]
     entries = [json.loads(line) for line in stream.getvalue().splitlines()]
     [entry] = [e for e in entries if e["logger"] == "payments.db.worker_storage"]
     assert (entry["action"], entry["error_code"]) == ("storage.unavailable", "deadlock")
@@ -286,13 +311,38 @@ async def test_read_with_another_error_rolls_back_and_keeps_the_connection() -> 
     connection = StubConnection(execute=wrapped(sa_exc.ProgrammingError, "42703"))
     with pytest.raises(StorageError, match=r"^ProgrammingError:42703$"):
         await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
-    assert connection.calls == ["execute", "rollback", "close"]
+    assert connection.calls == ["execution_options", "execute", "rollback", "close"]
 
 
 async def test_read_of_a_missing_task_releases_the_connection() -> None:
     connection = StubConnection()
     assert await storage_on(StubEngine(connection)).load_task(uuid.uuid7()) is None
-    assert connection.calls == ["execute", "close"]
+    assert connection.calls == ["execution_options", "execute", "close"]
+
+
+async def test_cancelled_read_drops_the_connection() -> None:
+    connection = StubConnection(execute=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
+    assert connection.calls == ["execution_options", "execute", "invalidate", "close"]
+
+
+async def test_connections_are_pinned_to_read_committed() -> None:
+    connection = StubConnection()
+    storage = storage_on(StubEngine(connection))
+    await storage.load_task(uuid.uuid7())
+    assert connection.options == {"isolation_level": "READ COMMITTED"}
+    connection.options.clear()
+    async with storage.transaction():
+        pass
+    assert connection.options == {"isolation_level": "READ COMMITTED"}
+
+
+async def test_failure_to_pin_the_isolation_level_drops_the_connection() -> None:
+    connection = StubConnection(execution_options=asyncpg.ConnectionDoesNotExistError("x"))
+    with pytest.raises(StorageUnavailable, match=r"^connection_failed$"):
+        await storage_on(StubEngine(connection)).load_task(uuid.uuid7())
+    assert connection.calls == ["execution_options", "invalidate", "close"]
 
 
 async def test_failed_connect_is_unavailable() -> None:
@@ -307,7 +357,7 @@ async def test_failed_begin_is_unavailable_and_drops_the_connection() -> None:
     connection = StubConnection(begin=asyncpg.ConnectionDoesNotExistError("x"))
     with pytest.raises(StorageUnavailable, match=r"^connection_failed$"):
         await storage_on(StubEngine(connection)).transaction().__aenter__()
-    assert connection.calls == ["begin", "invalidate", "close"]
+    assert connection.calls == ["execution_options", "begin", "invalidate", "close"]
 
 
 async def run_scope(connection: StubConnection, body_error: BaseException | None = None) -> None:
@@ -320,7 +370,7 @@ async def run_scope(connection: StubConnection, body_error: BaseException | None
 async def test_clean_exit_commits_and_releases() -> None:
     connection = StubConnection()
     await run_scope(connection)
-    assert connection.calls == ["begin", "execute", "commit", "close"]
+    assert connection.calls == ["execution_options", "begin", "execute", "commit", "close"]
 
 
 @pytest.mark.case("FLT-09")
@@ -331,7 +381,7 @@ async def test_clean_exit_commits_and_releases() -> None:
         (wrapped(sa_exc.OperationalError, "40001"), "commit:serialization_failure"),
         # Even a constraint checked at COMMIT: the outcome is not known to be a rollback.
         (wrapped(sa_exc.IntegrityError, "23505"), "commit:IntegrityError:23505"),
-        (wrapped(sa_exc.InterfaceError, None), "commit:connection_failed"),
+        (wrapped(sa_exc.InterfaceError, None), "commit:InterfaceError"),
         (TimeoutError(), "commit:client_timeout"),
         (RuntimeError("anything"), "commit:RuntimeError"),
     ],
@@ -342,7 +392,14 @@ async def test_any_commit_failure_is_unavailable(failure: Exception, code: str) 
         await run_scope(connection)
     assert str(caught.value) == code
     assert caught.value.__context__ is None
-    assert connection.calls == ["begin", "execute", "commit", "invalidate", "close"]
+    assert connection.calls == [
+        "execution_options",
+        "begin",
+        "execute",
+        "commit",
+        "invalidate",
+        "close",
+    ]
 
 
 async def test_cancelled_commit_propagates_and_drops_the_connection() -> None:
@@ -356,14 +413,14 @@ async def test_unavailable_body_drops_the_connection_without_rollback() -> None:
     connection = StubConnection()
     with pytest.raises(StorageUnavailable):
         await run_scope(connection, StorageUnavailable("server_shutdown"))
-    assert connection.calls == ["begin", "execute", "invalidate", "close"]
+    assert connection.calls == ["execution_options", "begin", "execute", "invalidate", "close"]
 
 
 async def test_cancelled_body_drops_the_connection() -> None:
     connection = StubConnection()
     with pytest.raises(asyncio.CancelledError):
         await run_scope(connection, asyncio.CancelledError())
-    assert connection.calls == ["begin", "execute", "invalidate", "close"]
+    assert connection.calls == ["execution_options", "begin", "execute", "invalidate", "close"]
 
 
 async def test_other_body_error_rolls_back_and_propagates_unchanged() -> None:
@@ -372,14 +429,21 @@ async def test_other_body_error_rolls_back_and_propagates_unchanged() -> None:
     with pytest.raises(ValueError, match="from the stage") as caught:
         await run_scope(connection, failure)
     assert caught.value is failure
-    assert connection.calls == ["begin", "execute", "rollback", "close"]
+    assert connection.calls == ["execution_options", "begin", "execute", "rollback", "close"]
 
 
 async def test_failed_rollback_drops_the_connection() -> None:
     connection = StubConnection(rollback=asyncpg.ConnectionDoesNotExistError("x"))
     with pytest.raises(StorageConflict):
         await run_scope(connection, StorageConflict("payment_state_changed"))
-    assert connection.calls == ["begin", "execute", "rollback", "invalidate", "close"]
+    assert connection.calls == [
+        "execution_options",
+        "begin",
+        "execute",
+        "rollback",
+        "invalidate",
+        "close",
+    ]
 
 
 async def test_close_and_invalidate_failures_are_swallowed() -> None:

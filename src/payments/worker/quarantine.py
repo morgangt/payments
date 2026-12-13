@@ -17,9 +17,8 @@ import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Final, Protocol
+from typing import Final
 
-import aio_pika
 from aio_pika.abc import AbstractConnection
 
 from payments.adapters.rabbit import (
@@ -27,23 +26,15 @@ from payments.adapters.rabbit import (
     ConfirmedPublisher,
     PublishErrorCode,
     PublishFailed,
-    Route,
     quarantine_message,
 )
 from payments.domain.messages import InvalidMessageEnvelope
+from payments.worker.subscriber_ports import ConfirmedChannel
 
 COUNTER_MAX_ENTRIES: Final = 1024
 COUNTER_TTL_SECONDS: Final = 3600.0
 # Extra time over the channel's own confirm timeout before the whole publish is given up.
 DEADLINE_MARGIN_SECONDS: Final = 1.0
-
-
-class ConfirmedChannel(Protocol):
-    """What :class:`Quarantine` needs from :class:`~payments.adapters.rabbit.ConfirmedPublisher`."""
-
-    async def publish(self, route: Route, message: aio_pika.Message) -> None: ...
-
-    async def close(self) -> None: ...
 
 
 class Quarantine:
