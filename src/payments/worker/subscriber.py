@@ -29,7 +29,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Final
 from uuid import UUID
 
 from aio_pika.abc import AbstractIncomingMessage
@@ -44,6 +44,7 @@ from payments.domain.constants import ENVELOPE_VERSION, QUARANTINE_THRESHOLD, Qu
 from payments.domain.messages import InvalidMessageEnvelope, body_sha256
 from payments.observability import get_logger
 from payments.worker.quarantine import FailureCounter
+from payments.worker.subscriber_ports import Consumption, Delivery, QuarantinePublisher
 
 log = get_logger("payments.worker.subscriber")
 
@@ -53,35 +54,6 @@ RESUBSCRIBE_MAX_SECONDS: Final = 30.0
 type TaskHandler = Callable[[IncomingMessage], Awaitable[TaskOutcome]]
 type DatabaseProbe = Callable[[], Awaitable[bool]]
 type Sleep = Callable[[float], Awaitable[None]]
-
-
-class Delivery(Protocol):
-    """One unacknowledged delivery of ``payments.new``."""
-
-    @property
-    def message(self) -> IncomingMessage: ...
-
-    async def ack(self) -> None: ...
-
-    async def release(self) -> None:
-        """Return the delivery to the queue (``basic.reject`` with ``requeue``)."""
-        ...
-
-
-class Consumption(Protocol):
-    """The subscription itself; satisfied by FastStream's ``RabbitSubscriber``."""
-
-    async def start(self) -> None: ...
-
-    async def stop(self) -> None: ...
-
-
-class QuarantinePublisher(Protocol):
-    """Satisfied by :class:`~payments.worker.quarantine.Quarantine`."""
-
-    async def publish(self, envelope: InvalidMessageEnvelope) -> None:
-        """Return only after a confirm without ``basic.return``; raise otherwise."""
-        ...
 
 
 class RabbitDelivery:
@@ -263,7 +235,18 @@ class Subscriber:
             # cancelled it: hold the delivery and let the supervisor release it.
             self._held.append(settlement)
             return
-        message = delivery.message
+        try:
+            await self._dispatch(settlement)
+        except Exception:  # noqa: BLE001
+            # A bug in the mapping itself must not leave the delivery unsettled with the
+            # consumer still running: pause like after a handler error and requeue it.
+            log.error("subscriber.dispatch_failed", exc=True)  # noqa: TRY400
+            self._request_pause(
+                settlement, _Pause(QuarantineReason.HANDLER_ERROR.value, probe=False)
+            )
+
+    async def _dispatch(self, settlement: Settlement) -> None:
+        message = settlement.delivery.message
         digest = body_sha256(message.body)
         outcome = await self._outcome(message, digest)
         match outcome.disposition:
@@ -287,7 +270,6 @@ class Subscriber:
             return TaskOutcome(Disposition.HANDLER_ERROR, QuarantineReason.HANDLER_ERROR.value)
 
     async def _ack(self, settlement: Settlement, outcome: TaskOutcome, digest: str) -> None:
-        key = _counter_key(outcome, digest)
         try:
             await settlement.ack()
         except Exception as exc:  # noqa: BLE001
@@ -300,7 +282,11 @@ class Subscriber:
             )
             self._request_pause(settlement, _Pause("ack_failed", probe=False))
             return
-        self._counter.clear(key)
+        # The message is settled: end its streak under both keys it may have been counted by
+        # (an escaped crash counts by the body hash, a handler error by the message id).
+        self._counter.clear("sha256:" + digest)
+        if outcome.message_id is not None:
+            self._counter.clear(str(outcome.message_id))
         self._backoff.reset()
 
     async def _publish(

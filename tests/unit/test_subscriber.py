@@ -536,6 +536,77 @@ async def test_counter_memory_is_bounded() -> None:
     assert rig.quarantine.attempts == 0
 
 
+@pytest.mark.case("MQ-10")
+async def test_ack_ends_the_streak_under_both_keys(rig: Rig) -> None:
+    """Escaped crashes count by the body hash; an ack by message id must end that streak too."""
+    message_id = uuid7()
+    crashes = [True] * (QUARANTINE_THRESHOLD - 1) + [False, True]
+
+    async def handle(_message: IncomingMessage) -> TaskOutcome:
+        if crashes.pop(0):
+            raise RuntimeError("bug outside the handler's own guard")
+        return TaskOutcome.ack("handled", message_id)
+
+    rig.handler = handle
+    async with rig.supervised():
+        for _ in range(QUARANTINE_THRESHOLD - 1):
+            await rig.deliver(raw(b"body"))
+            await rig.resumed()
+        assert rig.counter.count("sha256:" + sha(b"body")) == QUARANTINE_THRESHOLD - 1
+        acked = await rig.deliver(raw(b"body"))
+        assert acked.acks == 1
+        assert len(rig.counter) == 0
+        await rig.deliver(raw(b"body"))
+        await rig.resumed()
+    # A fresh streak of one, not the fifth failure in a row.
+    assert rig.counter.count("sha256:" + sha(b"body")) == 1
+    assert rig.quarantine.attempts == 0
+
+
+@dataclass
+class _BrokenDelivery:
+    """A delivery whose properties cannot even be read."""
+
+    events: Events
+
+    @property
+    def message(self) -> IncomingMessage:
+        raise RuntimeError("cannot read the delivery")
+
+    async def ack(self) -> None:
+        self.events.append("ack")
+
+    async def release(self) -> None:
+        self.events.append("release")
+
+
+@pytest.mark.case("FLT-10")
+async def test_bug_in_dispatch_pauses_and_requeues(rig: Rig, stream: io.StringIO) -> None:
+    async with rig.supervised():
+        await rig.subscriber.deliver(_BrokenDelivery(rig.events))
+        assert rig.subscriber.paused
+        await rig.resumed()
+    assert rig.events == ["stop", "release", "sleep 1", "start"]
+    assert rig.handled == []
+    failed = next(e for e in entries(stream) if e["action"] == "subscriber.dispatch_failed")
+    assert (failed["level"], failed["error_type"]) == ("ERROR", "RuntimeError")
+    paused = next(e for e in entries(stream) if e["action"] == "subscriber.paused")
+    assert paused["reason"] == "handler_error"
+
+
+async def test_bug_in_the_poison_counter_pauses_and_requeues(rig: Rig) -> None:
+    def explode() -> float:
+        raise RuntimeError("clock bug")
+
+    rig.counter._clock = explode
+    rig.handler = scripted(TaskOutcome.handler_error(sha(b"x"), uuid7()))
+    async with rig.supervised():
+        delivery = await rig.deliver(raw(b"x"))
+        await rig.resumed()
+    assert (delivery.acks, delivery.releases) == (0, 1)
+    assert rig.events == ["stop", "release", "sleep 1", "start"]
+
+
 # --- double settlement ------------------------------------------------------------------
 
 
