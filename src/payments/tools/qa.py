@@ -65,8 +65,11 @@ own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``
 **Final report** (``payments.tools.run_report``). Every invocation, ``qa all`` and interrupted
 ones included, ends with SIGINT and SIGTERM held back (see ``Signals``): a signal that arrives
 meanwhile waits until the records are complete, the invocation is recorded as interrupted and
-the command exits with 130; a second one stops it at once. One that comes after the records
-are written finds the command finished and changes nothing: the exit code is the recorded one.
+the command exits with 130; a second one stops it at once. The signal that stops a step turns
+the hold on and is not counted, so a reflexive second Ctrl-C right after it waits for the
+records too: a write that hangs after an interrupted step takes two more. One that comes after
+the records are written finds the command finished and changes nothing: the exit code is the
+recorded one.
 Under that hold it reads the E2E summary once, when there is one: if it fails the
 anonymisation check, a failed ``report/e2e-summary`` step is added, its problem paths go to
 stderr and the command fails.
@@ -79,12 +82,15 @@ SHA-256. ``passed`` there is the verdict of ``qa-summary.json`` and additionally
 summary, when present, to pass the anonymisation check; ``complete`` says that no required
 report is missing. No environment value is copied into it.
 
-**When a write fails** the error is printed and the command exits with 2 (130 if interrupted),
-and the files may not agree: ``qa-summary.json`` is written first, so ``summary.json`` can still
-show the previous write (the next command of the run rewrites it), and a failed rewrite after a
-held signal leaves the first record, which says the invocation was not interrupted. The rewrite
-replaces only this invocation's own record. qa takes no lock, though: two commands at once in
-one run directory can still lose a record.
+**When a write fails** the error is printed and the command fails: with its own exit code
+when that already is a failure (1 for a failed step, 130 if interrupted), otherwise with 2. The
+files may not agree: ``qa-summary.json`` is written first, so ``summary.json`` can still show the
+previous write (the next command of the run rewrites it). A signal held while the report failed
+is still recorded: ``qa-summary.json`` is written again as interrupted, so its exit code is the
+command's. Only a failed rewrite of ``qa-summary.json`` itself after a held signal leaves the
+first record, which says the invocation was not interrupted. The rewrite replaces only this
+invocation's own record. qa takes no lock, though: two commands at once in one run directory
+can still lose a record.
 
 **What the host or CI supplies** (the qa image has neither ``.git`` nor Docker), to the command
 that starts the run (``qa check`` or ``qa all``), e.g. ``docker compose run -e QA_COMMIT_SHA
@@ -148,6 +154,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from types import FrameType
 from typing import IO, Any, Final, NoReturn, Protocol, cast
@@ -982,6 +989,14 @@ def _steps_for(
     )
 
 
+class Written(Enum):
+    """How far ``_write_records`` got: ``qa-summary.json`` comes first, then the report."""
+
+    NOTHING = "nothing"
+    SUMMARY = "summary"  # qa-summary.json only: the run report failed
+    ALL = "all"
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -1041,19 +1056,22 @@ def main(
         seen = len(signals.received)
         invocation = record(interrupted=interrupted or seen > 0)
         written = _write_records(run, invocation, e2e)
-        if written and len(signals.received) > seen and not invocation["interrupted"]:
+        late = len(signals.received) > seen
+        if written is not Written.NOTHING and late and not invocation["interrupted"]:
             first, invocation = invocation, record(interrupted=True)  # as the exit code will say
             written = _write_records(run, invocation, e2e, replaces=first)
         # The exit code is the recorded one: a signal from here on finds the command finished.
-        # Only when nothing could be recorded does a held signal count on its own.
-        interrupted = invocation["interrupted"] or (not written and bool(signals.received))
+        # Only when qa-summary.json could not be written does a held signal count on its own.
+        held = written is Written.NOTHING and bool(signals.received)
+        interrupted = invocation["interrupted"] or held
         exit_code: int = 130 if interrupted else invocation["exit_code"]
-        if written:
+        if written is Written.ALL:
             verdict = "INTERRUPTED" if interrupted else "PASSED" if exit_code == 0 else "FAILED"
             print(render(run, command, results, verdict))
         if interrupted:
             print("qa: interrupted", file=sys.stderr)
-    return exit_code if written else exit_code or 2
+    # A failed write fails the command: with its own failure, if it has one (1 or 130).
+    return exit_code if written is Written.ALL else exit_code or 2
 
 
 def _write_records(
@@ -1062,13 +1080,13 @@ def _write_records(
     e2e: Mapping[str, Any],
     *,
     replaces: Mapping[str, Any] | None = None,
-) -> bool:
-    """Write ``invocation`` into ``qa-summary.json``, rewrite the report; ``False`` on error."""
+) -> Written:
+    """Write ``invocation`` into ``qa-summary.json``, then rewrite the report."""
     try:
         summary = write_summary(run, invocation, replaces=replaces)
     except UsageError as exc:
         print(f"qa: error: {exc}", file=sys.stderr)
-        return False
+        return Written.NOTHING
     try:
         run_report.write(
             artifacts=run.artifacts,
@@ -1080,8 +1098,8 @@ def _write_records(
     except (OSError, ValueError) as exc:
         name = exc.__class__.__name__
         print(f"qa: error: cannot write the run report ({name})", file=sys.stderr)
-        return False
-    return True
+        return Written.SUMMARY
+    return Written.ALL
 
 
 def e2e_summary_check(section: Mapping[str, Any]) -> list[StepResult]:

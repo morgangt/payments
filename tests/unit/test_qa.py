@@ -1278,15 +1278,67 @@ def test_a_signal_while_the_records_fail_to_be_written(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    calls: list[int] = []
+
     def broken(**kwargs: Any) -> dict[str, Any]:
-        signal.raise_signal(signal.SIGTERM)
+        calls.append(len(calls))
+        if len(calls) == 1:
+            signal.raise_signal(signal.SIGTERM)
         raise OSError
 
     monkeypatch.setattr(run_report, "write", broken)
     assert _qa(root, env, FakeExecute(), "unit") == 130
+    # qa-summary.json was written before the report failed: it is written again, and says
+    # what the exit code says.
+    assert calls == [0, 1]
+    [invocation] = _summary(root)["invocations"]
+    assert (invocation["exit_code"], invocation["interrupted"]) == (130, True)
     err = capsys.readouterr().err
     assert "cannot write the run report (OSError)" in err
     assert "qa: interrupted" in err
+
+
+def test_a_signal_while_nothing_could_be_written_still_interrupts(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write = qa._write_json
+
+    def refused(path: Path, payload: Mapping[str, Any]) -> None:
+        if path.name == qa.SUMMARY:
+            signal.raise_signal(signal.SIGTERM)
+            raise PermissionError(path)
+        write(path, payload)
+
+    monkeypatch.setattr(qa, "_write_json", refused)
+    assert _qa(root, env, FakeExecute(), "unit") == 130
+    assert not (root / "artifacts" / qa.SUMMARY).exists()
+    assert "qa: interrupted" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("stray_handlers")
+def test_a_hung_write_after_an_interrupted_step_takes_two_more_signals(
+    root: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Documented: the signal that stops a step is not counted; a reflexive second waits."""
+    raised: list[int] = []
+
+    def stop(argv: tuple[str, ...]) -> int:
+        signal.raise_signal(signal.SIGINT)
+        return 0  # never reached
+
+    def hung(**kwargs: Any) -> dict[str, Any]:
+        signal.raise_signal(signal.SIGINT)  # right after the first: waits for the records
+        raised.append(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)  # the write hangs: stop now
+        raise AssertionError("not reached")
+
+    monkeypatch.setattr(run_report, "write", hung)
+    with pytest.raises(Stray):
+        _qa(root, env, FakeExecute(code=stop), "unit")
+    assert raised == [signal.SIGINT]
 
 
 def test_a_signal_after_the_records_are_written_changes_nothing(
@@ -1354,6 +1406,8 @@ def test_a_summary_that_cannot_be_written(
 
     monkeypatch.setattr(qa, "_write_json", refused)
     assert _qa(root, env, FakeExecute(), "unit") == 2
+    # Documented: a failure of its own (a failed step) is kept, not replaced by 2.
+    assert _qa(root, env, FakeExecute(code=lambda argv: 1), "unit") == 1
     assert not (root / "artifacts" / qa.SUMMARY).exists()
     err = capsys.readouterr().err
     assert f"{qa.SUMMARY}: cannot write (PermissionError)" in err
