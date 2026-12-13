@@ -824,3 +824,29 @@ async def test_argument_the_driver_cannot_encode_is_a_handler_error_not_a_retry(
     # Nothing was written and the pooled connection is still usable.
     await unchanged(pg, row)
     assert (await worker.run(row)).disposition is Disposition.ACK
+
+
+@pytest.mark.case("MQ-08")
+async def test_statement_made_stale_by_a_migration_is_a_retry_once(
+    pg: PgHarness, json_log: io.StringIO
+) -> None:
+    """DDL from another process (the ``migrate`` service) changes the result type of a
+    statement the pooled connection has prepared: its next execution fails once with 0A000.
+    SQLAlchemy clears its statement caches on that error, so it is transient (a RETRY of the
+    message), and the redelivery is served by a freshly prepared statement."""
+    row = await pg.add_payment()
+    assert await pg.storage.load_task(row.message_id) is not None
+    await pg.admin.execute("ALTER TABLE payments ALTER COLUMN currency TYPE text")
+    try:
+        with pytest.raises(StorageUnavailable, match=r"^stale_statement$"):
+            await pg.storage.load_task(row.message_id)
+        snapshot = await pg.storage.load_task(row.message_id)
+        assert snapshot is not None
+        assert snapshot.payment.currency == "RUB"
+    finally:
+        await pg.engine.dispose()
+        await pg.admin.execute("ALTER TABLE payments ALTER COLUMN currency TYPE varchar(3)")
+    entries = [json.loads(line) for line in json_log.getvalue().splitlines()]
+    [entry] = [e for e in entries if e.get("logger") == "payments.db.worker_storage"]
+    assert (entry["action"], entry["level"]) == ("storage.unavailable", "WARNING")
+    assert entry["error_code"] == "stale_statement"
