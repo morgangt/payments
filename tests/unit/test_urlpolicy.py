@@ -289,3 +289,18 @@ def test_public_addresses(address: str) -> None:
     import ipaddress
 
     assert is_public_address(ipaddress.ip_address(address))
+
+
+@pytest.mark.case("SEC-02")
+@pytest.mark.parametrize("netloc", ["[::1", "[::1]x"])
+def test_bracketed_netloc_is_validated_even_if_urlsplit_accepts(netloc: str) -> None:
+    from payments.adapters.urlpolicy import _parse_host, _split_netloc
+
+    def check() -> None:
+        host, _port = _split_netloc(netloc)
+        _parse_host(host)
+
+    with pytest.raises(DestinationForbidden):
+        check()
+    with pytest.raises(DestinationForbidden, match="invalid_host"):
+        _parse_host("[zz::1]")

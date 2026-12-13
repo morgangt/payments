@@ -90,8 +90,6 @@ def _ipv4_or_none(host: str) -> ipaddress.IPv4Address | None:
 
 def _parse_host(raw_host: str) -> tuple[str, IPAddress | None]:
     if raw_host.startswith("["):
-        if not raw_host.endswith("]"):
-            raise DestinationForbidden("invalid_host")
         try:
             return raw_host[1:-1].lower(), ipaddress.IPv6Address(raw_host[1:-1])
         except ValueError:
@@ -148,8 +146,6 @@ def _split(url: str) -> Destination:
         raise DestinationForbidden("userinfo_not_allowed" if "@" in netloc else "invalid_host")
     if "%" in netloc:
         raise DestinationForbidden("ambiguous_host")
-    if parts.path and not parts.path.startswith("/"):
-        raise DestinationForbidden("invalid_url")
     raw_host, raw_port = _split_netloc(netloc)
     if raw_port is None:
         port = _DEFAULT_PORTS[scheme]

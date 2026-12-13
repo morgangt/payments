@@ -98,47 +98,37 @@ def decide_process(state: PaymentState, attempt: int, outcome: ProcessOutcome) -
     if attempt != state.process_attempts + 1 or not 1 <= attempt <= MAX_ATTEMPTS:
         raise InvalidTransition("unexpected process attempt")
     first_delivery = NewTask(TaskKind.WEBHOOK_SEND, 1)
-    match outcome:
-        case ProcessOutcome.SUCCEEDED:
-            return ProcessDecision(
-                PaymentStatus.SUCCEEDED,
-                None,
-                attempt,
-                WebhookStatus.SCHEDULED,
-                True,
-                (first_delivery,),
-            )
-        case ProcessOutcome.DECLINED:
-            return ProcessDecision(
-                PaymentStatus.FAILED,
-                FailureCode.DECLINED,
-                attempt,
-                WebhookStatus.SCHEDULED,
-                True,
-                (first_delivery,),
-            )
-        case ProcessOutcome.TRANSIENT_ERROR:
-            delay = stage_retry_delay(attempt)
-            if delay is not None:
-                return ProcessDecision(
-                    PaymentStatus.PENDING,
-                    None,
-                    attempt,
-                    WebhookStatus.NOT_READY,
-                    False,
-                    (NewTask(TaskKind.PAYMENT_PROCESS, attempt + 1, delay),),
-                )
-            return ProcessDecision(
-                PaymentStatus.FAILED,
-                FailureCode.PROCESSING_EXHAUSTED,
-                attempt,
-                WebhookStatus.SCHEDULED,
-                True,
-                (
-                    NewTask(TaskKind.PAYMENT_DEAD, attempt, reason="processing_exhausted"),
-                    first_delivery,
-                ),
-            )
+    if outcome is ProcessOutcome.SUCCEEDED:
+        return ProcessDecision(
+            PaymentStatus.SUCCEEDED, None, attempt, WebhookStatus.SCHEDULED, True, (first_delivery,)
+        )
+    if outcome is ProcessOutcome.DECLINED:
+        return ProcessDecision(
+            PaymentStatus.FAILED,
+            FailureCode.DECLINED,
+            attempt,
+            WebhookStatus.SCHEDULED,
+            True,
+            (first_delivery,),
+        )
+    delay = stage_retry_delay(attempt)
+    if delay is not None:
+        return ProcessDecision(
+            PaymentStatus.PENDING,
+            None,
+            attempt,
+            WebhookStatus.NOT_READY,
+            False,
+            (NewTask(TaskKind.PAYMENT_PROCESS, attempt + 1, delay),),
+        )
+    return ProcessDecision(
+        PaymentStatus.FAILED,
+        FailureCode.PROCESSING_EXHAUSTED,
+        attempt,
+        WebhookStatus.SCHEDULED,
+        True,
+        (NewTask(TaskKind.PAYMENT_DEAD, attempt, reason="processing_exhausted"), first_delivery),
+    )
 
 
 @dataclass(frozen=True, slots=True)
