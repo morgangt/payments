@@ -794,7 +794,9 @@ def test_missing_reports_are_reported_as_missing(tmp_path: Path) -> None:
     assert [name for name, status in statuses.items() if status == "present"] == ["junit-unit"]
     assert report["complete"] is False
     assert report["e2e"]["status"] == "missing"
-    assert report["passed"] is True  # the verdict of the checks; completeness is separate
+    # The verdict comes from qa-summary.json, which from P1 needs the mutation gate's pass;
+    # completeness is a separate field.
+    assert report["passed"] is True
 
 
 def test_mutation_report_counts_when_present(tmp_path: Path) -> None:

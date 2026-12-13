@@ -110,9 +110,12 @@ def test_tests_cite_only_literal_ids_from_the_matrix() -> None:
     assert cited > 400  # the scan sees the suite, not an empty directory
 
 
-# IDs a qa step records from its own verdict, never a test: a test citing one would pass it in
-# a run where the step was blocked or skipped.
-STEP_OWNED: Final = {"QA-05": "the mutation gate (payments.tools.mutation_gate gate --cases)"}
+# IDs a qa step or tool records from its own verdict, never a test: a test citing one would pass
+# it in a run where the step was blocked or skipped.
+STEP_OWNED: Final = {
+    "QA-05": "the mutation gate (payments.tools.mutation_gate gate --cases)",
+    "QA-06": "the README run from a clean clone (tools/clean_clone_check.sh --results)",
+}
 
 
 def test_step_owned_ids_are_cited_by_no_test() -> None:

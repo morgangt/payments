@@ -11,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1288,6 +1289,89 @@ def test_a_signal_while_the_records_fail_to_be_written(
     assert "qa: interrupted" in err
 
 
+def test_a_signal_after_the_records_are_written_changes_nothing(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = qa.signal_guard
+
+    @contextmanager
+    def late() -> Iterator[qa.Signals]:
+        with guard() as signals:
+            yield signals
+            signal.raise_signal(signal.SIGTERM)  # still held, but the records are final
+
+    monkeypatch.setattr(qa, "signal_guard", late)
+    assert _qa(root, env, FakeExecute(), "unit") == 0
+    [invocation] = _summary(root)["invocations"]
+    assert (invocation["exit_code"], invocation["interrupted"]) == (0, False)
+    captured = capsys.readouterr()
+    assert "qa unit: PASSED" in captured.out
+    assert "qa: interrupted" not in captured.err
+
+
+def test_a_failed_rewrite_after_a_signal_keeps_the_exit_code(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Documented: the report may lag behind ``qa-summary.json``, which is written first."""
+    write = run_report.write
+    calls: list[int] = []
+
+    def flaky(**kwargs: Any) -> dict[str, Any]:
+        calls.append(len(calls))
+        if len(calls) > 1:
+            raise OSError
+        signal.raise_signal(signal.SIGTERM)
+        return write(**kwargs)
+
+    monkeypatch.setattr(run_report, "write", flaky)
+    assert _qa(root, env, FakeExecute(), "unit") == 130
+    [invocation] = _summary(root)["invocations"]
+    assert (invocation["exit_code"], invocation["interrupted"]) == (130, True)
+    assert _report(root)["result"] == "in progress"  # the first write: not interrupted
+    err = capsys.readouterr().err
+    assert "cannot write the run report (OSError)" in err
+    assert "qa: interrupted" in err
+
+
+def test_a_summary_that_cannot_be_written(
+    root: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write = qa._write_json
+
+    def refused(path: Path, payload: Mapping[str, Any]) -> None:
+        if path.name == qa.SUMMARY:
+            raise PermissionError(path)
+        write(path, payload)
+
+    monkeypatch.setattr(qa, "_write_json", refused)
+    assert _qa(root, env, FakeExecute(), "unit") == 2
+    assert not (root / "artifacts" / qa.SUMMARY).exists()
+    err = capsys.readouterr().err
+    assert f"{qa.SUMMARY}: cannot write (PermissionError)" in err
+
+
+def test_a_rewrite_replaces_only_its_own_record(root: Path, env: dict[str, str]) -> None:
+    run = qa.open_run(root, root / "artifacts", env, fresh=True)
+    own = {"command": "unit", "exit_code": 0, "interrupted": False, "steps": [], "s": 1.5}
+    other = {"command": "test", "exit_code": 0, "interrupted": False, "steps": []}
+    qa.write_summary(run, own)
+    qa.write_summary(run, other)  # another qa in the same run directory, meanwhile
+    again = own | {"exit_code": 130, "interrupted": True}
+    assert qa.write_summary(run, again, replaces=own)["invocations"] == [again, other]
+    # Its own record is gone (rewritten by someone else): the new one is added, nothing dropped.
+    late = again | {"s": 2.5}
+    assert qa.write_summary(run, late, replaces=own)["invocations"] == [again, other, late]
+
+
 def test_signal_guard_restores_a_handler_installed_outside_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1760,6 +1844,46 @@ def test_inputs_hash_refuses_links_it_cannot_follow_safely(
     assert _hash(root) is None
 
 
+@pytest.mark.parametrize(
+    ("links", "where"),
+    [
+        ({"src/a.py": "b.py", "src/b.py": "a.py"}, "src/a.py"),
+        ({"mock": "mock"}, "mock"),
+    ],
+    ids=["pair", "itself"],
+)
+def test_inputs_hash_names_a_symlink_loop(
+    tmp_path: Path, links: dict[str, str], where: str
+) -> None:
+    root = _project(tmp_path)
+    for name, target in links.items():
+        (root / name).symlink_to(target)
+    with pytest.raises(qa.Unhashable, match=f"^{re.escape(where)}: symlink loop \\(OSError\\)$"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
+@pytest.mark.parametrize(
+    ("target", "into"),
+    [
+        ("artifacts/coverage/.coverage", "the run directory"),
+        ("src/pkg/__pycache__/m.cpython-314.pyc", "__pycache__"),
+        ("tests/.hypothesis/examples/x", ".hypothesis"),
+        (".venv/lib/x.py", ".venv"),
+    ],
+)
+def test_inputs_hash_refuses_links_into_what_it_leaves_out(
+    tmp_path: Path, target: str, into: str
+) -> None:
+    """Their content would change, or a run would rewrite it, without changing the hash."""
+    root = _project(tmp_path)
+    (root / target).parent.mkdir(parents=True, exist_ok=True)
+    (root / target).write_text("A = 1\n", encoding="utf-8")
+    (root / "src" / "linked.py").symlink_to(root / target)
+    reason = f"src/linked.py: links into {into}, which is not hashed"
+    with pytest.raises(qa.Unhashable, match=f"^{re.escape(reason)}$"):
+        qa.inputs_digest(root, root / "artifacts")
+
+
 @pytest.mark.parametrize("where", ["src/linked", "mock"])
 def test_inputs_hash_refuses_a_link_to_a_directory(tmp_path: Path, where: str) -> None:
     root = _project(tmp_path)
@@ -1893,10 +2017,10 @@ def test_changed_inputs_stop_a_continued_run_outside_git(
 def test_summary_passes_only_with_a_fresh_gate(root: Path, env: dict[str, str]) -> None:
     _qa(root, env, FakeExecute(), "unit")
     assert (_summary(root)["passed"], _summary(root)["gate_passed"]) == (False, False)
-    _qa(root, env, FakeExecute(), "coverage-gate", "--tier", "P1")
+    _qa(root, env, FakeExecute(), "coverage-gate", "--tier", "P0")
     summary = _summary(root)
     assert (summary["passed"], summary["gate_passed"]) == (True, True)
-    assert summary["invocations"][-1]["tier"] == "P1"
+    assert summary["invocations"][-1]["tier"] == "P0"
     _qa(root, env, FakeExecute(), "test")  # results changed after the gate
     assert _summary(root)["passed"] is False
     _qa(root, env, FakeExecute(), "coverage-gate")
@@ -1926,6 +2050,60 @@ def test_skipped_commands_exit_zero_but_are_not_a_pass(root: Path, env: dict[str
 
 def test_gate_verdict_ignores_malformed_invocations() -> None:
     assert qa._gate_passed([{"command": "unit"}, {"steps": "x"}]) is False
+
+
+@pytest.mark.parametrize("tier", ["P1", "P2"])
+def test_from_p1_the_summary_needs_the_mutation_gate(
+    root: Path, env: dict[str, str], tier: str
+) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    _qa(root, env, FakeExecute(), "unit")
+    assert _qa(root, env, FakeExecute(), "coverage-gate", "--tier", tier) == 0
+    assert (_summary(root)["gate_passed"], _summary(root)["passed"]) == (False, False)
+    assert _qa(root, env, FakeExecute(), "mutation") == 0
+    assert _summary(root)["passed"] is False  # the coverage gate has to follow it
+    assert _qa(root, env, FakeExecute(), "coverage-gate", "--tier", tier) == 0
+    assert (_summary(root)["gate_passed"], _summary(root)["passed"]) == (True, True)
+    assert _report(root)["passed"] is True
+
+
+def test_skipping_mutation_from_p1_exits_zero_but_is_not_a_pass(
+    root: Path, env: dict[str, str]
+) -> None:
+    (root / "pyproject.toml").write_text("[tool.mutmut]\n", encoding="utf-8")
+    assert _qa(root, env, FakeExecute(), "all", "--tier", "P1", "--skip", "mutation") == 0
+    summary = _summary(root)
+    assert (summary["gate_passed"], summary["passed"]) == (False, False)
+    report = _report(root)
+    assert (report["result"], report["passed"], report["complete"]) == ("in progress", False, False)
+    assert {item["name"]: item["status"] for item in report["reports"]}["mutation"] == "missing"
+
+
+def _gate_run(tier: object) -> dict[str, Any]:
+    steps = [("cases-report", PASSED), ("coverage-gate", PASSED)]
+    return {
+        "tier": tier,
+        "steps": [{"command": "coverage-gate", "step": n, "status": s} for n, s in steps],
+    }
+
+
+def _mutation_run(*steps: tuple[str, str]) -> dict[str, Any]:
+    return {"steps": [{"command": "mutation", "step": n, "status": s} for n, s in steps]}
+
+
+def test_the_latest_mutation_gate_is_what_counts() -> None:
+    passed = _mutation_run(("prepare", PASSED), ("gate", PASSED))
+    assert qa._gate_passed([passed, _gate_run("P1")]) is True
+    assert qa._gate_passed([_gate_run("P0")]) is True  # P0 does not need it
+    assert qa._gate_passed([_gate_run(None)]) is False  # an unknown tier needs it too
+    assert qa._gate_passed([passed, _mutation_run(("-", SKIPPED)), _gate_run("P1")]) is True
+    for again in (
+        _mutation_run(("prepare", FAILED), ("gate", BLOCKED)),
+        _mutation_run(("mutmut", FAILED)),  # not configured
+        _mutation_run(("prepare", PASSED), ("named", INTERRUPTED)),
+    ):
+        assert qa._gate_passed([passed, again, _gate_run("P1")]) is False
+        assert qa._gate_passed([passed, again, _gate_run("P0")]) is True
 
 
 # --- pytest arguments that would change a suite ---------------------------------------------

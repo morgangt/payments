@@ -62,9 +62,11 @@ own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``
 **Final report** (``payments.tools.run_report``). Every invocation, ``qa all`` and interrupted
 ones included, ends with SIGINT and SIGTERM held back (see ``Signals``): a signal that arrives
 meanwhile waits until the records are complete, the invocation is recorded as interrupted and
-the command exits with 130; a second one stops it at once. Under that hold it reads the
-E2E summary once, when there is one: if it fails the anonymisation check, a failed
-``report/e2e-summary`` step is added, its problem paths go to stderr and the command fails.
+the command exits with 130; a second one stops it at once. One that comes after the records
+are written finds the command finished and changes nothing: the exit code is the recorded one.
+Under that hold it reads the E2E summary once, when there is one: if it fails the
+anonymisation check, a failed ``report/e2e-summary`` step is added, its problem paths go to
+stderr and the command fails.
 Then it rewrites ``qa-summary.json``, ``summary.json`` and ``summary.md`` from what it read,
 so the last command of a run leaves the final
 version: run ID, commit, inputs hash, tier, start and end times, the latest status of every
@@ -73,6 +75,13 @@ tier P1), the checked E2E summary, and every file of the run directory with its 
 SHA-256. ``passed`` there is the verdict of ``qa-summary.json`` and additionally requires an E2E
 summary, when present, to pass the anonymisation check; ``complete`` says that no required
 report is missing. No environment value is copied into it.
+
+**When a write fails** the error is printed and the command exits with 2 (130 if interrupted),
+and the files may not agree: ``qa-summary.json`` is written first, so ``summary.json`` can still
+show the previous write (the next command of the run rewrites it), and a failed rewrite after a
+held signal leaves the first record, which says the invocation was not interrupted. The rewrite
+replaces only this invocation's own record. qa takes no lock, though: two commands at once in
+one run directory can still lose a record.
 
 **What the host or CI supplies** (the qa image has neither ``.git`` nor Docker), to the command
 that starts the run (``qa check`` or ``qa all``), e.g. ``docker compose run -e QA_COMMIT_SHA
@@ -109,14 +118,17 @@ The exit code is 0 when every step passed (or a suite had no tests yet: the case
 gates catch missing tests), 1 when any step failed, 2 on bad usage, 130 when interrupted.
 ``qa-summary.json`` is stricter: an invocation is ``passed`` only if every step passed (a suite
 without tests or a skipped command is not a pass), and the run is ``passed`` only if the latest
-coverage gate, run after the last suite, passed both the case report and the thresholds, and no
-invocation failed or was interrupted. Output of the steps is passed through as is; the runner
-itself prints commands, statuses and paths, never the environment.
+coverage gate, run after the last suite, passed both the case report and the thresholds, from
+tier P1 (the tier of that gate) the latest mutation gate before it passed too (§9.5: skipping
+``mutation`` exits 0 but is no pass), and no invocation failed or was interrupted. Output of
+the steps is passed through as is; the runner itself prints commands, statuses and paths, never
+the environment.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -595,9 +607,14 @@ def gate_steps(
     ]
 
 
+def needs_mutation(tier: object) -> bool:
+    """Whether ``tier`` requires the mutation gate (test plan §9.5: from P1; unknown: yes)."""
+    return tier not in TIERS or tier_rank(str(tier)) >= 1
+
+
 def plan_all(tier: str, skip: Sequence[str]) -> list[str]:
     """Commands of ``qa all`` in CI order; ``mutation`` only where the tier requires it."""
-    commands = [name for name in COMMANDS if name != "mutation" or tier_rank(tier) >= 1]
+    commands = [name for name in COMMANDS if name != "mutation" or needs_mutation(tier)]
     return [name for name in commands if name not in skip]
 
 
@@ -681,11 +698,17 @@ def inputs_digest(root: Path, artifacts: Path) -> str:
     Only regular files are read, through ``run_report.open_regular`` (no FIFO or device can hang
     it). A symlink counts with the bytes of the file it resolves to, which must be a regular file
     inside the project root. Raises ``Unhashable`` for anything else: an unreadable file or
-    directory, a FIFO or device, a dangling link, a link to a directory (not walked: its files
-    could change unnoticed) or out of the project.
+    directory, a FIFO or device, a dangling link, a symlink loop, a link to a directory (not
+    walked: its files could change unnoticed), out of the project, or into what the hash leaves
+    out (the run directory, a cache directory), whose content changes without changing the hash.
+
+    The hash is compared only within one environment. The qa image is built without what
+    ``.dockerignore`` leaves out, ``docs/`` included except the test plan, so the same commit
+    hashes differently on the host and in the image, and a run started on one side cannot be
+    continued on the other.
     """
     digest = hashlib.sha256()
-    real_root = root.resolve()
+    real_root, real_artifacts = root.resolve(), artifacts.resolve()
     try:
         files = sorted(set(_input_files(root, artifacts)))
     except OSError as exc:
@@ -700,14 +723,25 @@ def inputs_digest(root: Path, artifacts: Path) -> str:
                 source = path.resolve(strict=True)
                 if not _inside(source, real_root):
                     raise Unhashable(f"{name}: links out of the project")
+                if (skipped := _left_out(source, real_root, real_artifacts)) is not None:
+                    raise Unhashable(f"{name}: links into {skipped}, which is not hashed")
                 kind = b"l" + os.fsencode(path.readlink()) + b"\0"
             content = _read_regular(source)
         except run_report.NotRegularFile:
             raise Unhashable(f"{name}: not a regular file (nor a link to one)") from None
         except OSError as exc:
-            raise Unhashable(f"{name}: cannot read ({exc.__class__.__name__})") from None
+            reason = "symlink loop" if exc.errno == errno.ELOOP else "cannot read"
+            raise Unhashable(f"{name}: {reason} ({exc.__class__.__name__})") from None
         digest.update(os.fsencode(name) + b"\0" + kind + hashlib.sha256(content).digest())
     return digest.hexdigest()
+
+
+def _left_out(source: Path, root: Path, artifacts: Path) -> str | None:
+    """What ``source`` lies in that the hash leaves out, if anything (``source`` is in ``root``)."""
+    if _inside(source, artifacts):
+        return "the run directory"
+    skipped = [part for part in source.relative_to(root).parts[:-1] if part in _SKIP_DIRS]
+    return skipped[0] if skipped else None
 
 
 def _read_regular(path: Path) -> bytes:
@@ -829,40 +863,56 @@ def load_summary(run: Run) -> dict[str, Any]:
 
 
 def _gate_passed(invocations: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether the latest coverage gate passed and no suite ran after it."""
+    """Whether the latest coverage gate passed and no suite ran after it.
+
+    From tier P1 (the tier of that coverage gate) the latest mutation gate, run before it, must
+    have passed as well: ``mutation`` skipped or never run leaves no pass (test plan §9.5).
+    """
     passed = False
     cases_passed = False
+    mutation_passed = False
     for invocation in invocations:
         steps = invocation.get("steps")
         for step in steps if isinstance(steps, list) else []:
             command, name, status = step.get("command"), step.get("step"), step.get("status")
             if command in (*SUITES, "mutation") and status != SKIPPED:
                 passed = False  # results changed after the last gate
+                if command == "mutation":  # the gate is its last step
+                    mutation_passed = name == "gate" and status == PASSED
             elif command == "coverage-gate" and name == "cases-report":
                 cases_passed = status == PASSED
             elif command == "coverage-gate" and name == "coverage-gate":
-                passed = cases_passed and status == PASSED
+                mutation_ok = mutation_passed or not needs_mutation(invocation.get("tier"))
+                passed = cases_passed and status == PASSED and mutation_ok
     return passed
 
 
 def write_summary(
-    run: Run, invocation: Mapping[str, Any], *, replace_last: bool = False
+    run: Run, invocation: Mapping[str, Any], *, replaces: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     """Append ``invocation`` to ``qa-summary.json`` and recompute the run's verdict.
 
-    ``replace_last`` puts it in place of the last invocation instead: the same one, written
-    again with what happened while it was being written.
+    ``replaces`` is this invocation's own earlier record: ``invocation`` is the same one, written
+    again with what happened while it was being written. It takes the place of the latest record
+    equal to ``replaces``, never of another command's; if there is none, it is appended.
     """
     summary = load_summary(run)
     invocations: list[dict[str, Any]] = summary["invocations"]
-    if replace_last:
-        invocations.pop()
-    invocations.append(dict(invocation))
+    own = None if replaces is None else json.loads(json.dumps(replaces))  # as it was written
+    index = next((i for i in reversed(range(len(invocations))) if invocations[i] == own), None)
+    if index is None:
+        invocations.append(dict(invocation))
+    else:
+        invocations[index] = dict(invocation)
     summary["gate_passed"] = _gate_passed(invocations)
     summary["passed"] = summary["gate_passed"] and all(
         item.get("exit_code") == 0 and item.get("interrupted") is False for item in invocations
     )
-    _write_json(run.artifacts / SUMMARY, summary)
+    path = run.artifacts / SUMMARY
+    try:
+        _write_json(path, summary)
+    except OSError as exc:
+        raise UsageError(f"{path}: cannot write ({exc.__class__.__name__})") from None
     return summary
 
 
@@ -989,24 +1039,30 @@ def main(
         invocation = record(interrupted=interrupted or seen > 0)
         written = _write_records(run, invocation, e2e)
         if written and len(signals.received) > seen and not invocation["interrupted"]:
-            invocation = record(interrupted=True)  # the records must say what the exit code says
-            written = _write_records(run, invocation, e2e, replace_last=True)
-    interrupted = invocation["interrupted"] or bool(signals.received)
-    exit_code: int = 130 if interrupted else invocation["exit_code"]
-    if written:
-        verdict = "INTERRUPTED" if interrupted else "PASSED" if exit_code == 0 else "FAILED"
-        print(render(run, command, results, verdict))
-    if interrupted:
-        print("qa: interrupted", file=sys.stderr)
+            first, invocation = invocation, record(interrupted=True)  # as the exit code will say
+            written = _write_records(run, invocation, e2e, replaces=first)
+        # The exit code is the recorded one: a signal from here on finds the command finished.
+        # Only when nothing could be recorded does a held signal count on its own.
+        interrupted = invocation["interrupted"] or (not written and bool(signals.received))
+        exit_code: int = 130 if interrupted else invocation["exit_code"]
+        if written:
+            verdict = "INTERRUPTED" if interrupted else "PASSED" if exit_code == 0 else "FAILED"
+            print(render(run, command, results, verdict))
+        if interrupted:
+            print("qa: interrupted", file=sys.stderr)
     return exit_code if written else exit_code or 2
 
 
 def _write_records(
-    run: Run, invocation: Mapping[str, Any], e2e: Mapping[str, Any], *, replace_last: bool = False
+    run: Run,
+    invocation: Mapping[str, Any],
+    e2e: Mapping[str, Any],
+    *,
+    replaces: Mapping[str, Any] | None = None,
 ) -> bool:
     """Write ``invocation`` into ``qa-summary.json``, rewrite the report; ``False`` on error."""
     try:
-        summary = write_summary(run, invocation, replace_last=replace_last)
+        summary = write_summary(run, invocation, replaces=replaces)
     except UsageError as exc:
         print(f"qa: error: {exc}", file=sys.stderr)
         return False

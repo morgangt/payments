@@ -542,7 +542,8 @@ def build(
         "tier": tier,
         "started_at": _checked(manifest.get("started_at"), _TIME_RE),
         "finished_at": finished_at,
-        # ``in progress``: nothing failed yet, but no coverage gate ran after the last suite.
+        # ``in progress``: nothing failed yet, but no coverage gate ran after the last suite
+        # (or, from tier P1, after a passed mutation gate).
         "result": "passed" if passed else "failed" if failed else "in progress",
         "passed": passed,
         "complete": all(report["status"] != "missing" for report in reports),
