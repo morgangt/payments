@@ -34,8 +34,7 @@ NOT_LOGGERS: Final = frozenset({"parser"})  # argparse in the mock CLI: parser.e
 _STDLIB: Final = frozenset({"logging.getLogger", *(f"logging.{m}" for m in _METHODS)})
 _ACTION: Final = re.compile(r"[a-z0-9_.]{1,64}")
 _NOT_FIELDS: Final = frozenset({"exc"})  # Logger.error(exc=True) attaches the traceback
-# Fewer calls than this means the scan stopped seeing part of the service.
-MIN_LOG_CALLS: Final = 55  # 58 when this was written
+_OBSERVABILITY: Final = "payments.observability"
 
 
 def log_calls(tree: ast.AST) -> list[ast.Call]:
@@ -66,6 +65,81 @@ def call_problems_static(call: ast.Call) -> list[str]:
     return problems
 
 
+def _is_logger_factory(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and (dotted(node.func) or "").endswith("get_logger")
+
+
+def _is_logger_type(annotation: ast.expr | None) -> bool:
+    return annotation is not None and ast.unparse(annotation).split(".")[-1] == "Logger"
+
+
+def logger_receivers(tree: ast.AST) -> set[str]:
+    """Every expression of the module that holds a :class:`payments.observability.Logger`.
+
+    ``log = get_logger(...)``, ``get_logger(...)`` used in place, a parameter or attribute
+    annotated ``Logger``, and anything assigned from one of those (``self._log = logger``).
+    """
+    found: set[str] = set()
+    assignments: list[ast.Assign] = []
+    for node in ast.walk(tree):
+        if _is_logger_factory(node):
+            found.add(ast.unparse(node))
+        if isinstance(node, ast.arg) and _is_logger_type(node.annotation):
+            found.add(node.arg)
+        elif isinstance(node, ast.AnnAssign) and (
+            _is_logger_type(node.annotation)
+            or (node.value is not None and _is_logger_factory(node.value))
+        ):
+            found.add(ast.unparse(node.target))
+        elif isinstance(node, ast.Assign):
+            assignments.append(node)
+    grown = True
+    while grown:
+        grown = False
+        for node in assignments:
+            if _is_logger_factory(node.value) or ast.unparse(node.value) in found:
+                for target in map(ast.unparse, node.targets):
+                    grown |= target not in found
+                    found.add(target)
+    return found
+
+
+def imports_logger(tree: ast.AST) -> bool:
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == _OBSERVABILITY
+        and any(alias.name in {"get_logger", "Logger"} for alias in node.names)
+        for node in ast.walk(tree)
+    )
+
+
+def coverage_problems(tree: ast.AST) -> list[str]:
+    """Where the scan would be blind: a logger it does not know or a call it does not read.
+
+    * a module that imports the logger from observability holds it somewhere visible;
+    * a module that holds a logger calls it at least once, and every such call is scanned;
+    * every method called on a logger is one the scan reads.
+    """
+    receivers = logger_receivers(tree)
+    scanned = {id(call) for call in log_calls(tree)}
+    problems: list[str] = []
+    if imports_logger(tree) and not receivers:
+        problems.append("imports the logger but no receiver of it is recognised")
+    on_logger = [
+        call
+        for call in calls(tree)
+        if isinstance(call.func, ast.Attribute) and ast.unparse(call.func.value) in receivers
+    ]
+    if receivers and not on_logger:
+        problems.append(f"holds a logger ({', '.join(sorted(receivers))}) but never calls it")
+    problems.extend(
+        f"line {call.lineno}: {ast.unparse(call.func)}() is not scanned"
+        for call in on_logger
+        if id(call) not in scanned
+    )
+    return problems
+
+
 def stdlib_logging(tree: ast.AST) -> list[tuple[int, str]]:
     """Places that would log around :mod:`payments.observability`."""
     found: list[tuple[int, str]] = []
@@ -91,18 +165,27 @@ def service_files() -> list[Path]:
 
 @pytest.mark.case("SEC-08")
 def test_service_log_calls_use_allowed_fields_only() -> None:
-    problems: list[str] = []
-    seen = 0
-    for path in service_files():
-        for call in log_calls(parse(path)):
-            seen += 1
-            problems.extend(
-                f"{relative(path)}:{call.lineno}: {problem}"
-                for problem in call_problems_static(call)
-            )
+    problems = [
+        f"{relative(path)}:{call.lineno}: {problem}"
+        for path in service_files()
+        for call in log_calls(parse(path))
+        for problem in call_problems_static(call)
+    ]
 
     assert problems == []
-    assert seen >= MIN_LOG_CALLS
+
+
+@pytest.mark.case("SEC-08")
+def test_the_scan_sees_every_logger_of_the_service() -> None:
+    problems = [
+        f"{relative(path)}: {problem}"
+        for path in service_files()
+        for problem in coverage_problems(parse(path))
+    ]
+    importing = [path for path in service_files() if imports_logger(parse(path))]
+
+    assert problems == []
+    assert importing  # the check above ran over real modules
 
 
 @pytest.mark.case("SEC-08")
@@ -162,6 +245,62 @@ def test_every_receiver_but_known_non_loggers_is_scanned() -> None:
     )
 
     assert [call.lineno for call in log_calls(ast.parse(source))] == [2, 3, 4]
+
+
+def test_logger_receivers() -> None:
+    source = (
+        "log = get_logger('a')\n"
+        "class C:\n"
+        "    _other: observability.Logger\n"
+        "    def __init__(self, logger: Logger = log) -> None:\n"
+        "        self._log = logger\n"
+        "        self.copy = self._log\n"
+        "        self.name = 'x'\n"
+        "get_logger('x').error('y')\n"
+        "typed: Logger = get_logger('b')\n"
+    )
+
+    assert logger_receivers(ast.parse(source)) == {
+        "log",
+        "logger",
+        "self._log",
+        "self.copy",
+        "_other",
+        "get_logger('a')",
+        "get_logger('b')",
+        "get_logger('x')",
+        "typed",
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "from payments.observability import Logger, get_logger\n"
+            "log = get_logger('a')\n"
+            "class C:\n"
+            "    def __init__(self, logger: Logger = log) -> None:\n"
+            "        self._log = logger\n"
+            "    def f(self) -> None:\n"
+            "        self._log.info('x')\n",
+            [],
+        ),
+        (
+            "from payments.observability import get_logger\n",
+            ["imports the logger but no receiver of it is recognised"],
+        ),
+        (
+            "from payments.observability import get_logger\nlog = get_logger('a')\n",
+            ["holds a logger (get_logger('a'), log) but never calls it"],
+        ),
+        ("log = get_logger('a')\nlog.msg('x')\n", ["line 2: log.msg() is not scanned"]),
+        ("import argparse\nparser = argparse.ArgumentParser()\nparser.error('x')\n", []),
+    ],
+    ids=["clean", "unrecognised", "never-called", "unscanned-method", "no-logger"],
+)
+def test_scan_blind_spots(source: str, expected: list[str]) -> None:
+    assert coverage_problems(ast.parse(source)) == expected
 
 
 @pytest.mark.parametrize(
