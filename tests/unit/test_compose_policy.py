@@ -43,6 +43,26 @@ def bootstrap_model() -> dict[str, Any]:
     return _load("compose.bootstrap.yaml")
 
 
+def _overlay(base: Any, extra: Any) -> Any:
+    """Compose's merge of an override file, as far as the committed files need it: mappings
+    merge key by key, sequences are joined without duplicates, scalars are replaced."""
+    if isinstance(base, dict) and isinstance(extra, dict):
+        merged = dict(base)
+        for key, value in extra.items():
+            merged[key] = _overlay(base[key], value) if key in base else value
+        return merged
+    if isinstance(base, list) and isinstance(extra, list):
+        return [*base, *(item for item in extra if item not in base)]
+    return extra
+
+
+@pytest.fixture(scope="module")
+def dev(local: dict[str, Any]) -> dict[str, Any]:
+    merged = _overlay(local, _load("compose.dev.yaml"))
+    assert isinstance(merged, dict)
+    return merged
+
+
 def test_local_stack_follows_the_policy(local: dict[str, Any]) -> None:
     assert check_stack(local, "local") == []
 
@@ -53,6 +73,13 @@ def test_test_stack_follows_the_policy(test_stack: dict[str, Any]) -> None:
 
 def test_bootstrap_follows_the_policy(bootstrap_model: dict[str, Any]) -> None:
     assert check_bootstrap(bootstrap_model) == []
+
+
+def test_dev_overlay_follows_its_own_rules_only(dev: dict[str, Any], local: dict[str, Any]) -> None:
+    assert check_stack(dev, "dev") == []
+    # The overlay is what the dev rules allow, the plain stack is not: they are not the same.
+    assert check_stack(dev, "local") != []
+    assert check_stack(local, "dev") != []
 
 
 def test_both_stacks_define_the_same_services_but_the_forwarder(
@@ -639,6 +666,18 @@ LOCAL_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         _set("qa", "volumes", ["./artifacts:/app/artifacts:rw,z"]),
         "qa: volume options beyond ro/rw",
     ),
+    "api with the diagnostics password": (
+        _set("api", "secrets", ["api_key", "db_api_password", "db_diag_password"]),
+        "api: secrets",
+    ),
+    "postgres without the diagnostics role": (
+        _set(
+            "postgres",
+            "secrets",
+            ["db_admin_password", "db_migrator_password", "db_api_password", "db_worker_password"],
+        ),
+        "postgres: secrets",
+    ),
 }
 
 
@@ -681,6 +720,14 @@ TEST_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         "consumer: networks",
     ),
     "qa without test role": (_set("qa", "secrets", ["api_key"]), "qa: secrets"),
+    "diagnostics role in the test stack": (
+        _set(
+            "consumer",
+            "secrets",
+            ["webhook_key", "db_worker_password", "db_diag_password", "amqp_password"],
+        ),
+        "consumer: secrets",
+    ),
     "postgres without test role": (
         _set(
             "postgres",
@@ -690,6 +737,54 @@ TEST_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
         "postgres: secrets",
     ),
 }
+
+
+DEV_VIOLATIONS: dict[str, tuple[Mutation, str]] = {
+    "postgres on every interface": (
+        _set("postgres", "ports", ["5432:5432"]),
+        "postgres: must publish only [('127.0.0.1', 5432)]",
+    ),
+    "amqp published": (
+        _set("rabbitmq", "ports", ["127.0.0.1:5672:5672"]),
+        "rabbitmq: must publish only [('127.0.0.1', 15672)]",
+    ),
+    "api published": (_set("api", "ports", ["127.0.0.1:8000:8000"]), "api: must not publish"),
+    "api on dev-host": (_set("api", "networks", ["data", "ingress", "dev-host"]), "api: networks"),
+    "dev-host internal": (
+        _network("dev-host", internal=True),
+        "network dev-host: must exist and not be internal",
+    ),
+    "writable src": (
+        _set("api", "volumes", ["./src:/app/src"]),
+        "api: bind mount of src must be read-only",
+    ),
+    "consumer gets the tests": (
+        _set("consumer", "volumes", ["./src:/app/src:ro", "./tests:/app/tests:ro"]),
+        "consumer: bind mount of './tests' is not allowed",
+    ),
+    "writable mock root": (
+        _set("webhook-mock", "read_only", False),
+        "webhook-mock: root filesystem must be read-only",
+    ),
+    "writable postgres root": (
+        _set("postgres", "read_only", False),
+        "postgres: root filesystem must be read-only",
+    ),
+    "consumer without the diagnostics password": (
+        _set("consumer", "secrets", ["webhook_key", "db_worker_password", "amqp_password"]),
+        "consumer: secrets",
+    ),
+    "privileged api": (_set("api", "privileged", True), "api: must not set privileged"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DEV_VIOLATIONS))
+def test_dev_policy_catches(case: str, dev: dict[str, Any]) -> None:
+    mutate, expected = DEV_VIOLATIONS[case]
+    model = copy.deepcopy(dev)
+    mutate(model)
+    problems = check_stack(model, "dev")
+    assert any(expected in problem for problem in problems), problems
 
 
 @pytest.mark.parametrize("case", sorted(TEST_VIOLATIONS))
@@ -797,7 +892,12 @@ def test_bootstrap_policy_catches(case: str, bootstrap_model: dict[str, Any]) ->
 
 @pytest.mark.parametrize(
     ("kind", "file", "code"),
-    [("local", "compose.yaml", 0), ("test", "compose.test.yaml", 0), ("test", "compose.yaml", 1)],
+    [
+        ("local", "compose.yaml", 0),
+        ("test", "compose.test.yaml", 0),
+        ("test", "compose.yaml", 1),
+        ("dev", "compose.yaml", 1),
+    ],
 )
 def test_main_reads_a_model_from_stdin(
     kind: str,

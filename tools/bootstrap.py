@@ -43,7 +43,7 @@ PROFILE_ENV: Final = "SECRETS_PROFILE"
 # 64 hex characters plus any reasonable trailing whitespace; anything bigger is not a secret.
 MAX_FILE_BYTES: Final = 1024
 
-LOCAL_SECRETS: Final = (
+_SHARED_SECRETS: Final = (
     "api_key",
     "webhook_key",
     "db_admin_password",
@@ -52,8 +52,10 @@ LOCAL_SECRETS: Final = (
     "db_worker_password",
     "amqp_password",
 )
+# The local stack also has the read-only diagnostics role (payments_diag).
+LOCAL_SECRETS: Final = (*_SHARED_SECRETS, "db_diag_password")
 # The test stack additionally needs the test database role and the test broker account.
-TEST_SECRETS: Final = (*LOCAL_SECRETS, "db_test_password", "amqp_test_password")
+TEST_SECRETS: Final = (*_SHARED_SECRETS, "db_test_password", "amqp_test_password")
 PROFILES: Final[Mapping[str, tuple[str, ...]]] = {"local": LOCAL_SECRETS, "test": TEST_SECRETS}
 
 _HEX_RE: Final = re.compile(rb"[0-9a-fA-F]{64}")

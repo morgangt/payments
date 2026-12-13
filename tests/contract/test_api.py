@@ -32,7 +32,7 @@ TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 def _problem(response: httpx.Response, status: int, code: str) -> dict[str, Any]:
     assert response.status_code == status, response.text
     assert response.headers["content-type"] == "application/problem+json"
-    body = response.json()
+    body: dict[str, Any] = response.json()
     assert body["type"] == f"urn:payments:error:{code}"
     assert body["code"] == code
     assert body["status"] == status
@@ -871,7 +871,7 @@ async def test_storage_unavailable_during_insert_is_503() -> None:
     async def broken(_: Any) -> Any:
         raise StorageUnavailable
 
-    repo.create = broken  # type: ignore[method-assign]
+    repo.create = broken  # type: ignore[method-assign,assignment]
     async with client(app) as c:
         _problem(await post(c), 503, "service_unavailable")
 
@@ -882,7 +882,7 @@ async def test_unexpected_error_is_500_without_traceback() -> None:
     async def boom(_: Any) -> Any:
         raise RuntimeError("secret detail /etc/passwd")
 
-    repo.find_by_key = boom  # type: ignore[method-assign]
+    repo.find_by_key = boom  # type: ignore[method-assign,assignment]
     async with client(app) as c:
         r = await post(c)
     body = _problem(r, 500, "internal_error")
@@ -930,6 +930,8 @@ async def test_framework_validation_error_is_a_problem_without_the_input() -> No
 
 
 @pytest.mark.case("API-10")
+# Any framework status but 404/405 is a defect, 503 included: the service's own 503 comes from
+# StorageUnavailable (test below), never from a stray HTTPException that only looks like it.
 @pytest.mark.parametrize("status", [400, 403, 418, 503])
 async def test_unexpected_framework_status_is_500(status: int) -> None:
     async def failing() -> None:
@@ -953,7 +955,7 @@ async def test_storage_unavailable_escaping_a_route_is_503() -> None:
     assert r.headers["retry-after"] == "2"
 
 
-@pytest.mark.case("QA-01")
+# Not QA-01: that is the contract compared with app.openapi(); this is only its caching.
 def test_openapi_schema_is_built_once() -> None:
     app, _ = build()
     inner: FastAPI = app.app  # type: ignore[assignment]

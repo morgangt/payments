@@ -8,7 +8,13 @@
 # - the application containers get a writable root filesystem;
 # - PostgreSQL (127.0.0.1:5432) and the RabbitMQ management UI (127.0.0.1:15672) are
 #   published on loopback through the extra `dev-host` network: the `data` network is
-#   internal and cannot publish ports. AMQP itself stays unpublished.
+#   internal and cannot publish ports. AMQP itself stays unpublished. `dev-host` is not
+#   internal, so PostgreSQL and RabbitMQ get a route out of Docker while it is attached.
+#
+# The overlay breaks the rules of compose.yaml on purpose; tools/compose_policy.py checks it
+# against its own `dev` rules, which allow exactly the deviations above and nothing else:
+#   docker compose -f compose.yaml -f compose.dev.yaml --profile '*' config --format json \
+#       | python tools/compose_policy.py dev "$PWD"
 
 services:
   postgres:

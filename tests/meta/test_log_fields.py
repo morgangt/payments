@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from types import SimpleNamespace
+from typing import Final, cast
 
 import pytest
 
@@ -51,9 +53,49 @@ def _receiver(call: ast.Call) -> str | None:
     return ast.unparse(call.func.value) if isinstance(call.func, ast.Attribute) else None
 
 
+def _methods(node: ast.expr, receivers: set[str]) -> list[ast.Attribute]:
+    """``log.info`` itself, or both branches of ``(log.warning if c else log.info)``."""
+    if isinstance(node, ast.Attribute) and ast.unparse(node.value) in receivers:
+        return [node]
+    if isinstance(node, ast.IfExp):
+        body, orelse = _methods(node.body, receivers), _methods(node.orelse, receivers)
+        if body and orelse:
+            return body + orelse
+    return []
+
+
+def _local_functions(tree: ast.AST) -> set[str]:
+    return {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+
+
+def _as_call(method: ast.Attribute, site: ast.Call, args: list[ast.expr]) -> ast.Call:
+    call = ast.Call(func=method, args=args, keywords=site.keywords)
+    return ast.copy_location(call, site)
+
+
 def log_calls(tree: ast.AST, receivers: set[str]) -> list[ast.Call]:
-    """Every method call on an expression that holds a payments ``Logger``."""
-    return [call for call in calls(tree) if _receiver(call) in receivers]
+    """Every method call on an expression that holds a payments ``Logger``.
+
+    Two indirect forms are read as the calls they make: a conditional choice of the method,
+    ``(log.warning if c else log.info)(action, ...)`` (one call per branch), and a method handed
+    to a function of the same module first, ``_emit(log.info, action, ...)``, the arguments
+    after it being the call's. Any other way to take a method out is
+    :func:`escaped_methods`.
+    """
+    local = _local_functions(tree)
+    found: list[ast.Call] = []
+    for call in calls(tree):
+        chosen = _methods(call.func, receivers)
+        if chosen:
+            found.extend(_as_call(method, call, call.args) for method in chosen)
+        elif dotted(call.func) in local and call.args:
+            forwarded = _methods(call.args[0], receivers)
+            found.extend(_as_call(method, call, call.args[1:]) for method in forwarded)
+    return found
 
 
 def unrecognised_calls(tree: ast.AST, receivers: set[str]) -> list[ast.Call]:
@@ -138,7 +180,8 @@ def coverage_problems(tree: ast.AST) -> list[str]:
 
     * a module that imports the logger from observability holds it somewhere visible;
     * a module that holds a logger calls it at least once;
-    * no ``debug``/``info``/``warning`` call goes to a receiver the scan does not know.
+    * no ``debug``/``info``/``warning`` call goes to a receiver the scan does not know;
+    * no method of a logger leaves the call it belongs to (see :func:`escaped_methods`).
     """
     receivers = logger_receivers(tree)
     problems: list[str] = []
@@ -151,7 +194,50 @@ def coverage_problems(tree: ast.AST) -> list[str]:
         "as a payments Logger"
         for call in unrecognised_calls(tree, receivers)
     )
+    problems.extend(
+        f"line {line}: {what} hides log calls from the scan"
+        for line, what in escaped_methods(tree, receivers)
+    )
     return problems
+
+
+def escaped_methods(tree: ast.AST, receivers: set[str]) -> list[tuple[int, str]]:
+    """Logger methods taken anywhere but as the function of a call.
+
+    ``fn = log.info; fn(...)``, ``functools.partial(log.info, ...)``, ``getattr(log, name)``
+    and ``log._logger`` all reach the logging machinery through a name the scan cannot follow,
+    so the fields of those calls would go unchecked.
+    """
+    local = _local_functions(tree)
+    called = {
+        id(method)
+        for call in calls(tree)
+        for method in [
+            *_methods(call.func, receivers),
+            *(
+                _methods(call.args[0], receivers)
+                if dotted(call.func) in local and call.args
+                else []
+            ),
+        ]
+    }
+
+    def escapes(node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute):
+            return id(node) not in called and ast.unparse(node.value) in receivers
+        return (
+            isinstance(node, ast.Call)
+            and dotted(node.func) in {"getattr", "vars"}
+            and bool(node.args)
+            and ast.unparse(node.args[0]) in receivers
+        )
+
+    found = {
+        (node.lineno, ast.unparse(node))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute | ast.Call) and escapes(node)
+    }
+    return sorted(found)
 
 
 def stdlib_logging(tree: ast.AST) -> list[tuple[int, str]]:
@@ -257,6 +343,26 @@ def test_static_check(source: str, expected: list[str]) -> None:
     assert call_problems_static(call) == expected
 
 
+def test_indirect_calls_are_checked_like_direct_ones() -> None:
+    source = (
+        "def _emit(method, action, **fields): ...\n"
+        "(log.warning if bad else log.info)('x.y', body=b)\n"
+        "_emit(log.info, 'x.z', webhook_url=u, count=1)\n"
+        "functools.partial(log.info, 'x.w', body=b)\n"
+    )
+    found = [
+        (call.lineno, problem)
+        for call in log_calls(ast.parse(source), _RECEIVERS)
+        for problem in call_problems_static(call)
+    ]
+
+    assert found == [
+        (2, "fields outside the allowlist ['body']"),
+        (2, "fields outside the allowlist ['body']"),
+        (3, "fields outside the allowlist ['webhook_url']"),
+    ]
+
+
 def test_only_logger_receivers_are_checked() -> None:
     source = (
         "task.exception()\n"
@@ -332,8 +438,52 @@ def test_logger_receivers() -> None:
             "parser.error('x')\ntask.exception()\nfuture.exception()\nmath.log(2)\n",
             [],
         ),
+        (
+            "log = get_logger('a')\nlog.info('x')\nfn = log.info\nfn('y', body=b)\n",
+            ["line 3: log.info hides log calls from the scan"],
+        ),
+        (
+            "log = get_logger('a')\nlog.info('x')\nemit = functools.partial(log.warning, 'x')\n",
+            ["line 3: log.warning hides log calls from the scan"],
+        ),
+        (
+            "log = get_logger('a')\nlog.info('x')\ngetattr(log, 'info')('y', body=b)\n",
+            ["line 3: getattr(log, 'info') hides log calls from the scan"],
+        ),
+        (
+            "log = get_logger('a')\nlog.info('x')\nlog._logger.info('y', extra={'body': b})\n",
+            [
+                "line 3: log._logger.info() goes to something not recognised as a payments Logger",
+                "line 3: log._logger hides log calls from the scan",
+            ],
+        ),
+        (
+            "class C:\n    def __init__(self, logger: Logger) -> None:\n"
+            "        self._log = logger\n        self._log.info('x')\n"
+            "        handlers = [self._log.error]\n",
+            ["line 5: self._log.error hides log calls from the scan"],
+        ),
+        (
+            "log = get_logger('a')\n"
+            "def _emit(method, action, **fields): ...\n"
+            "(log.warning if bad else log.info)('x', count=1)\n"
+            "_emit(log.info, 'y', count=2)\n",
+            [],
+        ),
     ],
-    ids=["clean", "unrecognised", "never-called", "unknown-receiver", "no-logger"],
+    ids=[
+        "clean",
+        "unrecognised",
+        "never-called",
+        "unknown-receiver",
+        "no-logger",
+        "alias",
+        "partial",
+        "getattr",
+        "inner-logger",
+        "bound-method-in-a-list",
+        "conditional-and-forwarded",
+    ],
 )
 def test_scan_blind_spots(source: str, expected: list[str]) -> None:
     assert coverage_problems(ast.parse(source)) == expected
@@ -423,3 +573,62 @@ def test_calls_from_tests_are_not_the_services() -> None:
     assert not from_service(_call())
     assert from_service(_call(caller=str(logguard.SERVICE_ROOTS[0] / "api" / "routes.py")))
     assert from_service(_call(caller=str(logguard.SERVICE_ROOTS[1] / "app.py")))
+
+
+@pytest.fixture
+def isolated_calls() -> Iterator[None]:
+    """Keep this test's synthetic calls and verdicts apart from the real ones of the run."""
+    saved, late = drain(), logguard.late_problems()
+    yield
+    drain()
+    logguard._late[:] = late
+    logguard._calls.extend(saved)
+
+
+@pytest.mark.case("SEC-08")
+@pytest.mark.usefixtures("isolated_calls")
+@pytest.mark.parametrize(
+    ("exitstatus", "expected"),
+    [
+        (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED),
+        (pytest.ExitCode.INTERRUPTED, pytest.ExitCode.INTERRUPTED),
+    ],
+)
+def test_calls_after_the_last_test_fail_the_session(
+    exitstatus: pytest.ExitCode, expected: pytest.ExitCode
+) -> None:
+    """Session fixtures shut the service down after every test's guard has run."""
+    service = str(logguard.SERVICE_ROOTS[0] / "worker" / "main.py")
+    logguard._calls.append(_call({"webhook_url": "x"}, caller=service))
+    logguard._calls.append(_call({"webhook_url": "x"}))  # a test's own call: not checked
+    session = SimpleNamespace(exitstatus=exitstatus)
+
+    logguard.pytest_sessionfinish(cast(pytest.Session, session), exitstatus)
+
+    assert session.exitstatus == expected
+    assert logguard.late_problems() == [
+        "main.py 'payment.created': fields outside the allowlist ['webhook_url']"
+    ]
+    lines: list[str] = []
+    sections: list[str] = []
+    reporter = SimpleNamespace(section=lambda title, **_: sections.append(title), line=lines.append)
+    logguard.pytest_terminal_summary(cast(pytest.TerminalReporter, reporter))
+    assert sections == ["log calls after the last test break spec §7.3"]
+    assert lines == logguard.late_problems()
+
+
+@pytest.mark.usefixtures("isolated_calls")
+def test_a_clean_session_end_keeps_its_status() -> None:
+    service = str(logguard.SERVICE_ROOTS[0] / "worker" / "main.py")
+    payment_id = "019b1a2c-0000-7000-8000-000000000000"
+    logguard._calls.append(_call({"payment_id": payment_id}, caller=service))
+    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
+
+    logguard.pytest_sessionfinish(cast(pytest.Session, session), pytest.ExitCode.OK)
+
+    assert session.exitstatus == pytest.ExitCode.OK
+    assert logguard.late_problems() == []
+    sections: list[str] = []
+    reporter = SimpleNamespace(section=lambda title, **_: sections.append(title), line=print)
+    logguard.pytest_terminal_summary(cast(pytest.TerminalReporter, reporter))
+    assert sections == []

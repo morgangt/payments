@@ -10,6 +10,8 @@
 #   migrator         schema owner, runs migrations          secret db_migrator_password
 #   payments_api     API runtime role                       secret db_api_password
 #   payments_worker  worker runtime role                    secret db_worker_password
+#   payments_diag    read-only diagnostics, payments.tools.diag (DB_DIAG_ROLE=true):
+#                    SELECT only, read-only transactions       secret db_diag_password
 #   payments_test    test stack only (DB_TEST_ROLE=true):   secret db_test_password
 #                    creates isolated databases and may SET ROLE to the three roles above
 #
@@ -60,10 +62,21 @@ case "${DB_TEST_ROLE:-false}" in
     *) fail "DB_TEST_ROLE must be true or false" ;;
 esac
 
+with_diag_role=false
+case "${DB_DIAG_ROLE:-false}" in
+    true)
+        with_diag_role=true
+        PW_DIAG="$(read_secret db_diag_password)"
+        export PW_DIAG
+        ;;
+    false) ;;
+    *) fail "DB_DIAG_ROLE must be true or false" ;;
+esac
+
 # Each step is one transaction: a failure leaves nothing half-done behind. The entrypoint does
 # not rerun these scripts once the data directory exists, so a partial run would otherwise stay.
 psql_admin --single-transaction --file=- --dbname=postgres \
-    --set=with_test_role="$with_test_role" <<'SQL'
+    --set=with_test_role="$with_test_role" --set=with_diag_role="$with_diag_role" <<'SQL'
 SET log_statement = 'none';
 SET log_min_error_statement = 'panic';
 SET log_min_duration_statement = -1;
@@ -97,6 +110,20 @@ ALTER ROLE payments_worker SET idle_in_transaction_session_timeout = '15s';
 REVOKE ALL ON DATABASE postgres FROM PUBLIC;
 REVOKE ALL ON DATABASE template1 FROM PUBLIC;
 
+\if :with_diag_role
+\getenv pw_diag PW_DIAG
+-- Diagnostics only read (payments.tools.diag): SELECT through init-db.sql, and every
+-- transaction is read-only unless a session asks otherwise, which it has no privilege to use.
+CREATE ROLE payments_diag LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    PASSWORD :'pw_diag';
+ALTER ROLE payments_diag SET search_path = app;
+ALTER ROLE payments_diag SET timezone = 'UTC';
+ALTER ROLE payments_diag SET default_transaction_read_only = 'on';
+ALTER ROLE payments_diag SET lock_timeout = '5s';
+ALTER ROLE payments_diag SET statement_timeout = '5s';
+ALTER ROLE payments_diag SET idle_in_transaction_session_timeout = '30s';
+\endif
+
 \if :with_test_role
 \getenv pw_test PW_TEST
 -- Integration tests create one database per run (it owns them) and apply init-db.sql there;
@@ -110,7 +137,7 @@ GRANT CONNECT ON DATABASE postgres TO payments_test;
 \endif
 SQL
 
-unset PW_MIGRATOR PW_API PW_WORKER PW_TEST
+unset PW_MIGRATOR PW_API PW_WORKER PW_TEST PW_DIAG
 
 test_grant=()
 if [[ "$with_test_role" == true ]]; then
