@@ -38,10 +38,11 @@ PAYMENT = PaymentInput(
 POLICY = UrlPolicy(WebhookUrlPolicy.ANY_PUBLIC, AppEnv.TEST)
 
 
-class LosingRepository:
-    """find_by_key misses, then the INSERT loses the race to a concurrent request."""
+class RecordingRepository:
+    """find_by_key misses; the INSERT either wins or loses the race to another request."""
 
-    def __init__(self, winner_hash: bytes) -> None:
+    def __init__(self, winner_hash: bytes, *, won: bool) -> None:
+        self.won = won
         self.winner = KeyMatch(
             payment_id=uuid7(),
             request_hash=winner_hash,
@@ -55,7 +56,7 @@ class LosingRepository:
 
     async def create(self, payment: NewPayment) -> tuple[bool, KeyMatch]:
         self.created.append(payment)
-        return False, self.winner
+        return self.won, self.winner
 
     async def get(self, payment_id: UUID) -> None:
         return None
@@ -83,26 +84,40 @@ def test_default_draw_covers_all_values() -> None:
     assert set(seen) == set(range(10))
 
 
+def _created_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage() == "payment.created"]
+
+
+async def test_won_insert_is_new_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    repo = RecordingRepository(CreatePayment.fingerprint(PAYMENT), won=True)
+    with caplog.at_level(logging.INFO):
+        result = await CreatePayment(repo, POLICY, draw=lambda: 3)("key-1", PAYMENT, uuid7())
+    assert not result.replayed
+    assert len(_created_logs(caplog)) == 1
+
+
 async def test_lost_race_with_same_request_is_a_replay(caplog: pytest.LogCaptureFixture) -> None:
-    repo = LosingRepository(CreatePayment.fingerprint(PAYMENT))
+    repo = RecordingRepository(CreatePayment.fingerprint(PAYMENT), won=False)
     create = CreatePayment(repo, POLICY, draw=lambda: 3)
     with caplog.at_level(logging.INFO):
         result = await create("key-1", PAYMENT, uuid7())
     assert result.replayed
     assert result.payment_id == repo.winner.payment_id
     assert len(repo.created) == 1
-    assert not [r for r in caplog.records if r.getMessage() == "payment.created"]
+    assert _created_logs(caplog) == []
 
 
 async def test_lost_race_with_other_request_is_a_conflict() -> None:
-    repo = LosingRepository(b"\x00" * 32)
+    repo = RecordingRepository(b"\x00" * 32, won=False)
     create = CreatePayment(repo, POLICY, draw=lambda: 3)
     with pytest.raises(IdempotencyConflict):
         await create("key-1", PAYMENT, uuid7())
 
 
-@pytest.mark.parametrize(("draw", "declined"), [(0, True), (1, False), (9, False)])
-async def test_only_zero_declines(draw: int, declined: bool) -> None:
-    repo = LosingRepository(CreatePayment.fingerprint(PAYMENT))
+@pytest.mark.case("PAY-08")
+@pytest.mark.parametrize("draw", range(10))
+async def test_only_zero_declines(draw: int) -> None:
+    declined = draw == 0
+    repo = RecordingRepository(CreatePayment.fingerprint(PAYMENT), won=True)
     await CreatePayment(repo, POLICY, draw=lambda: draw)("key-1", PAYMENT, uuid7())
     assert repo.created[0].simulate_decline is declined
