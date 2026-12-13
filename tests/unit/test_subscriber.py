@@ -1226,11 +1226,15 @@ async def test_handler_crash_is_logged_by_body_hash(rig: Rig, stream: io.StringI
 
 
 async def test_failed_stop_is_logged_exactly(rig: Rig, stream: io.StringIO) -> None:
+    # A failed basic.cancel ends the run (SubscriptionStuck): no pause, no resubscription.
     rig.consumption.stop_error = ConnectionError("channel gone")
     rig.handler = scripted(TaskOutcome.retry(uuid7()))
-    async with rig.supervised():
-        await rig.deliver(raw(b"x"))
-        await rig.resumed()
+    await rig.deliver(raw(b"x"))
+    with pytest.raises(module.SubscriptionStuck) as stuck:
+        await rig.subscriber.run(rig.consumption)
+    assert str(stuck.value) == "basic.cancel failed"
+    assert stuck.value.__cause__ is None
+    assert stuck.value.__suppress_context__
     assert logged(stream) == [
         {
             "level": "ERROR",
@@ -1239,8 +1243,6 @@ async def test_failed_stop_is_logged_exactly(rig: Rig, stream: io.StringIO) -> N
             "error_type": "ConnectionError",
             "frames": True,
         },
-        paused("storage_unavailable"),
-        resumed(),
     ]
 
 
