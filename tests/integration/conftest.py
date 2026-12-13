@@ -8,6 +8,7 @@ end; in the ``qa`` container the services of the test stack are used instead
 
 from __future__ import annotations
 
+import gc
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,19 @@ from tests.integration.rabbit_support import (
 )
 from tests.integration.support import API_KEY, lifespan
 from tests.integration.worker_process import Stack, WebhookMock, webhook_mock, worker_stack
+
+
+@pytest.fixture(autouse=True)
+async def _collect_on_the_loop() -> AsyncIterator[None]:
+    """Collect each test's garbage on the event loop's thread.
+
+    aio-pika does not close a connection whose ``connect`` failed (a wrong password, a broker
+    outage); its ``__del__`` schedules ``close()`` on the running loop. Collected in a thread
+    without one (``asyncio.to_thread``, the broker inspection of ``rabbit_support``) it leaves
+    a ``close`` coroutine that was never awaited, reported as an error of a later test.
+    """
+    yield
+    gc.collect()
 
 
 @pytest.fixture(scope="session")

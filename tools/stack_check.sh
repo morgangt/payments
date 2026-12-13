@@ -355,7 +355,8 @@ expect "passwords are stored as SCRAM-SHA-256" "t" \
     admin "SELECT bool_and(rolpassword LIKE 'SCRAM-SHA-256\$%') FROM pg_authid WHERE rolcanlogin"
 expect "role settings: exactly those of init-db.sh, none per database or for a whole database" \
     "$(printf '%s\n' 'migrator|*|search_path=app,TimeZone=UTC' "payments_api|*|$API_SETTINGS" \
-        'payments_test|*|search_path=app,TimeZone=UTC' "payments_worker|*|$WORKER_SETTINGS")" \
+        'payments_test|*|createrole_self_grant=set, inherit,search_path=app,TimeZone=UTC' \
+        "payments_worker|*|$WORKER_SETTINGS")" \
     admin "$ROLE_SETTINGS_SQL"
 expect "large objects: only the administrator may create or write them (payments)" "" \
     admin "$LO_WRITERS_SQL"
