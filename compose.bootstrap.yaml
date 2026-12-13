@@ -4,9 +4,10 @@
 #   docker compose -f compose.bootstrap.yaml run --build --rm bootstrap-test   # .secrets-test/
 #
 # Existing files are kept and validated, missing ones are created (64 hex characters, 0600).
-# No network, read-only root filesystem; the only writable path is the secrets directory. The
-# entrypoint starts as root just to hand a freshly created directory to uid 10001, which every
-# service of the stacks runs as, and then runs the generator as that user.
+# No network, read-only root filesystem; the only writable paths are the secrets directory and,
+# for bootstrap-test, ./artifacts (the run directory of the qa container). The entrypoint
+# starts as root just to hand a freshly created directory to uid 10001, which every service of
+# the stacks runs as, and then runs the generator as that user.
 
 name: payments-bootstrap
 
@@ -41,9 +42,17 @@ services:
     environment:
       SECRETS_DIR: /secrets
       SECRETS_PROFILE: test
+      # The run directory of `qa` (compose.test.yaml mounts it at /app/artifacts): created or
+      # taken over for uid 10001 here, so the reports need no `chmod 0777` on the host.
+      ARTIFACTS_DIR: /artifacts
     volumes:
       - type: bind
         source: ./.secrets-test
         target: /secrets
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ./artifacts
+        target: /artifacts
         bind:
           create_host_path: true

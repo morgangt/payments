@@ -11,6 +11,12 @@
 # The directory gets mode 0755, the files stay 0600 (only uid 10001 reads them). File names
 # are not secret, and `docker build` without BuildKit lists every directory of the context,
 # .dockerignore'd ones included: with 0700 it fails on "can't stat .secrets".
+#
+# With ARTIFACTS_DIR (bootstrap-test: ./artifacts, the run directory compose.test.yaml mounts
+# into `qa`), that directory is handed to the app user as well, mode 0755: only the containers
+# write reports, the host reads them. A directory created by Docker or left empty (e.g. by
+# `mkdir artifacts`) is taken over; one of the app user is kept with its contents (`qa check`
+# refuses to start a run in a non-empty one); a non-empty one of anybody else is refused.
 set -euo pipefail
 
 readonly APP_UID=10001
@@ -28,6 +34,20 @@ if [[ "$(id -u)" != 0 ]]; then
 fi
 
 [[ -d "$SECRETS_DIR" && ! -L "$SECRETS_DIR" ]] || fail "$SECRETS_DIR is not a directory"
+
+if [[ -n "${ARTIFACTS_DIR:-}" ]]; then
+    [[ -d "$ARTIFACTS_DIR" && ! -L "$ARTIFACTS_DIR" ]] || fail "$ARTIFACTS_DIR is not a directory"
+    owner="$(stat -c '%u:%g' -- "$ARTIFACTS_DIR")"
+    if [[ "$owner" != "$APP_UID:$APP_GID" ]]; then
+        [[ -z "$(ls -A -- "$ARTIFACTS_DIR")" ]] ||
+            fail "$ARTIFACTS_DIR belongs to uid:gid $owner and is not empty; empty or remove" \
+                "the host directory, a run starts with an empty one"
+        chown "$APP_UID:$APP_GID" -- "$ARTIFACTS_DIR"
+        # As the new owner: root without CAP_FOWNER may not chmod a directory of the host user.
+        setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups --inh-caps=-all \
+            -- chmod 0755 -- "$ARTIFACTS_DIR"
+    fi
+fi
 
 owner="$(stat -c '%u:%g' -- "$SECRETS_DIR")"
 case "$owner" in
