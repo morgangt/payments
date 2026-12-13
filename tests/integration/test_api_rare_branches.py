@@ -8,6 +8,7 @@ idempotency key.
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
@@ -42,6 +43,12 @@ pytestmark = pytest.mark.integration
 
 # OPS-11: no request may hang longer than this, whatever the pool does.
 REQUEST_CEILING_SECONDS: Final = 10.0
+# OPS-11 holds the pool with requests waiting on locks. With the API role's lock_timeout (3 s)
+# they let go after 3 s, and a burst that starts 2 s late on a slow runner already finds the
+# pool free again. A role whose lock_timeout is as long as it can be leaves more room: still
+# below its statement_timeout (5 s) and the API's client-side command timeout (6 s), so the
+# lock timeout is what ends the wait.
+PATIENT_LOCK_TIMEOUT: Final = "4500ms"
 
 
 @asynccontextmanager
@@ -102,6 +109,38 @@ async def test_requests_behind_a_lock_that_rolls_back_fail_fast_and_retry_create
     assert again.json() == retry.json()
     assert await count_by_key(admin, key) == 1
     assert len(await outbox_rows(admin, UUID(retry.json()["payment_id"]))) == 1
+
+
+@pytest.mark.case("IDE-10")
+async def test_a_holder_rolling_back_while_requests_wait_lets_one_of_them_create(
+    client: httpx.AsyncClient, pg_server: pg.PgServer, admin: Any
+) -> None:
+    """IDE-10 when the holder rolls back before the lock timeout, while three requests wait.
+
+    The first waiter's INSERT goes through, the others then wait on it and find its row: one
+    payment, created once, and the same answer for all three.
+    """
+    key = new_key()
+    holder = await pg_server.connect()
+    try:
+        await hold_key(holder, key)
+        waiting = [asyncio.create_task(timed(post(client, key=key))) for _ in range(3)]
+        await wait_for_lock_waiters(admin, 3)
+        await holder.execute("ROLLBACK")
+        answered = await asyncio.wait_for(asyncio.gather(*waiting), REQUEST_CEILING_SECONDS)
+    finally:
+        await holder.close()
+
+    responses = [response for response, _ in answered]
+    assert [response.status_code for response in responses] == [202, 202, 202]
+    replayed = sorted(response.headers["Idempotency-Replayed"] for response in responses)
+    assert replayed == ["false", "true", "true"]
+    assert len({response.json()["payment_id"] for response in responses}) == 1
+    assert len({response.json()["created_at"] for response in responses}) == 1
+    # Released by the rollback, not by the lock timeout (3 s): nobody got a 503.
+    assert max(elapsed for _, elapsed in answered) < 3
+    assert await count_by_key(admin, key) == 1
+    assert len(await outbox_rows(admin, UUID(responses[0].json()["payment_id"]))) == 1
 
 
 # --- IDE-11 -------------------------------------------------------------------------------
@@ -276,13 +315,43 @@ async def test_every_timestamp_column_is_timestamptz(admin: Any) -> None:
 # --- OPS-11 -------------------------------------------------------------------------------
 
 
+@asynccontextmanager
+async def patient_api_role(pg_server: pg.PgServer, admin: Any) -> AsyncIterator[str]:
+    """The API role's privileges and password with :data:`PATIENT_LOCK_TIMEOUT`."""
+    role = f"payments_api_patient_{secrets.token_hex(4)}"
+    password = pg_server.passwords[pg.API_ROLE]
+    await admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    try:
+        settings = {**pg.ROLE_SETTINGS[pg.API_ROLE], "lock_timeout": PATIENT_LOCK_TIMEOUT}
+        for name, value in settings.items():
+            await admin.execute(f"ALTER ROLE {role} SET {name} = '{value}'")
+        await admin.execute(f"GRANT CONNECT ON DATABASE {pg.DB_NAME} TO {role}")
+        await admin.execute(f"GRANT USAGE ON SCHEMA public TO {role}")
+        await admin.execute(f"GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO {role}")
+        yield role
+    finally:
+        await admin.execute(f"DROP OWNED BY {role}")
+        await admin.execute(f"DROP ROLE {role}")
+
+
 @pytest.mark.case("OPS-11")
 async def test_exhausted_pool_answers_503_quickly_and_ready_recovers(
     pg_server: pg.PgServer, admin: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
+    async with patient_api_role(pg_server, admin) as role:
+        await _exhaust_the_pool(pg_server, admin, caplog, role)
+
+
+async def _exhaust_the_pool(
+    pg_server: pg.PgServer, admin: Any, caplog: pytest.LogCaptureFixture, role: str
+) -> None:
     # Two connections, no overflow, a one-second wait for a free one (spec §2.2 allows ≤ 3 s).
     settings = api_settings_for(
-        pg_server, db_pool_size=2, db_pool_max_overflow=0, db_pool_timeout_seconds=1.0
+        pg_server,
+        db_user=role,
+        db_pool_size=2,
+        db_pool_max_overflow=0,
+        db_pool_timeout_seconds=1.0,
     )
     held = [new_key("busy") for _ in range(2)]
     burst_keys = [new_key("burst") for _ in range(10)]

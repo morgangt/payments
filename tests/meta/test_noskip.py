@@ -115,5 +115,27 @@ def test_summary_lists_each_offence() -> None:
     assert lines == ["t.py::x (call): skipped"]
 
 
+@pytest.mark.usefixtures("isolated")
+def test_a_red_verdict_follows_the_final_line() -> None:
+    written: list[tuple[str, str, dict[str, bool]]] = []
+    reporter = SimpleNamespace(
+        write_sep=lambda sep, title, **markup: written.append((sep, title, markup))
+    )
+    plugins = {"terminalreporter": reporter}
+    config = SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=plugins.get))
+
+    noskip.pytest_unconfigure(cast(pytest.Config, config))
+    assert written == []  # a clean run adds nothing
+
+    noskip.pytest_runtest_logreport(_report("skipped"))
+    noskip.pytest_runtest_logreport(_report("passed", wasxfail=""))
+    noskip.pytest_unconfigure(cast(pytest.Config, config))
+    assert written == [("=", "FAILED: 2 skipped or xfailed (§9.1)", {"red": True, "bold": True})]
+
+    plugins.clear()  # -p no:terminal: nowhere to write, nothing breaks
+    noskip.pytest_unconfigure(cast(pytest.Config, config))
+    assert len(written) == 1
+
+
 def test_plugin_is_active(pytestconfig: pytest.Config) -> None:
     assert pytestconfig.pluginmanager.has_plugin("tests.plugins.noskip")

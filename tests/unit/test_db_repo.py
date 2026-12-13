@@ -53,6 +53,12 @@ def _dbapi(kind: type[sa_exc.DBAPIError], sqlstate: str | None) -> sa_exc.DBAPIE
         (asyncpg.exceptions.CannotConnectNowError("x"), "server_shutdown"),
         (asyncpg.exceptions.InvalidPasswordError("x"), "auth_failed"),
         (asyncpg.exceptions.InvalidCatalogNameError("x"), "database_missing"),
+        # A standby after failover, an object busy for a moment, an I/O error of the server.
+        (_dbapi(sa_exc.InternalError, "25006"), "read_only_transaction"),
+        (asyncpg.exceptions.ReadOnlySQLTransactionError("x"), "read_only_transaction"),
+        (_dbapi(sa_exc.OperationalError, "55006"), "object_in_use"),
+        (asyncpg.exceptions.ObjectInUseError("x"), "object_in_use"),
+        (_dbapi(sa_exc.OperationalError, "58030"), "io_error"),
     ],
 )
 def test_transient_failures(error: BaseException, code: str) -> None:
@@ -78,6 +84,39 @@ def test_transient_failures(error: BaseException, code: str) -> None:
     ],
 )
 def test_failures_a_retry_cannot_fix(error: BaseException, code: str) -> None:
+    assert classify(error) == (False, code)
+
+
+def _stale(kind: type[sa_exc.DBAPIError] = sa_exc.NotSupportedError) -> sa_exc.DBAPIError:
+    """What SQLAlchemy raises for a statement a migration invalidated: the adapter error in
+    ``orig`` (SQLSTATE copied), asyncpg's exception as its cause."""
+    orig = _Orig("0A000")
+    orig.__cause__ = asyncpg.exceptions.InvalidCachedStatementError("plan changed")
+    return kind(SECRET_SQL, {"k": "client-data"}, orig, hide_parameters=True)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.exceptions.InvalidCachedStatementError("cached plan must not change result type"),
+        _stale(),
+        _stale(sa_exc.DBAPIError),
+    ],
+    ids=["driver", "wrapped", "wrapped_generic"],
+)
+def test_statement_made_stale_by_a_migration_is_transient(error: BaseException) -> None:
+    # SQLAlchemy clears its statement caches on this error: the retry prepares it again.
+    assert classify(error) == (True, "stale_statement")
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (asyncpg.exceptions.FeatureNotSupportedError("x"), "FeatureNotSupportedError:0A000"),
+        (_dbapi(sa_exc.NotSupportedError, "0A000"), "NotSupportedError:0A000"),
+    ],
+)
+def test_other_unsupported_features_are_not_retried(error: BaseException, code: str) -> None:
     assert classify(error) == (False, code)
 
 
@@ -157,9 +196,30 @@ async def test_other_failures_become_opaque_storage_errors(
     assert '"error_type":' in line
 
 
-async def test_ready_reports_a_permanent_failure_as_not_ready() -> None:
+async def test_ready_reports_a_permanent_failure_as_not_ready(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     repo = PgPaymentRepository(_Failing(_dbapi(sa_exc.ProgrammingError, "42P01")))  # type: ignore[arg-type]
     assert await repo.ready() is False
+    # Polled every few seconds and expected before the first migration: one WARNING line per
+    # probe, without the frames an ERROR on a request path carries.
+    [record] = [r for r in caplog.records if r.getMessage() == "db.failed"]
+    fields: dict[str, Any] = record.fields  # type: ignore[attr-defined]
+    assert fields == {"component": "ready", "error_code": "ProgrammingError:42P01"}
+    assert record.levelno == logging.WARNING
+    assert not record.exc_info
+    assert "frames" not in JsonFormatter("api").format(record)
+
+
+async def test_missing_table_on_a_request_path_is_an_error_with_frames(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo = PgPaymentRepository(_Failing(_dbapi(sa_exc.ProgrammingError, "42P01")))  # type: ignore[arg-type]
+    with pytest.raises(StorageError):
+        await repo.get(uuid7())
+    [record] = [r for r in caplog.records if r.getMessage() == "db.failed"]
+    assert record.levelno == logging.ERROR
+    assert '"frames":' in JsonFormatter("api").format(record)
 
 
 @pytest.mark.parametrize("error", [ValueError("bug"), KeyError("bug")])

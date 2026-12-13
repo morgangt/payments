@@ -5,6 +5,8 @@ Commands, in the order CI runs them, each one a separate ``docker compose run qa
 ``check``
     Ruff lint and format check, strict mypy, ``uv lock --check``, static contract checks, and a
     guard that every test carries a level marker (a test without one never runs in any suite).
+    The lint findings are also saved as ``static/ruff.json`` and the type check as JUnit XML,
+    ``static/mypy.xml`` (a test case per file with errors, a single passing one otherwise).
 ``unit``
     ``unit or property or contract`` tests under coverage, no infrastructure.
 ``test``
@@ -30,7 +32,8 @@ and ``PYTEST_ADDOPTS``/``PYTEST_PLUGINS`` are not passed on.
 ``artifacts`` by default), which CI mounts and empties before ``qa check``. ``check`` and
 ``all`` start a run and refuse a directory that is not empty (§9.4). They write
 ``qa-run.json`` with a fresh run ID (``$QA_RUN_ID`` when CI sets one, otherwise UTC time plus
-random hex), the commit SHA when known (informational) and a content hash of the run's inputs
+random hex), the commit SHA when known (informational), the image versions given by the host
+and a content hash of the run's inputs
 (``inputs_hash``: code, tests, docs, configuration, lock file). The hash needs no git, so it also
 works in the qa image, which is built without ``.git``. The other commands continue that run,
 or start one in an empty directory; they refuse to continue when the inputs differ (a rebuilt
@@ -40,12 +43,44 @@ ID, so ``cases_report`` never merges results of another run, and every suite fir
 own previous outputs (``coverage/.coverage.<suite>.*``, ``cases/<suite>-*.json``,
 ``junit/<suite>.xml``), so a re-run replaces them. Layout::
 
-    qa-run.json  qa-summary.json        run ID, commit, inputs hash; every step and status
+    qa-run.json  qa-summary.json        run ID, commit, images, inputs hash; every invocation
+    summary.json  summary.md            final report, rewritten by every command (see below)
     logs/<command>.<step>.log           full output of each step (lint and mypy included)
+    static/ruff.json  static/mypy.xml   lint findings (ruff JSON), type check (JUnit XML)
     junit/<suite>.xml  cases/<suite>-<pid>.json   JUnit XML and per-process case results
     coverage/.coverage.<suite>.<host>.pid<pid>.<random>   one data file per measured process
     coverage/.coverage  coverage.json  coverage.xml  coverage-html/
     cases.json  coverage-gate.json  hypothesis/
+    e2e-summary.json                    anonymised E2E summary, written by the E2E suite
+    mutation.json  mutation/            reserved for the mutation report (§9.5)
+
+**Final report** (``payments.tools.run_report``). Every invocation, ``qa all`` included, ends
+by checking the E2E summary, when there is one: if it fails the anonymisation check, a failed
+``report/e2e-summary`` step is added, its problem paths go to stderr and the command fails.
+Then, with SIGINT and SIGTERM held off, it rewrites ``qa-summary.json``, ``summary.json`` and
+``summary.md``, so the last command of a run leaves the final
+version: run ID, commit, inputs hash, tier, start and end times, the latest status of every
+step, the image versions, which §9.4 reports are present or missing (``mutation.json`` from
+tier P1), the checked E2E summary, and every file of the run directory with its size and
+SHA-256. ``passed`` there is the verdict of ``qa-summary.json`` and additionally requires an E2E
+summary, when present, to pass the anonymisation check; ``complete`` says that no required
+report is missing. No environment value is copied into it.
+
+**What the host or CI supplies** (the qa image has neither ``.git`` nor Docker), to the command
+that starts the run (``qa check`` or ``qa all``), e.g. ``docker compose run -e QA_COMMIT_SHA
+-e QA_IMAGES --rm qa check``:
+
+* ``QA_COMMIT_SHA``: the commit under test (7 to 40 hex digits); without it ``git rev-parse
+  HEAD`` is tried, then the commit is ``unknown``;
+* ``QA_IMAGES``: whitespace-separated ``<reference>=<image ID>`` of every image of the stack,
+  e.g. from ``docker compose -f compose.test.yaml config --images`` and ``docker image inspect
+  --format '{{.Id}}' <reference>``; without it the images are ``unknown``, and entries that are
+  not an exact reference and ``sha256:`` ID are rejected and only counted;
+* ``e2e-summary.json`` in the run directory, written by the E2E suite (in ``qa e2e`` it gets
+  ``$ARTIFACTS_DIR``; on the host it writes to the same directory). Its format, an allowlist of
+  counts, durations, case IDs and status words without identifiers, URLs, keys or free text, is
+  described in ``payments.tools.run_report``;
+* ``mutation.json`` (and ``mutation/`` for anything else) from the mutation gate.
 
 **Coverage of child processes** (spike 0.6, ``tests/unit/test_coverage_processes.py``).
 ``unit`` and ``test`` run ``coverage run -m pytest`` from the project root with
@@ -73,7 +108,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import secrets
 import shlex
 import shutil
@@ -83,14 +117,17 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import IO, Any, Final, NoReturn, Protocol, cast
 
+from payments.tools import run_report
 from payments.tools.cases_report import TIERS, ReportError, tier_rank, validate_run_id
+from payments.tools.run_report import COMMIT_RE, IMAGES_ENV, parse_images, restore_images
 
 COMMANDS: Final = ("check", "unit", "test", "e2e", "mutation", "coverage-gate")
 LEVEL_MARKERS: Final = (
@@ -114,7 +151,6 @@ OK_STATUSES: Final = frozenset({PASSED, NO_TESTS, SKIPPED})
 EXIT_NO_TESTS: Final = 5  # pytest.ExitCode.NO_TESTS_COLLECTED
 EXIT_CANNOT_START: Final = 127
 _STOP_TIMEOUT: Final = 10.0
-_COMMIT_RE: Final = re.compile(r"[0-9a-f]{7,40}")
 # Pytest options a user may not pass to a suite: they would change the selection, the plugins
 # (the case recorder) or where results go. Short options are also caught inside a cluster.
 _FORBIDDEN_LONG: Final = frozenset(
@@ -233,6 +269,8 @@ class Run:
     commit: str | None
     inputs: str | None = None
     python: str = sys.executable
+    started_at: str | None = None
+    images: Mapping[str, Any] = field(default_factory=lambda: parse_images(None))
 
     def path(self, *parts: str) -> str:
         return str(self.artifacts.joinpath(*parts))
@@ -357,10 +395,24 @@ def run_steps(
 def check_steps(run: Run) -> list[Step]:
     py = run.python
     unmarked = f"not ({' or '.join(LEVEL_MARKERS)})"
+    ruff_json = (
+        "--exit-zero",
+        "--output-format=json",
+        f"--output-file={run.path('static', 'ruff.json')}",
+    )
+    mypy_xml = f"--junit-xml={run.path('static', 'mypy.xml')}"
     return [
         Step("ruff-lint", (py, "-m", "ruff", "check", "--no-cache", ".")),
+        # The same findings, machine-readable; ruff writes either a report or the console.
+        Step(
+            "ruff-report",
+            (py, "-m", "ruff", "check", "--no-cache", *ruff_json, "."),
+        ),
         Step("ruff-format", (py, "-m", "ruff", "format", "--check", "--no-cache", ".")),
-        Step("mypy", (py, "-m", "mypy", "--cache-dir", os.devnull)),
+        Step(
+            "mypy",
+            (py, "-m", "mypy", "--cache-dir", os.devnull, "--junit-format=per_file", mypy_xml),
+        ),
         # The qa container sits on internal networks only, so the check must not need an index.
         Step("lock", (shutil.which("uv") or "uv", "lock", "--check", "--offline")),
         Step("contracts", (py, "tools/check_contracts.py")),
@@ -511,10 +563,10 @@ def _git(root: Path, *args: str) -> bytes | None:
 def commit_sha(root: Path, env: Mapping[str, str]) -> str | None:
     """``$QA_COMMIT_SHA`` if it looks like a SHA, else ``git rev-parse HEAD``, else ``None``."""
     given = env.get("QA_COMMIT_SHA", "").strip().lower()
-    if _COMMIT_RE.fullmatch(given):
+    if COMMIT_RE.fullmatch(given):
         return given
     sha = (_git(root, "rev-parse", "HEAD") or b"").decode("ascii", "replace").strip()
-    return sha if _COMMIT_RE.fullmatch(sha) else None
+    return sha if COMMIT_RE.fullmatch(sha) else None
 
 
 def _inside(path: Path, directory: Path) -> bool:
@@ -603,8 +655,16 @@ def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool
                     "the code, tests or configuration changed since this run started;"
                     " start a new run in an empty directory"
                 )
-            commit = data.get("commit")
-            return Run(root, artifacts, run_id, commit if isinstance(commit, str) else None, inputs)
+            commit, started = data.get("commit"), data.get("started_at")
+            return Run(
+                root,
+                artifacts,
+                run_id,
+                commit if isinstance(commit, str) else None,
+                inputs,
+                started_at=started if isinstance(started, str) else None,
+                images=restore_images(data.get("images")),
+            )
         if not _is_empty(artifacts):
             raise UsageError(
                 f"{artifacts} is not empty: every run starts with an empty directory"
@@ -616,12 +676,30 @@ def open_run(root: Path, artifacts: Path, env: Mapping[str, str], *, fresh: bool
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise UsageError(f"{manifest}: cannot read ({exc.__class__.__name__})") from None
     inputs = _hash_or_refuse(root, artifacts)
-    run = Run(root, artifacts, run_id, commit_sha(root, env), inputs)
-    for name in ("cases", "coverage", "junit", "logs"):
+    run = Run(
+        root,
+        artifacts,
+        run_id,
+        commit_sha(root, env),
+        inputs,
+        started_at=_now(),
+        images=parse_images(env.get(IMAGES_ENV)),
+    )
+    for name in ("cases", "coverage", "junit", "logs", "static"):
         (artifacts / name).mkdir(parents=True, exist_ok=True)
-    payload = {"run_id": run_id, "started_at": _now(), "commit": run.commit, "inputs": inputs}
-    _write_json(manifest, payload)
+    _write_json(manifest, manifest_of(run))
     return run
+
+
+def manifest_of(run: Run) -> dict[str, Any]:
+    """What ``qa-run.json`` records about ``run``."""
+    return {
+        "run_id": run.run_id,
+        "started_at": run.started_at,
+        "commit": run.commit,
+        "inputs": run.inputs,
+        "images": dict(run.images),
+    }
 
 
 def _now() -> str:
@@ -781,6 +859,8 @@ def main(
             run_steps(run, name, steps, base_env=env, execute=execute, results=results)
     except KeyboardInterrupt:
         interrupted = True
+    if not interrupted:
+        results.extend(e2e_summary_check(run))
     ok = all(result.status in OK_STATUSES for result in results)
     exit_code = 130 if interrupted else 0 if ok else 1
     invocation = {
@@ -793,16 +873,54 @@ def main(
         "passed": not interrupted and all(result.status == PASSED for result in results),
         "steps": [asdict(result) for result in results],
     }
-    try:
-        write_summary(run, invocation)
-    except UsageError as exc:
-        print(f"qa: error: {exc}", file=sys.stderr)
-        return exit_code or 2
+    with signals_held():
+        try:
+            summary = write_summary(run, invocation)
+        except UsageError as exc:
+            print(f"qa: error: {exc}", file=sys.stderr)
+            return exit_code or 2
+        try:
+            run_report.write(
+                artifacts=run.artifacts,
+                manifest=manifest_of(run),
+                qa_summary=summary,
+                finished_at=_now(),
+            )
+        except (OSError, ValueError) as exc:
+            name = exc.__class__.__name__
+            print(f"qa: error: cannot write the run report ({name})", file=sys.stderr)
+            return exit_code or 2
     verdict = "INTERRUPTED" if interrupted else "PASSED" if ok else "FAILED"
     print(render(run, command, results, verdict))
     if interrupted:
         print("qa: interrupted", file=sys.stderr)
     return exit_code
+
+
+def e2e_summary_check(run: Run) -> list[StepResult]:
+    """A failed ``report/e2e-summary`` step if the E2E summary is not anonymised (§9.4).
+
+    The summary is published with the artifacts, so a rejected one fails the command, not only
+    the verdict in ``summary.json``. Only the problem paths are printed, never the values.
+    """
+    section = run_report.e2e_section(run.artifacts)
+    if section["status"] != "rejected":
+        return []
+    print(f"qa: report/e2e-summary: {run_report.E2E_SUMMARY} is not anonymised:", file=sys.stderr)
+    for problem in section["problems"]:
+        print(f"qa:   {problem}", file=sys.stderr)
+    return [StepResult("report", "e2e-summary", FAILED, None, 0.0, None)]
+
+
+@contextmanager
+def signals_held() -> Iterator[None]:
+    """Ignore SIGINT and SIGTERM while the run's records are written, so none is left torn."""
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 def _on_sigterm(signum: int, frame: FrameType | None) -> NoReturn:

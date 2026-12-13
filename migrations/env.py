@@ -1,28 +1,29 @@
 """Alembic environment (spec §7.3, §8.1).
 
 Online mode connects through an async SQLAlchemy engine (asyncpg) as the schema owner
-``migrator``; the password comes from ``db_migrator_password`` and never reaches the log.
-A caller that already holds a connection (integration tests) passes it in
-``config.attributes["connection"]``. Offline mode (``--sql``) needs neither a database nor
-secrets and writes the SQL to the configured output buffer.
+``migrator``; the password comes from ``db_migrator_password`` and never reaches the log,
+which is JSON with one ``migration.applied`` line per revision (:mod:`payments.db.migrate`).
+A caller that already holds a sync connection (integration tests) passes it in
+``config.attributes["connection"]``; anything else there is refused rather than silently
+replaced by a new engine. Offline mode (``--sql``) needs neither a database nor secrets and
+writes the SQL to the configured output buffer.
 """
 
 from __future__ import annotations
 
-import asyncio
-
 from alembic import context
 from sqlalchemy.engine import Connection
 
-from payments.db.migrate import migration_engine
-from payments.observability import configure_logging
-from payments.settings import MigratorSettings
+from payments.db.migrate import log_version
+from payments.db.migrate import run_online as run_service
 
 OFFLINE_URL = "postgresql+asyncpg://"
 
 
 def _run(connection: Connection) -> None:
-    context.configure(connection=connection, transaction_per_migration=True)
+    context.configure(
+        connection=connection, transaction_per_migration=True, on_version_apply=log_version
+    )
     with context.begin_transaction():
         context.run_migrations()
 
@@ -38,23 +39,17 @@ def run_offline() -> None:
         context.run_migrations()
 
 
-async def _run_online(settings: MigratorSettings) -> None:
-    engine = migration_engine(settings)
-    try:
-        async with engine.connect() as connection:
-            await connection.run_sync(_run)
-    finally:
-        await engine.dispose()
-
-
 def run_online() -> None:
     connection = context.config.attributes.get("connection")
-    if isinstance(connection, Connection):
-        _run(connection)
+    if connection is None:
+        run_service(_run)
         return
-    settings = MigratorSettings()
-    configure_logging("migrate", settings.log_level)
-    asyncio.run(_run_online(settings))
+    if not isinstance(connection, Connection):
+        raise TypeError(
+            'config.attributes["connection"] must be a sync sqlalchemy.engine.Connection, '
+            f"got {type(connection).__name__}"
+        )
+    _run(connection)
 
 
 if context.is_offline_mode():
